@@ -1,4 +1,3 @@
-
 # osu!mania 4K Coach
 
 Personal coach and 4K beatmap finder for **osu!lazer** (Windows, PL/EN).
@@ -11,6 +10,7 @@ Personal coach and 4K beatmap finder for **osu!lazer** (Windows, PL/EN).
 - Built-in **mania-tracker** engine (`dan-calc`, MinaCalc, Sunny)
 - **Dans** browser — filter 4K Rice & LN maps by exact Dan level and skillset
 - **Push (1.00x)**, **Rate Adjust**, **Discover**, **Lucky Map**
+- Audio preview on every map card across all tabs
 - **Queue + Search** (fuzzy local search + direct `.osu` download from osu! API)
 - One-click update notifications from GitHub Releases
 
@@ -25,4 +25,4 @@ Uses algorithms under the MIT License from:
 - `LeoBlackMT/osumania_map_analyser`
 - `etternagame/etterna` (`MinaCalc`)
 
-Full license texts are available inside the app under *Open-source licenses (MIT)*.
+Full license texts are available inside the app under *Open-source licenses (MIT)* and in `THIRD_PARTY_NOTICES.txt`.

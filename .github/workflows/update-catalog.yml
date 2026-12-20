@@ -1,0 +1,85 @@
+name: Update 4K Catalog
+
+on:
+  schedule:
+    - cron: "0 4 5 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  rebuild-catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bzip2 curl pkg-config libssl-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+            librsvg2-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Prepare frontend dist stub for Tauri build script
+        run: |
+          if [ ! -d dist ]; then
+            mkdir -p dist
+            printf '<!doctype html><html><body></body></html>\n' > dist/index.html
+          fi
+
+      - name: Build build_catalog binary
+        working-directory: src-tauri
+        run: cargo build --release --bin build_catalog
+
+      - name: Find latest osu_files dump URL
+        id: dump
+        run: |
+          python3 - <<'PY'
+          import os, re, urllib.request, urllib.parse
+          base = "https://data.ppy.sh/"
+          req = urllib.request.Request(base, headers={"User-Agent": "osu4kcoach-catalog-bot"})
+          html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "ignore")
+          links = sorted(set(re.findall(r'href=["\']([^"\']*?_osu_files\.tar\.bz2)["\']', html)))
+          if not links:
+              raise SystemExit("No *_osu_files.tar.bz2 links found on data.ppy.sh")
+          url = urllib.parse.urljoin(base, links[-1])
+          print("Selected dump:", url)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"url={url}\n")
+          PY
+
+      - name: Stream, extract and build catalog_4k.json.gz
+        run: |
+          TMP="/tmp/osu_dump"
+          rm -rf "$TMP"
+          mkdir -p "$TMP"
+          curl -fSL "${{ steps.dump.outputs.url }}" | tar -xjf - -C "$TMP"
+          ./src-tauri/target/release/build_catalog "$TMP" catalog_4k.json.gz
+          rm -rf "$TMP"
+          ls -lh catalog_4k.json.gz
+
+      - name: Upload catalog_4k.json.gz to latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName)
+          echo "Uploading to release: $TAG"
+          gh release upload "$TAG" catalog_4k.json.gz --clobber --repo "${{ github.repository }}"

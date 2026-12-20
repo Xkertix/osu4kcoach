@@ -1,0 +1,27 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Backups & temp
+*.bak
+*.bak*
+*.orig
+*.log
+
+# Large generated catalog / installers (published via GitHub Releases)
+/catalog_4k.json.gz
+*.exe
+*.msi
+*.tar
+*.tar.bz2
+*.zip
+
+# Local databases & secrets
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.env
+.env.*
