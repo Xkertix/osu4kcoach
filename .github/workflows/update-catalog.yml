@@ -47,6 +47,8 @@ jobs:
 
       - name: Build build_catalog binary
         working-directory: src-tauri
+        env:
+          RUSTFLAGS: "-C debuginfo=0"
         run: cargo build --release --bin build_catalog
 
       - name: Find latest osu_files dump URL
