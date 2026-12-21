@@ -2487,7 +2487,7 @@ impl Database {
                AND NOT EXISTS (
                    SELECT 1 FROM played_or_dismissed pod WHERE pod.beatmap_id = b.beatmap_id
                )
-               AND (?8 = 0 OR (b.in_lazer_library = 0 AND NOT EXISTS (
+               AND (?8 = 0 OR (NOT EXISTS (
                    SELECT 1 FROM player_scores ps WHERE ps.beatmap_id = b.beatmap_id
                )))
              ORDER BY (peer_count > 0) DESC, (peer_count * 20 + COALESCE(c.favourite_count, 0) / 25) DESC, b.indexed_at DESC, b.beatmap_id ASC

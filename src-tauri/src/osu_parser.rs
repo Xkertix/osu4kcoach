@@ -59,7 +59,7 @@ pub const TECH_MIN_MASK_ENTROPY: f64 = 2.2;
 pub const SPEED_MIN_LIGHT_ROW_RATIO: f64 = 0.65;
 pub const SPEED_BPM_THRESHOLD: f64 = 175.0;
 
-pub const HS_MIN_AVG_ROW_SIZE: f64 = 2.35;
+pub const HS_MIN_AVG_ROW_SIZE: f64 = 1.82;
 pub const JS_MIN_AVG_ROW_SIZE: f64 = 1.50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,7 +270,11 @@ fn dominant_style_to_legacy_label(dominant_style: &str, is_stamina_trap: bool) -
     match dominant_style {
         "cj" => "Chordjack",
         "speedjack" => "Speedjack",
-        "tech" | "sv" | "dump" | "ln" | "hybrid" => "Tech",
+        "tech" => "Tech",
+        "ln" => "LN",
+        "hybrid" => "Hybrid",
+        "sv" => "SV",
+        "dump" => "Dump",
         "stamina" => "Stamina",
         "speed" => "Speed",
         "hs" | "js" | "stream" => {

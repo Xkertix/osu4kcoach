@@ -354,6 +354,36 @@ impl OsuClient {
         Ok((sets, next_cursor))
     }
 
+    pub async fn search_recent_beatmapsets_with_dates(
+        &self,
+        status: &str,
+        stars_min: f64,
+        stars_max: f64,
+    ) -> Result<Vec<(ApiBeatmapset, i64)>, String> {
+        let query = format!("keys=4 stars>={stars_min:.2} stars<{stars_max:.2}");
+        let url = format!(
+            "https://osu.ppy.sh/api/v2/beatmapsets/search?m=3&s={status}&q={}&sort=ranked_desc",
+            url_encode(&query)
+        );
+        let v = self.authed_get_json_internal(&url, true).await?;
+        let mut out = Vec::new();
+        if let Some(arr) = v.get("beatmapsets").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(bs) = parse_beatmapset(item) {
+                    let ts = item
+                        .get("ranked_date")
+                        .or_else(|| item.get("approved_date"))
+                        .or_else(|| item.get("submitted_date"))
+                        .and_then(|x| x.as_str())
+                        .map(parse_iso8601_utc)
+                        .unwrap_or(0);
+                    out.push((bs, ts));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Downloads an `.osz` archive (no video) through the mirror cascade:
     /// `catboy.best/d/{id}n` -> `api.nerinyan.moe/d/{id}?nv=1` -> `dl.sayobot.cn/beatmaps/download/novideo/{id}`.
     /// Enforces `<= 120 downloads/min`, 25s timeout, 50 MB size cap, error MIME rejection, and `PK\x03\x04` magic bytes.

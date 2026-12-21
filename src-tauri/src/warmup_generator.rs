@@ -18,7 +18,7 @@ pub const WARMUP_MAX_EFFECTIVE_DRAIN_SEC: f64 = 195.0;
 pub const STAGE1_TARGET_COUNT: usize = 2;
 pub const STAGE1_DRAIN_MIN_SEC: f64 = 90.0;
 pub const STAGE1_DRAIN_MAX_SEC: f64 = 150.0;
-pub const STAGE1_SR_MIN_MULT: f64 = 0.72;
+pub const STAGE1_SR_MIN_MULT: f64 = 0.74;
 pub const STAGE1_SR_MAX_MULT: f64 = 0.82;
 pub const STAGE1_MIN_HIST_ACC: f64 = 96.0;
 pub const STAGE1_GATE_ACC: f64 = 98.0;
@@ -28,7 +28,7 @@ pub const STAGE2_MIN_COUNT: usize = 2;
 pub const STAGE2_DRAIN_MIN_SEC: f64 = 90.0;
 pub const STAGE2_DRAIN_MAX_SEC: f64 = 180.0;
 pub const STAGE2_SR_MIN_MULT: f64 = 0.83;
-pub const STAGE2_SR_MAX_MULT: f64 = 0.92;
+pub const STAGE2_SR_MAX_MULT: f64 = 0.90;
 pub const STAGE2_GATE_ACC: f64 = 96.5;
 
 pub const STAGE3_TARGET_COUNT: usize = 2;
@@ -155,7 +155,7 @@ fn passes_global_hard_locks(
     if bm.dominant_style.eq_ignore_ascii_case("sv") {
         return false;
     }
-    if metrics.is_vibro_at_rate || (rate_pct == 100 && bm.is_vibro_base) {
+    if bm.is_vibro_base || metrics.is_vibro_at_rate {
         return false;
     }
     if player_comfort_bpm > 0.0 && bm.bpm_mode > 0.0 {

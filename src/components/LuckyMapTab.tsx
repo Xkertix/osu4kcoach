@@ -38,7 +38,7 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
   onOpenSettings,
   onNotify,
 }) => {
-  const { t, translateBackend } = useI18n();
+  const { lang, t, translateBackend } = useI18n();
   const { playingId, progress, volume, setVolume, togglePlay } = useAudioPlayer();
   const [state, setState] = useState<LuckyStatePayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -74,6 +74,7 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
   useEffect(() => {
     loadState();
   }, [loadState]);
+
 
   const handleCheckNow = useCallback(
     async (silent = false) => {
@@ -129,6 +130,25 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
 
   // Auto-check every 10s while on Lucky Map tab with an active run (React.StrictMode safe)
   const activeRunStatus = state?.active_run?.status;
+  const [luckyNowSec, setLuckyNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    if (activeRunStatus !== "active") return;
+    const startedAt = state?.active_run?.started_at ?? 0;
+    const now = Math.floor(Date.now() / 1000);
+    setLuckyNowSec(now);
+    if (startedAt > 0 && now >= startedAt + 86400) {
+      void loadState();
+      return;
+    }
+    const id = window.setInterval(() => {
+      const cur = Math.floor(Date.now() / 1000);
+      setLuckyNowSec(cur);
+      if (startedAt > 0 && cur >= startedAt + 86400) {
+        void loadState();
+      }
+    }, 15_000);
+    return () => window.clearInterval(id);
+  }, [activeRunStatus, state?.active_run?.started_at, loadState]);
   useEffect(() => {
     if (!isActiveTab || activeRunStatus !== "active" || !hasApiKeys) {
       return;
@@ -411,6 +431,19 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
                 <span className="badge pp">
                   {t("luckyGoalClearPrefix")} {activeRun.target_acc.toFixed(1)}%
                 </span>
+                {activeRun.status === "active" && (() => {
+                  const rem = Math.max(0, activeRun.started_at + 86400 - luckyNowSec);
+                  const hh = Math.floor(rem / 3600);
+                  const mm = Math.floor((rem % 3600) / 60);
+                  const bg = rem < 3600 ? "rgba(248,113,113,0.22)" : rem < 14400 ? "rgba(251,191,36,0.20)" : "rgba(168,85,247,0.18)";
+                  const col = rem < 3600 ? "#fca5a5" : rem < 14400 ? "#fde68a" : "#e9d5ff";
+                  const unitH = lang === "en" ? "h" : "g";
+                  return (
+                    <span className="badge" style={{ background: bg, color: col }} title={lang === "en" ? "Time left before auto-fail (24h)" : "Pozosta\u0142y czas na zagranie mapy (potem Failed)"}>
+                      {"\u23f1"} {hh}{unitH} {String(mm).padStart(2, "0")}m
+                    </span>
+                  );
+                })()}
                 {bm.is_stamina_trap && <span className="badge push">Stamina</span>}
                 {(state?.peer_count ?? 0) >= 1 && (
                   <span className="badge peers" title={t("peerBadgeTitle")}>

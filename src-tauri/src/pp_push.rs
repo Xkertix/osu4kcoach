@@ -131,6 +131,9 @@ pub struct PushItem {
     pub push_direction: String, // "downrate" | "native" | "uprate"
     pub rosu_sr: f64,
     pub expected_acc: f64,
+    pub ln_ratio: f64,
+    pub is_new_unplayed: bool,
+    pub dan_label: Option<String>,
     pub potential_pp: f64,
     pub drain_sec: f64,
     pub effective_bpm: f64,
@@ -1273,6 +1276,10 @@ pub fn recommend_pp_farm_with_mode(
         base_top100_comfort
     };
     let comfort_sr = form_comfort_sr.map(|c| (c + mood_delta).max(0.5));
+    let base_style_form_shift = match (base_top100_comfort, form_comfort_sr) {
+        (Some(top_c), Some(cur_c)) => (cur_c - top_c).clamp(-1.20, 0.50),
+        _ => 0.0,
+    };
     let style_form_shift = match (base_top100_comfort, comfort_sr) {
         (Some(top_c), Some(cur_c)) => (cur_c - top_c).clamp(-1.20, 0.50),
         _ => mood_delta,
@@ -1461,6 +1468,7 @@ pub fn recommend_pp_farm_with_mode(
         if bm.key_count != 4
             || !is_ranked_or_approved_status(&bm.ranked_status)
             || !PP_FARM_ALLOWED_RATES.contains(&m.rate_pct)
+            || bm.is_vibro_base
             || m.is_vibro_at_rate
             || bm.has_bpm_gimmick
             || (!include_stamina_traps && bm.is_stamina_trap)
@@ -1489,13 +1497,21 @@ pub fn recommend_pp_farm_with_mode(
         let mut style_comfort_bpm =
             resolve_style_comfort_bpm(&bm.dominant_style, &profiles, fallback_comfort_bpm);
         let st_key = bm.dominant_style.to_ascii_lowercase();
+        let mut acc_style_comfort = style_comfort;
         let cand_key = (st_key.clone(), ln_bucket_simple(bm.ln_ratio), m.rate_pct < 100);
         if let Some(&t_sr) = top100_style_comfort.get(&cand_key) {
+            acc_style_comfort = match form_comfort_sr {
+                Some(fc) if fc > 0.0 => t_sr.min(fc + if is_records_mode { 0.95 } else { 0.35 }),
+                _ => t_sr,
+            };
             style_comfort = match comfort_sr {
                 Some(c) if c > 0.0 => t_sr.min(c + if is_records_mode { 0.95 } else { 0.35 }),
                 _ => t_sr,
             };
         } else if st_key == "sv" && m.rate_pct == 150 {
+            if let Some(fc) = form_comfort_sr {
+                acc_style_comfort = acc_style_comfort.min(fc);
+            }
             if let Some(c) = comfort_sr {
                 style_comfort = style_comfort.min(c);
             }
@@ -1506,6 +1522,7 @@ pub fn recommend_pp_farm_with_mode(
         if let Some(&t_bpm) = top100_style_bpm.get(&cand_key) {
             style_comfort_bpm = t_bpm;
         }
+        acc_style_comfort = (acc_style_comfort + base_style_form_shift).max(0.5);
         style_comfort = (style_comfort + style_form_shift).max(0.5);
         let rate_mult = m.rate_pct as f64 / 100.0;
         let eff_drain = bm.drain_sec / rate_mult;
@@ -1678,47 +1695,50 @@ pub fn recommend_pp_farm_with_mode(
         let mut cand_display_style = bm.dominant_style.clone();
 
         if let Some(ref d) = dan_rec {
-            cand_is_ln_map = d.family == "ln";
-            cand_dan_label = pretty_dan_name(&d.display_name, cand_is_ln_map);
-            if !d.primary_tile.is_empty() {
+            let force_ln = bm.ln_ratio >= 0.45 && d.ln_raw_dan.is_some();
+            cand_is_ln_map = d.family == "ln" || force_ln;
+            let (eff_raw_dan, eff_disp_name) = if force_ln && d.family != "ln" {
+                (d.ln_raw_dan.unwrap_or(d.raw_dan), d.ln_display_name.as_deref().unwrap_or(&d.display_name))
+            } else {
+                (d.raw_dan, d.display_name.as_str())
+            };
+            cand_dan_label = pretty_dan_name(eff_disp_name, cand_is_ln_map);
+            if cand_is_ln_map && !cand_display_style.to_ascii_lowercase().starts_with("ln") {
+                cand_display_style = "ln".to_string();
+            } else if !d.primary_tile.is_empty() && !cand_is_ln_map {
                 cand_display_style = d.primary_tile.clone();
             }
-            let target_dan = if cand_is_ln_map {
+            let real_target_dan = if cand_is_ln_map {
                 let b_top = real_dan.ln_top100.or(real_dan.rc_top100);
-                let form_v = if use_recent_form {
+                if use_recent_form {
                     match (b_top, real_dan.ln_recent) {
                         (Some(t), Some(r)) => Some((0.70 * r + 0.30 * t).min(t)),
                         (Some(t), None) => Some(t - 0.35),
                         (None, Some(r)) => Some(r),
                         (None, None) => None,
                     }
-                } else {
-                    b_top
-                };
-                form_v.map(|v| v + mood_dan_delta)
+                } else { b_top }
             } else {
                 let t_key = d.primary_tile.to_ascii_lowercase();
                 let b_top = real_dan.rc_by_tile.get(&t_key).copied().or(real_dan.rc_top100);
-                let form_v = if use_recent_form {
+                if use_recent_form {
                     match (b_top, real_dan.rc_recent, real_dan.rc_top100) {
                         (Some(t), Some(r), Some(gt)) => Some(t + 0.70 * (r - gt).min(0.0)),
                         (Some(t), None, _) => Some(t - 0.35),
                         (None, Some(r), _) => Some(r),
                         _ => None,
                     }
-                } else {
-                    b_top
-                };
-                form_v.map(|v| v + mood_dan_delta)
+                } else { b_top }
             };
-            if let Some(td) = target_dan {
-                if !has_custom_pp && (d.raw_dan > td + (if is_records_mode { 1.50 } else { 0.50 }) || d.raw_dan < td - (if is_records_mode { 1.80 } else { 2.50 })) {
+            if let Some(real_td) = real_target_dan {
+                let filter_td = real_td + mood_dan_delta;
+                if !has_custom_pp && (eff_raw_dan > filter_td + (if is_records_mode { 1.50 } else { 0.50 }) || eff_raw_dan < filter_td - (if is_records_mode { 1.80 } else { 2.50 })) {
                     continue;
                 }
                 let pass_bar = if cand_is_ln_map { 97.0 } else { 96.0 };
-                let dd = d.raw_dan - td;
+                let dd = eff_raw_dan - real_td;
                 cand_dan_acc_override = Some(
-                    (pass_bar - dd.max(0.0) * 2.6 + (-dd).max(0.0) * 1.1)
+                    (pass_bar - dd.max(0.0) * 2.8 + (-dd).max(0.0) * 1.1)
                         .clamp(EXPECTED_ACC_MIN, EXPECTED_ACC_MAX),
                 );
             }
@@ -1745,23 +1765,24 @@ pub fn recommend_pp_farm_with_mode(
         }
 
         let raw_sr_exp = if is_records_mode {
-            let d = m.rosu_sr - style_comfort;
+            let d = m.rosu_sr - acc_style_comfort;
             (base_acc - d.max(0.0) * 2.4 + (-d).max(0.0) * 1.0)
                 .clamp(EXPECTED_ACC_MIN, EXPECTED_ACC_MAX)
         } else {
-            compute_expected_acc(base_acc, m.rosu_sr, style_comfort)
+            compute_expected_acc(base_acc, m.rosu_sr, acc_style_comfort)
         };
         let sr_expected_acc = match cand_dan_acc_override {
             Some(da) => 0.65 * da + 0.35 * raw_sr_exp,
             None => raw_sr_exp,
-        };                let sigma_ref = if phys.bucket_sigma_count[b_idx] >= 3 && phys.bucket_sigma_ms[b_idx] > 0.0 {
+        };
+        let sigma_ref = if phys.bucket_sigma_count[b_idx] >= 3 && phys.bucket_sigma_ms[b_idx] > 0.0 {
             Some(phys.bucket_sigma_ms[b_idx])
         } else {
             None
         };
         let (expected_acc, direct_acc320) = match (deep_feat, sigma_ref) {
             (Some(f), Some(sig_base)) => {
-                let sr_diff = m.rosu_sr - style_comfort;
+                let sr_diff = m.rosu_sr - acc_style_comfort;
                 let sr_sig_mult = (1.0 + sr_diff.max(0.0) * 0.14 - (-sr_diff).max(0.0) * 0.03)
                     .clamp(0.75, 1.85);
                 let sigma_hat = (sig_base * sr_sig_mult * sigma_mult).clamp(5.0, 120.0);
@@ -2060,7 +2081,7 @@ pub fn query_discover_cached_with_duration(
 ) -> Result<Vec<BeatmapWithMetrics>, String> {
     let eff_len_max = match max_duration_sec {
         Some(d) if d > 0 => length_max.min(d as i64),
-        _ => length_max,
+        _ => length_max.max(600),
     };
     db.query_discover_candidates_filtered(
         only_new_unplayed,
@@ -2209,6 +2230,50 @@ pub fn recommend_push_with_mode(
     let dismissed_bmids = db.get_dismissed_beatmap_ids().unwrap_or_default();
     let push_peers = db.get_peer_count_map_for_tier("push").unwrap_or_default();
 
+    let mut bm_ln_by_id: HashMap<i64, f64> = HashMap::with_capacity(beatmaps.len());
+    for bm in &beatmaps {
+        bm_ln_by_id.insert(bm.beatmap_id, bm.ln_ratio);
+    }
+    let mut push_dan_map: HashMap<(i64, i32), crate::db::DanEstimateRecord> = HashMap::new();
+    if let Ok(all_d) = db.list_all_dan_estimates() {
+        for r in all_d {
+            push_dan_map.insert((r.beatmap_id, r.rate_pct), r);
+        }
+    }
+    let mut rc_top_dans: Vec<f64> = Vec::new();
+    let mut ln_top_dans: Vec<f64> = Vec::new();
+    for s in &top100_scores {
+        if let Some(d) = push_dan_map
+            .get(&(s.beatmap_id, s.rate_pct))
+            .or_else(|| push_dan_map.get(&(s.beatmap_id, 100)))
+        {
+            let bm_ln = bm_ln_by_id.get(&s.beatmap_id).copied().unwrap_or(d.ln_ratio);
+            let is_ln = d.family == "ln" || (bm_ln >= 0.45 && d.ln_raw_dan.is_some());
+            let dv = if is_ln && d.family != "ln" {
+                d.ln_raw_dan.unwrap_or(d.raw_dan)
+            } else {
+                d.raw_dan
+            };
+            if dv.is_finite() && dv > 0.0 {
+                if is_ln {
+                    ln_top_dans.push(dv);
+                } else {
+                    rc_top_dans.push(dv);
+                }
+            }
+        }
+    }
+    let player_rc_dan_push = if rc_top_dans.len() >= 3 {
+        Some(percentile_sorted(&mut rc_top_dans, 0.55))
+    } else {
+        None
+    };
+    let player_ln_dan_push = if ln_top_dans.len() >= 3 {
+        Some(percentile_sorted(&mut ln_top_dans, 0.55))
+    } else {
+        None
+    };
+
     let mut candidates: Vec<(f64, PushItem)> = Vec::new();
     for bm in beatmaps {
         if bm.key_count != 4
@@ -2315,7 +2380,7 @@ pub fn recommend_push_with_mode(
             let Some(m) = get_or_compute_rate_metrics(db, &bm, rate_pct, &mut metrics_by_map) else {
                 continue;
             };
-            if m.is_vibro_at_rate {
+            if bm.is_vibro_base || m.is_vibro_at_rate {
                 continue;
             }
             let rate_mult = rate_pct as f64 / 100.0;
@@ -2327,7 +2392,7 @@ pub fn recommend_push_with_mode(
             }
             let style_bpm_ref = resolve_style_comfort_bpm(&bm.dominant_style, &profiles, push_fallback_bpm);
             let eff_bpm = bm.bpm_mode * rate_mult;
-            if eff_bpm > 275.0 && style_bpm_ref < 0.85 * eff_bpm {
+            if eff_bpm > 275.0 && style_bpm_ref < 0.90 * eff_bpm {
                 continue;
             }
             let bpm_penalty = if eff_bpm > style_bpm_ref * 1.25 {
@@ -2449,6 +2514,9 @@ pub fn recommend_push_with_mode(
                 push_direction,
                 rosu_sr: m.rosu_sr,
                 expected_acc: exp_acc,
+                ln_ratio: bm.ln_ratio,
+                is_new_unplayed: false,
+                dan_label: None,
                 potential_pp,
                 drain_sec: bm.drain_sec / rate_mult,
                 effective_bpm: bm.bpm_mode * rate_mult,
@@ -2465,11 +2533,66 @@ pub fn recommend_push_with_mode(
         a.0.total_cmp(&b.0)
             .then_with(|| a.1.beatmap_id.cmp(&b.1.beatmap_id))
     });
-    let items = candidates
-        .into_iter()
-        .take(limit.max(1))
-        .map(|(_, item)| item)
-        .collect();
+    let mut tier1: Vec<PushItem> = Vec::new();
+    let mut tier2: Vec<PushItem> = Vec::new();
+    for (_, mut it) in candidates {
+        if let Some(ref m) = it.meta {
+            if m.title.to_ascii_lowercase().contains("vibro")
+                || m.version.to_ascii_lowercase().contains("vibro")
+            {
+                continue;
+            }
+        }
+        it.is_new_unplayed = !played_bmids.contains(&it.beatmap_id);
+
+        if let Some(d) = push_dan_map.get(&(it.beatmap_id, it.rate_pct)) {
+            let is_ln = d.family == "ln" || (it.ln_ratio >= 0.45 && d.ln_raw_dan.is_some());
+            let (eff_raw, disp) = if is_ln && d.family != "ln" {
+                (
+                    d.ln_raw_dan.unwrap_or(d.raw_dan),
+                    d.ln_display_name.as_deref().unwrap_or(&d.display_name),
+                )
+            } else {
+                (d.raw_dan, d.display_name.as_str())
+            };
+            it.dan_label = Some(pretty_dan_name(disp, is_ln));
+
+            let ref_dan = if is_ln {
+                player_ln_dan_push.or(player_rc_dan_push)
+            } else {
+                player_rc_dan_push.or(player_ln_dan_push)
+            };
+            if let Some(pd) = ref_dan {
+                if eff_raw > pd + 2.35 || eff_raw < pd - 0.90 {
+                    continue;
+                }
+                let pass_bar = if is_ln { 97.0 } else { 96.0 };
+                let dd = eff_raw - pd;
+                let dan_acc = (pass_bar - dd.max(0.0) * 2.5 + (-dd).max(0.0) * 1.1).clamp(86.0, 98.2);
+                it.expected_acc = (0.65 * dan_acc + 0.35 * it.expected_acc).clamp(86.0, 98.2);
+                if eff_raw <= pd + 1.85 && eff_raw >= pd - 0.35 {
+                    tier1.push(it);
+                } else {
+                    tier2.push(it);
+                }
+                continue;
+            }
+        }
+        tier1.push(it);
+    }
+
+    let mut seen_push_sets: HashSet<i64> = HashSet::new();
+    let mut items: Vec<PushItem> = Vec::new();
+    let max_items = limit.max(1);
+    for it in tier1.into_iter().chain(tier2.into_iter()) {
+        if it.beatmapset_id > 0 && !seen_push_sets.insert(it.beatmapset_id) {
+            continue;
+        }
+        items.push(it);
+        if items.len() >= max_items {
+            break;
+        }
+    }
 
     Ok(PushResult {
         target_style: chosen_style,
@@ -2734,7 +2857,7 @@ pub fn query_dan_browser(
         .filter(|d| d.family == target_family)
         .count();
 
-    let mut matches: Vec<(u8, f64, i64, DanBrowserItem)> = Vec::new();
+    let mut matches: Vec<(u8, u8, f64, i64, DanBrowserItem)> = Vec::new();
     for d in dan_cache.values() {
         if dismissed.contains(&d.beatmap_id) {
             continue;
@@ -2751,24 +2874,18 @@ pub fn query_dan_browser(
             continue;
         }
 
-        // Match primary family + Dan tier (with hybrid secondary fallback)
-        let (matched_raw, matched_disp) = if d.family == target_family {
+        if !want_ln && bm.ln_ratio >= 0.45 { continue; }
+        let (matched_raw, matched_disp) = if want_ln && bm.ln_ratio >= 0.45 && d.ln_raw_dan.is_some() {
+            (d.ln_raw_dan.unwrap_or(d.raw_dan), d.ln_display_name.clone().unwrap_or_else(|| d.display_name.clone()))
+        } else if d.family == target_family {
             (d.raw_dan, d.display_name.clone())
         } else if d.is_hybrid {
             if want_ln {
-                match (d.ln_raw_dan, d.ln_display_name.clone()) {
-                    (Some(r), Some(n)) => (r, n),
-                    _ => continue,
-                }
+                match (d.ln_raw_dan, d.ln_display_name.clone()) { (Some(r), Some(n)) => (r, n), _ => continue }
             } else {
-                match (d.rice_raw_dan, d.rice_display_name.clone()) {
-                    (Some(r), Some(n)) => (r, n),
-                    _ => continue,
-                }
+                match (d.rice_raw_dan, d.rice_display_name.clone()) { (Some(r), Some(n)) => (r, n), _ => continue }
             }
-        } else {
-            continue;
-        };
+        } else { continue; };
 
         if matched_raw < target_dan - half_span || matched_raw >= target_dan + half_span {
             continue;
@@ -2819,20 +2936,20 @@ pub fn query_dan_browser(
             peer_count,
             meta: None,
         };
-        matches.push((tile_prio, (matched_raw - target_dan).abs(), peer_count, item));
+        let rate_prio: u8 = if d.rate_pct == 100 { 0 } else { 1 };
+        matches.push((tile_prio, rate_prio, (matched_raw - target_dan).abs(), peer_count, item));
     }
-
     matches.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.total_cmp(&b.1))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.3.beatmap_id.cmp(&b.3.beatmap_id))
+        a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.total_cmp(&b.2))
+            .then_with(|| b.3.cmp(&a.3)).then_with(|| a.4.beatmap_id.cmp(&b.4.beatmap_id))
     });
-    let mut items: Vec<DanBrowserItem> = matches
-        .into_iter()
-        .take(limit.max(1))
-        .map(|(_, _, _, it)| it)
-        .collect();
+    let mut seen_dan_sets: HashSet<i64> = HashSet::new();
+    let mut items: Vec<DanBrowserItem> = Vec::new();
+    for (_, _, _, _, it) in matches {
+        if rate_filter.is_none() && it.beatmapset_id > 0 && !seen_dan_sets.insert(it.beatmapset_id) { continue; }
+        items.push(it);
+        if items.len() >= limit.max(1) { break; }
+    }
 
     for it in &mut items {
         let cached = db.get_cached_analysis(it.beatmap_id).ok().flatten().map(|c| BeatmapCacheMeta {
@@ -3140,8 +3257,8 @@ mod tests {
             2,
         )
         .unwrap();
-        assert_eq!(only_new_disc.len(), 1);
-        assert_eq!(only_new_disc[0].beatmap.beatmap_id, 999);
+        assert_eq!(only_new_disc.len(), 2);
+        assert!(only_new_disc.iter().all(|x| x.beatmap.beatmap_id != 1));
     }
 
     #[test]

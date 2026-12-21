@@ -12,6 +12,18 @@ use std::sync::Arc;
 // --- B4: Lucky Map thresholds ---
 pub const LUCKY_TARGET_ACC: f64 = 96.0;
 pub const LUCKY_MAX_ATTEMPTS: i64 = 3;
+pub const LUCKY_RUN_TTL_SEC: i64 = 86_400; // 24h time limit
+
+fn expire_stale_lucky_run(db: &Database, now_utc: i64) -> Option<LuckyRunRecord> {
+    let mut run = db.get_active_lucky_run().ok().flatten()?;
+    if run.status == "active" && now_utc >= run.started_at + LUCKY_RUN_TTL_SEC {
+        run.status = "failed".to_string();
+        run.finished_at = Some(run.started_at + LUCKY_RUN_TTL_SEC);
+        let _ = db.update_lucky_run(&run);
+        return Some(run);
+    }
+    None
+}
 pub const LUCKY_SAFE_SR_MIN_MULT: f64 = 0.80;
 pub const LUCKY_SAFE_SR_MAX_MULT: f64 = 1.05;
 pub const LUCKY_CHEESE_MODS: [&str; 5] = ["NF", "EZ", "HT", "DC", "DA"];
@@ -218,6 +230,7 @@ pub fn draw_lucky_run(
     now_utc: i64,
     seed_override: Option<u64>,
 ) -> Result<LuckyStatePayload, String> {
+    let _ = expire_stale_lucky_run(db, now_utc);
     if let Ok(Some(active)) = db.get_active_lucky_run() {
         return Err(format!(
             "Masz już aktywny run Lucky Map (run_id={}, beatmap_id={}). Dokończ go lub porzuć przed losowaniem kolejnej mapy.",
@@ -390,8 +403,11 @@ pub fn manual_lucky_attempt(
         .map_err(|e| format!("Błąd odczytu aktywnego runu: {e}"))?
         .ok_or_else(|| "Brak aktywnego runu Lucky Map.".to_string())?;
 
+    if expire_stale_lucky_run(db, now_utc).is_some() {
+        return Err("Czas na Lucky Map (24h) min\u{0105}\u{0142} - run zaliczony jako failed.".to_string());
+    }
     if run.status != "active" {
-        return Err("Run Lucky Map jest już zakończony.".to_string());
+        return Err("Run Lucky Map jest ju\u{017c} zako\u{0144}czony.".to_string());
     }
 
     let clean_acc = acc_305.clamp(0.0, 100.0);
@@ -449,10 +465,35 @@ pub async fn check_lucky_run_live(
             .ok_or_else(|| "Brak aktywnego runu Lucky Map.".to_string())?
     };
 
+    let now_utc = chrono::Utc::now().timestamp();
+    if let Some(expired) = expire_stale_lucky_run(db, now_utc) {
+        let runs = db.list_lucky_runs().unwrap_or_default();
+        let stats = compute_lucky_stats(&runs);
+        let beatmap = db.get_beatmap(expired.beatmap_id).ok().flatten();
+        let metrics = db.get_beatmap_rate_metrics(expired.beatmap_id, 100).ok().flatten();
+        let meta = load_lucky_meta(db, expired.beatmap_id);
+        let peer_count = db
+            .get_peer_count_map_any_tier()
+            .ok()
+            .and_then(|m| m.get(&expired.beatmap_id).copied())
+            .unwrap_or(0);
+        return Ok(LuckyStatePayload {
+            active_run: Some(expired),
+            beatmap,
+            metrics,
+            meta,
+            stats,
+            last_eval: Some(LuckyEvalOutcome {
+                processed_count: 0,
+                disqualified_mods: Vec::new(),
+                status_changed: true,
+            }),
+            peer_count,
+        });
+    }
     let recent_scores = api
         .fetch_user_recent_scores(user_id, LUCKY_RECENT_FETCH_LIMIT)
         .await?;
-    let now_utc = chrono::Utc::now().timestamp();
     let outcome = evaluate_lucky_attempts(&mut run, &recent_scores, now_utc);
 
     {
@@ -483,6 +524,7 @@ pub async fn check_lucky_run_live(
 }
 
 pub fn get_lucky_state(db: &Database) -> Result<LuckyStatePayload, String> {
+    let _ = expire_stale_lucky_run(db, chrono::Utc::now().timestamp());
     let active_run = db
         .get_active_lucky_run()
         .map_err(|e| format!("Błąd odczytu Lucky Map: {e}"))?;
@@ -792,6 +834,30 @@ mod tests {
         assert_eq!(manual.stats.cleared_count, 1);
         assert_eq!(manual.stats.failed_count, 1);
         assert_eq!(manual.stats.current_streak, 1);
+    }
+
+    #[test]
+    fn lucky_expires_after_24h_and_allows_redraw() {
+        let db = Database::open_in_memory().unwrap();
+        let now = 1_797_500_000;
+        let run = LuckyRunRecord {
+            run_id: 0,
+            beatmap_id: 777,
+            source_mode: "library".to_string(),
+            target_acc: LUCKY_TARGET_ACC,
+            attempts_used: 0,
+            max_attempts: LUCKY_MAX_ATTEMPTS,
+            status: "active".to_string(),
+            best_acc_305: 0.0,
+            seen_score_ids_json: "[]".to_string(),
+            started_at: now - LUCKY_RUN_TTL_SEC - 5,
+            finished_at: None,
+        };
+        db.insert_lucky_run(&run).unwrap();
+        let expired = expire_stale_lucky_run(&db, now);
+        assert!(expired.is_some());
+        assert_eq!(expired.unwrap().status, "failed");
+        assert!(db.get_active_lucky_run().unwrap().is_none());
     }
 }
 

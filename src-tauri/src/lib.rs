@@ -2,6 +2,8 @@ pub mod catalog;
 pub mod db;
 mod dan_engine;
 mod search_engine;
+mod insights;
+mod practice_plan;
 mod updater;
 pub mod hash_utils;
 mod lucky_map;
@@ -371,7 +373,8 @@ async fn get_pp_farm_recommendations(
         _ => Some(0.0),
     };
     let osu_cache_dir = state.data_dir.join("osu_cache");
-    recommend_pp_farm_with_mode(
+    let req_limit = limit.unwrap_or(24);
+    let mut res = recommend_pp_farm_with_mode(
         &state.db,
         only_new_unplayed.unwrap_or(false),
         include_stamina_traps.unwrap_or(false),
@@ -381,13 +384,17 @@ async fn get_pp_farm_recommendations(
         max_pp,
         eff_max_dur,
         Some(&osu_cache_dir),
-        limit.unwrap_or(24),
+        req_limit.saturating_mul(2).min(120),
         match form_mode.as_deref().map(str::trim) {
             Some("top100") | Some("peak") | Some("records") => Some("records"),
             _ => Some("recent"),
         },
         mood_sr_offset,
-    )
+    )?;
+    let mut seen_pp_sets = std::collections::HashSet::new();
+    res.items.retain(|it| it.beatmapset_id <= 0 || seen_pp_sets.insert(it.beatmapset_id));
+    res.items.truncate(req_limit);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -657,6 +664,58 @@ async fn hydrate_lucky_meta(state: &AppState, payload: &mut LuckyStatePayload) {
             .await;
         }
     }
+}
+
+#[tauri::command]
+async fn get_practice_plan(state: State<'_, AppState>, focus_skill: Option<String>, force_new: Option<bool>) -> Result<practice_plan::PracticePlan, String> {
+    practice_plan::get_or_build_practice_plan(&state, focus_skill, force_new.unwrap_or(false))
+}
+#[tauri::command]
+async fn toggle_practice_done(state: State<'_, AppState>, beatmap_id: i64) -> Result<practice_plan::PracticePlan, String> {
+    practice_plan::toggle_practice_done(&state, beatmap_id)
+}
+#[tauri::command]
+async fn get_progress_report(state: State<'_, AppState>) -> Result<insights::ProgressReport, String> {
+    insights::get_progress_report(&state.db)
+}
+
+#[tauri::command]
+async fn get_map_attempt_history(
+    state: State<'_, AppState>,
+    beatmap_id: i64,
+) -> Result<insights::MapAttemptHistory, String> {
+    insights::get_map_attempt_history(&state.db, beatmap_id)
+}
+
+#[tauri::command]
+async fn sync_weekly_new_maps(
+    state: State<'_, AppState>,
+    days: Option<i64>,
+    force: Option<bool>,
+) -> Result<insights::WeeklyNewResponse, String> {
+    insights::sync_weekly_new_maps(&state, days.unwrap_or(7), force.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn get_played_beatmap_ids(state: State<'_, AppState>) -> Result<Vec<i64>, String> {
+    let scores = state
+        .db
+        .list_player_scores()
+        .map_err(|e| format!("Blad odczytu player_scores: {e}"))?;
+    let mut set = std::collections::HashSet::with_capacity(scores.len());
+    for s in scores {
+        set.insert(s.beatmap_id);
+    }
+    Ok(set.into_iter().collect())
+}
+
+#[tauri::command]
+async fn find_similar_maps(
+    state: State<'_, AppState>,
+    beatmap_id: i64,
+    limit: Option<usize>,
+) -> Result<Vec<insights::SimilarMapItem>, String> {
+    insights::find_similar_maps(&state.db, beatmap_id, limit.unwrap_or(12))
 }
 
 #[tauri::command]
@@ -1060,6 +1119,13 @@ pub fn run() {
             build_and_export_seed_pack,
             cancel_scan,
             get_scan_progress,
+            get_progress_report,
+            get_map_attempt_history,
+            sync_weekly_new_maps,
+            find_similar_maps,
+            get_played_beatmap_ids,
+            get_practice_plan,
+            toggle_practice_done,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

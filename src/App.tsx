@@ -3,7 +3,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  Activity,
+  Target,
   AlertTriangle,
+  Calendar,
   Bookmark,
   Check,
   Dices,
@@ -51,6 +54,8 @@ import {
   WarmupStageItem,
 } from "./types";
 import { AudioProvider, MiniAudioPreview } from "./components/AudioContext";
+import { BeforeAfterModal, ProgressTab, SimilarMapsModal, WeeklyNewTab } from "./components/InsightsTabs";
+import { PracticePlanTab } from "./components/PracticePlanTab";
 import { Onboarding } from "./components/Onboarding";
 import { MapCard } from "./components/MapCard";
 import { FilterPanel } from "./components/FilterPanel";
@@ -94,7 +99,7 @@ const STYLE_IDS = [
 
 const GUIDE_DISMISSED_KEY = "coach_onboarding_guide_dismissed";
 
-type ExtendedTab = MainTab | "dans";
+type ExtendedTab = MainTab | "dans" | "weekly" | "progress" | "practice";
 
 interface DanBrowserItem {
   beatmap_id: number;
@@ -277,6 +282,13 @@ function InnerApp() {
   const [dismissedCount, setDismissedCount] = useState(0);
 
   const [activeTab, setActiveTab] = useState<ExtendedTab>("warmup");
+  const [similarTargetId, setSimilarTargetId] = useState<number | null>(null);
+  const [compareTargetId, setCompareTargetId] = useState<number | null>(null);
+  const [playedBeatmapIds, setPlayedBeatmapIds] = useState<Set<number>>(() => new Set());
+  const [playedIdsLoaded, setPlayedIdsLoaded] = useState<boolean>(false);
+  const [retriedIds, setRetriedIds] = useState<Set<number>>(() => new Set());
+  const [autoWeakestStyle, setAutoWeakestStyle] = useState<string>("");
+  const danReqSeqRef = useRef<number>(0);
   const [danFamily, setDanFamily] = useState<"rice" | "ln">("rice");
   const [danTier, setDanTier] = useState<number>(11);
   const [danWide, setDanWide] = useState<boolean>(false);
@@ -673,6 +685,7 @@ function InnerApp() {
           nomodOnly: nomodOnlyArg,
         });
         setPushResult(res);
+        if (!style && res.target_style) setAutoWeakestStyle(res.target_style);
       } catch (err) {
         const msg = typeof err === "string" ? translateBackend(err) : t("toastPushError");
         setTabError(msg);
@@ -823,6 +836,33 @@ function InnerApp() {
       if (unlisten) unlisten();
     };
   }, [pushToast, lang]);
+
+  const loadPlayedIds = useCallback(async () => {
+    try {
+      const ids = await invoke<number[]>("get_played_beatmap_ids");
+      setPlayedBeatmapIds(new Set(ids));
+      setPlayedIdsLoaded(true);
+      try {
+        const rep = await invoke<{ retry_summaries?: { beatmap_id: number }[] }>("get_progress_report");
+        if (rep?.retry_summaries) setRetriedIds(new Set(rep.retry_summaries.map((r) => r.beatmap_id)));
+      } catch {}
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!configured) return;
+    void loadPlayedIds();
+    const timer = window.setInterval(() => {
+      void invoke("check_warmup_progress")
+        .catch(() => {})
+        .finally(() => {
+          void loadPlayedIds();
+        });
+    }, 35_000);
+    return () => window.clearInterval(timer);
+  }, [configured, loadPlayedIds]);
 
   useEffect(() => {
     if (!configured || warmupComplete) return;
@@ -1210,6 +1250,7 @@ function InnerApp() {
     ) => {
       setLoadingDans(true);
       setTabError(null);
+      const seq = ++danReqSeqRef.current;
       try {
         const res = await invoke<DanBrowserResult>("get_dan_browser_recommendations", {
           family: fam,
@@ -1221,12 +1262,14 @@ function InnerApp() {
           analyzeBudget: budget,
           limit: 60,
         });
+        if (seq !== danReqSeqRef.current) return;
         setDanResult(res);
       } catch (err) {
+        if (seq !== danReqSeqRef.current) return;
         const msg = typeof err === "string" ? translateBackend(err) : (lang === "en" ? "Failed to load Dan maps" : "Błąd ładowania map Dan");
         setTabError(msg);
       } finally {
-        setLoadingDans(false);
+        if (seq === danReqSeqRef.current) setLoadingDans(false);
       }
     },
     [danFamily, danTier, danWide, danSkill, danRate, danOnlyNew, translateBackend, lang]
@@ -1439,6 +1482,16 @@ function InnerApp() {
 
           <button
             type="button"
+            className={`nav-tab ${activeTab === "weekly" ? "active" : ""}`}
+            onClick={() => switchTab("weekly")}
+            title={lang === "en" ? "New 4K maps ranked this week (auto-checks & downloads)" : "Nowe mapy 4K z tego tygodnia (auto-sprawdzanie i pobieranie)"}
+          >
+            <Calendar size={15} />
+            {lang === "en" ? "New" : "Nowe"}
+          </button>
+
+          <button
+            type="button"
             className={`nav-tab ${activeTab === "push" ? "active" : ""}`}
             onClick={() => switchTab("push")}
             title={t("tabPushPpTitle")}
@@ -1455,6 +1508,26 @@ function InnerApp() {
           >
             <Trophy size={15} />
             {lang === "en" ? "Dans" : "Dany"}
+          </button>
+
+          <button
+            type="button"
+            className={`nav-tab ${activeTab === "progress" ? "active" : ""}`}
+            onClick={() => switchTab("progress")}
+            title={lang === "en" ? "Weekly improvement & Before -> Now" : "Wykres post\u0119pu i por\u00f3wnania Przed \u2192 Teraz"}
+          >
+            <Activity size={15} />
+            {lang === "en" ? "Progress" : "Post\u0119p"}
+          </button>
+
+          <button
+            type="button"
+            className={`nav-tab ${activeTab === "practice" ? "active" : ""}`}
+            onClick={() => switchTab("practice")}
+            title={lang === "en" ? "Personalized 5-session Dan training plan" : "Tw\u00f3j plan treningowy pod s\u0142absze skille (dan-calc)"}
+          >
+            <Target size={15} />
+            {lang === "en" ? "Train" : "Trening"}
           </button>
 
           <button
@@ -1851,19 +1924,6 @@ function InnerApp() {
                 ))}
               </select>
             </div>
-
-            <div className="pill-group">
-              {moodOptions.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  className={`pill-btn ${mood === m.id ? "active" : ""}`}
-                  onClick={() => setMood(m.id)}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
           </div>
 
           {warmupPlan?.library_too_small && (
@@ -2045,7 +2105,7 @@ function InnerApp() {
         <>
           <div className="controls-row">
             <div className="pill-group">
-              {styleOptions.slice(0, 7).map((s) => (
+              {styleOptions.map((s) => (
                 <button
                   key={s.id}
                   type="button"
@@ -2226,7 +2286,7 @@ function InnerApp() {
                     <div className="card-top-badges">
                       <div className="badge-row">
                         <span className="badge">{statusLabel(row.beatmap.ranked_status)}</span>
-                        {!row.beatmap.in_lazer_library && <span className="badge new">{t("newBadge")}</span>}
+                        {(playedIdsLoaded ? !playedBeatmapIds.has(row.beatmap.beatmap_id) : !row.beatmap.in_lazer_library) && <span className="badge new">{t("newBadge")}</span>}
                         {row.beatmap.is_stamina_trap && <span className="badge push">Stamina</span>}
                         <span className="badge ln">LN {Math.round(row.beatmap.ln_ratio * 100)}%</span>
                         {(row.peer_count ?? 0) >= 2 && (
@@ -2292,6 +2352,10 @@ function InnerApp() {
                     </div>
                     <MiniWave profile={row.meta?.density_profile} title={t("densityWaveTooltip")} />
                     <MiniAudioPreview beatmapsetId={row.beatmap.beatmapset_id} />
+                    <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
+                      <button type="button" className="btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setSimilarTargetId(row.beatmap.beatmap_id)}>{lang === "en" ? "Similar" : "Podobne"}</button>
+                      {retriedIds.has(row.beatmap.beatmap_id) && <button type="button" className="btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setCompareTargetId(row.beatmap.beatmap_id)}>{lang === "en" ? "Before \u2192 Now" : "Przed \u2192 Teraz"}</button>}
+                    </div>
                     <div className="card-actions">
                       <button
                         type="button"
@@ -2431,7 +2495,7 @@ function InnerApp() {
                     void loadPushMode(onlyNewUnplayed, st);
                   }}
                 >
-                  <option value="">{t("weakestStyleOption")} ({pushResult?.target_style || "auto"})</option>
+                  <option value="">{t("weakestStyleOption")} ({autoWeakestStyle || pushResult?.target_style || "auto"})</option>
                   {styleOptions.filter((s) => s.id !== "all").map((s) => (
                     <option key={s.id} value={s.id}>
                       {t("stylePrefix")} {s.label}
@@ -2534,7 +2598,7 @@ function InnerApp() {
                   </button>
                 </div>
 
-                <div className="pp-range-group" title={t("ppCustomRangeTitle")}>
+                {pushSubTab === "pp_farm" && (<div className="pp-range-group" title={t("ppCustomRangeTitle")}>
                   <span>{t("minPpLabel")}</span>
                   <input
                     type="number"
@@ -2580,7 +2644,7 @@ function InnerApp() {
                   >
                     {t("ppAutoBtn")}
                   </button>
-                </div>
+                </div>)}
 
                 <div className="duration-slider-group">
                   <span>{lang === "en" ? "Results:" : "Ile map:"} <strong>{mapsLimit}</strong></span>
@@ -2738,7 +2802,7 @@ function InnerApp() {
                           {item.rate_pct !== 100 && (
                             <span className="badge rate">{item.rate_pct === 150 ? "DT 1.50x" : "HT 0.75x"}</span>
                           )}
-                          {item.is_new_unplayed && <span className="badge new">{t("newBadge")}</span>}
+                          {(playedIdsLoaded ? !playedBeatmapIds.has(item.beatmap_id) : item.is_new_unplayed) && <span className="badge new">{t("newBadge")}</span>}
                           <span className="badge ln" title={lang === "en" ? "Share of hold (long) notes" : "Udział nut typu hold (przytrzymywanych)"}>LN {Math.round(item.ln_ratio * 100)}%</span>
                           {(() => {
                             const dl = (item as PpFarmItem & { dan_label?: string | null }).dan_label;
@@ -2810,6 +2874,10 @@ function InnerApp() {
                       </div>
                       <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
                       <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
+                      <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
+                        <button type="button" className="btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setSimilarTargetId(item.beatmap_id)}>{lang === "en" ? "Similar" : "Podobne"}</button>
+                        {retriedIds.has(item.beatmap_id) && <button type="button" className="btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setCompareTargetId(item.beatmap_id)}>{lang === "en" ? "Before \u2192 Now" : "Przed \u2192 Teraz"}</button>}
+                      </div>
                       <div className="card-actions">
                         <button
                           type="button"
@@ -2857,6 +2925,9 @@ function InnerApp() {
                       <div className="badge-row">
                         <span className="badge push">{item.push_direction.toUpperCase()}</span>
                         <span className="badge rate">Rate {(item.rate_pct / 100).toFixed(2)}x</span>
+                        {(playedIdsLoaded ? !playedBeatmapIds.has(item.beatmap_id) : Boolean(item.is_new_unplayed)) && <span className="badge new">{t("newBadge")}</span>}
+                        {typeof item.ln_ratio === "number" && <span className="badge ln">LN {Math.round(item.ln_ratio * 100)}%</span>}
+                        {item.dan_label && <span className="badge">{item.dan_label}</span>}
                         {item.is_ranked_pp === false && (
                           <span className="badge">Unranked / Practice</span>
                         )}
@@ -2883,7 +2954,7 @@ function InnerApp() {
                                 sr: item.rosu_sr,
                                 bpm: item.effective_bpm,
                                 drain_sec: item.drain_sec,
-                                ln_ratio: 0,
+                                ln_ratio: item.ln_ratio ?? 0,
                                 style: item.dominant_style,
                                 rate_pct: item.rate_pct,
                                 in_lazer_library: item.in_lazer_library,
@@ -2929,6 +3000,10 @@ function InnerApp() {
                     </div>
                     <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
                     <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
+                    <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
+                      <button type="button" className="btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setSimilarTargetId(item.beatmap_id)}>{lang === "en" ? "Similar" : "Podobne"}</button>
+                      {retriedIds.has(item.beatmap_id) && <button type="button" className="btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setCompareTargetId(item.beatmap_id)}>{lang === "en" ? "Before \u2192 Now" : "Przed \u2192 Teraz"}</button>}
+                    </div>
                     <div className="card-actions">
                       <button
                         type="button"
@@ -3157,7 +3232,7 @@ function InnerApp() {
                         {item.rate_pct !== 100 && (
                           <span className="badge rate">{item.rate_pct === 150 ? "DT 1.50x" : "HT 0.75x"}</span>
                         )}
-                        {item.is_new_unplayed && <span className="badge new">{t("newBadge")}</span>}
+                        {(playedIdsLoaded ? !playedBeatmapIds.has(item.beatmap_id) : item.is_new_unplayed) && <span className="badge new">{t("newBadge")}</span>}
                         <span className="badge ln">LN {Math.round(item.ln_ratio * 100)}%</span>
                         {item.peer_count >= 2 && (
                           <span className="badge peers" title={t("peerBadgeTitle")}>
@@ -3226,6 +3301,10 @@ function InnerApp() {
                     </div>
                     <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
                     <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
+                    <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
+                      <button type="button" className="btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setSimilarTargetId(item.beatmap_id)}>{lang === "en" ? "Similar" : "Podobne"}</button>
+                      {retriedIds.has(item.beatmap_id) && <button type="button" className="btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setCompareTargetId(item.beatmap_id)}>{lang === "en" ? "Before \u2192 Now" : "Przed \u2192 Teraz"}</button>}
+                    </div>
                     <div className="card-actions">
                       <button
                         type="button"
@@ -3247,6 +3326,60 @@ function InnerApp() {
             </div>
           )}
         </>
+      )}
+
+      {/* WEEKLY NEW TAB */}
+      {activeTab === "weekly" && (
+        <WeeklyNewTab
+          lang={lang}
+          openingMapIds={openingMapIds}
+          queueIds={queueIds}
+          playedBeatmapIds={playedBeatmapIds}
+          playedIdsLoaded={playedIdsLoaded}
+          onOpenBeatmap={(id, title) => void handleOpenBeatmap(id, title)}
+          onOpenSimilar={(id) => setSimilarTargetId(id)}
+          onToggleQueueById={(id) => {
+            void invoke<boolean>("toggle_queue", { beatmapId: id, add: !queueIds.has(id) })
+              .then(async (added) => {
+                await loadQueue();
+                pushToast(added ? t("toastQueueAdded") : t("toastQueueRemoved"), "success");
+              })
+              .catch(() => pushToast(t("toastQueueError"), "error"));
+          }}
+          onNotify={pushToast}
+        />
+      )}
+
+      {/* PROGRESS TAB */}
+      {activeTab === "progress" && (
+        <ProgressTab
+          lang={lang}
+          onOpenCompare={(id) => setCompareTargetId(id)}
+          onOpenSimilar={(id) => setSimilarTargetId(id)}
+          onOpenBeatmap={(id, title) => void handleOpenBeatmap(id, title)}
+        />
+      )}
+
+      {/* PRACTICE PLAN TAB */}
+      {activeTab === "practice" && (
+        <PracticePlanTab
+          lang={lang}
+          openingMapIds={openingMapIds}
+          queueIds={queueIds}
+          playedBeatmapIds={playedBeatmapIds}
+          playedIdsLoaded={playedIdsLoaded}
+          onOpenBeatmap={(id, title) => void handleOpenBeatmap(id, title)}
+          onOpenSimilar={(id) => setSimilarTargetId(id)}
+          onToggleQueueById={(id) => {
+            void invoke<boolean>("toggle_queue", { beatmapId: id, add: !queueIds.has(id) })
+              .then(async (added) => {
+                await loadQueue();
+                pushToast(added ? t("toastQueueAdded") : t("toastQueueRemoved"), "success");
+              })
+              .catch(() => pushToast(t("toastQueueError"), "error"));
+          }}
+          onNotify={pushToast}
+        />
       )}
 
       {/* LUCKY MAP TAB */}
@@ -3659,6 +3792,34 @@ function InnerApp() {
             </pre>
           </div>
         </div>
+      )}
+
+      {compareTargetId !== null && (
+        <BeforeAfterModal
+          beatmapId={compareTargetId}
+          lang={lang}
+          onClose={() => setCompareTargetId(null)}
+        />
+      )}
+
+      {similarTargetId !== null && (
+        <SimilarMapsModal
+          beatmapId={similarTargetId}
+          lang={lang}
+          openingMapIds={openingMapIds}
+          queueIds={queueIds}
+          onOpenBeatmap={(id, title) => void handleOpenBeatmap(id, title)}
+          onSelectAnother={(id) => setSimilarTargetId(id)}
+          onToggleQueueById={(id) => {
+            void invoke<boolean>("toggle_queue", { beatmapId: id, add: !queueIds.has(id) })
+              .then(async (added) => {
+                await loadQueue();
+                pushToast(added ? t("toastQueueAdded") : t("toastQueueRemoved"), "success");
+              })
+              .catch(() => pushToast(t("toastQueueError"), "error"));
+          }}
+          onClose={() => setSimilarTargetId(null)}
+        />
       )}
 
       <div className="toast-stack">

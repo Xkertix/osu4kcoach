@@ -219,6 +219,9 @@ export interface PushItem {
   push_direction: string;
   rosu_sr: number;
   expected_acc: number;
+  ln_ratio?: number;
+  is_new_unplayed?: boolean;
+  dan_label?: string | null;
   potential_pp: number;
   drain_sec: number;
   effective_bpm: number;
