@@ -209,9 +209,13 @@ async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateRes
         .db
         .get_config()
         .map_err(|e| format!("Błąd bazy danych: {e}"))?;
+    let has_worker_oauth = state.db.has_worker_oauth_token();
     let has_api_keys = raw_config
         .as_ref()
-        .map(|c| !c.client_id.trim().is_empty() && !c.client_secret.trim().is_empty())
+        .map(|c| {
+            (!c.client_id.trim().is_empty() && !c.client_secret.trim().is_empty())
+                || has_worker_oauth
+        })
         .unwrap_or(false);
     let configured = raw_config
         .as_ref()
@@ -235,6 +239,171 @@ async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateRes
     })
 }
 
+fn make_oauth_nonce() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = String::with_capacity(64);
+    for i in 0..4u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
+fn oauth_url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn oauth_url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[tauri::command]
+async fn connect_with_osu_browser(state: State<'_, AppState>) -> Result<PlayerProfile, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Nie uda\u{0142}o si\u{0119} uruchomi\u{0107} lokalnego odbiornika: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("B\u{0142}\u{0105}d adresu lokalnego: {e}"))?
+        .port();
+    let nonce = make_oauth_nonce();
+    let redirect_uri = format!("{}/callback", osu_api::OAUTH_WORKER_URL);
+    let auth_url = format!(
+        "https://osu.ppy.sh/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope=public%20identify&state={}.{}",
+        osu_api::PUBLIC_OSU_CLIENT_ID,
+        oauth_url_encode(&redirect_uri),
+        port,
+        nonce
+    );
+
+    if tauri_plugin_opener::open_url(&auth_url, None::<&str>).is_err() {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &auth_url])
+            .spawn();
+    }
+
+    let ok_html = "<!doctype html><meta charset=utf-8><body style='font-family:system-ui,sans-serif;background:#14121d;color:#fff;padding:48px;text-align:center'><h2>\u{2713} Po\u{0142}\u{0105}czono z osu!</h2><p style='color:#a1a1aa'>Mo\u{017c}esz zamkn\u{0105}\u{0107} t\u{0119} kart\u{0119} i wr\u{00f3}ci\u{0107} do osu!mania 4K Coach.</p></body>";
+    let err_html = "<!doctype html><meta charset=utf-8><body style='font-family:system-ui,sans-serif;background:#14121d;color:#fff;padding:48px;text-align:center'><h2>Anulowano logowanie</h2><p style='color:#a1a1aa'>Mo\u{017c}esz zamkn\u{0105}\u{0107} t\u{0119} kart\u{0119} i spr\u{00f3}bowa\u{0107} ponownie w aplikacji.</p></body>";
+
+    let code = tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        loop {
+            let (mut sock, _) = listener
+                .accept()
+                .await
+                .map_err(|e| format!("B\u{0142}\u{0105}d po\u{0142}\u{0105}czenia callback: {e}"))?;
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let target = first_line.split_whitespace().nth(1).unwrap_or("");
+            if !target.starts_with("/callback") {
+                let r = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(r.as_bytes()).await;
+                let _ = sock.flush().await;
+                continue;
+            }
+
+            let query = target.split_once('?').map(|x| x.1).unwrap_or("");
+            let mut got_code = String::new();
+            let mut got_state = String::new();
+            let mut got_err = String::new();
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    match k {
+                        "code" => got_code = oauth_url_decode(v),
+                        "state" => got_state = oauth_url_decode(v),
+                        "error" => got_err = oauth_url_decode(v),
+                        _ => {}
+                    }
+                }
+            }
+
+            if !got_err.is_empty() {
+                let r = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_html}", err_html.len());
+                let _ = sock.write_all(r.as_bytes()).await;
+                let _ = sock.flush().await;
+                return Err("Anulowano logowanie w przegl\u{0105}darce.".to_string());
+            }
+
+            if got_state != nonce || got_code.is_empty() {
+                let r = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_html}", err_html.len());
+                let _ = sock.write_all(r.as_bytes()).await;
+                let _ = sock.flush().await;
+                return Err("Nieprawid\u{0142}owy token bezpiecze\u{0144}stwa (state). Spr\u{00f3}buj ponownie.".to_string());
+            }
+
+            let r = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_html}", ok_html.len());
+            let _ = sock.write_all(r.as_bytes()).await;
+            let _ = sock.flush().await;
+            return Ok(got_code);
+        }
+    })
+    .await
+    .map_err(|_| "Min\u{0105}\u{0142} czas oczekiwania na logowanie (3 min).".to_string())??;
+
+    let (access_token, refresh_token, expires_in) = state.api.exchange_worker_oauth_code(&code).await?;
+    let (uid, username) = state.api.fetch_me_mania_identity(&access_token).await?;
+
+    let existing = state.db.get_config().ok().flatten();
+    let cfg = AppConfig {
+        username: username.clone(),
+        client_id: existing.as_ref().map(|c| c.client_id.clone()).unwrap_or_default(),
+        client_secret: existing.as_ref().map(|c| c.client_secret.clone()).unwrap_or_default(),
+        user_id: Some(uid),
+        avatar_url: existing.as_ref().and_then(|c| c.avatar_url.clone()),
+        country_code: existing.as_ref().and_then(|c| c.country_code.clone()),
+        pp: existing.as_ref().and_then(|c| c.pp),
+        global_rank: existing.as_ref().and_then(|c| c.global_rank),
+        lazer_path: existing.and_then(|c| c.lazer_path),
+    };
+    state
+        .db
+        .save_config(&cfg)
+        .map_err(|e| format!("Nie uda\u{0142}o si\u{0119} zapisa\u{0107} konfiguracji: {e}"))?;
+    state
+        .db
+        .save_worker_token(&access_token, refresh_token.as_deref(), expires_in)
+        .map_err(|e| format!("Nie uda\u{0142}o si\u{0119} zapisa\u{0107} tokena: {e}"))?;
+
+    build_or_refresh_profile(&state.db, &state.api, &username).await
+}
 #[tauri::command]
 async fn save_and_connect(
     state: State<'_, AppState>,
@@ -1711,6 +1880,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_initial_state,
             save_and_connect,
+            connect_with_osu_browser,
             save_lazer_path,
             refresh_profile,
             refresh_recent_scores,

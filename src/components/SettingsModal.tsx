@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Download, EyeOff, FolderSearch, Loader2, RefreshCw, RotateCcw, Search, Trash2, X } from "lucide-react";
+import { Download, ExternalLink, EyeOff, FolderSearch, Loader2, RefreshCw, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { PublicAppConfig } from "../types";
 import { useI18n } from "../i18n";
 
@@ -55,6 +55,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [clientSecret, setClientSecret] = useState("");
   const [lazerPath, setLazerPath] = useState(config.lazer_path ?? "");
   const [busy, setBusy] = useState(false);
+  const [oauthBusy, setOauthBusy] = useState(false);
+  const [oauthError, setOauthError] = useState<string | null>(null);
 
   const [hiddenOpen, setHiddenOpen] = useState(false);
   const [hiddenLoading, setHiddenLoading] = useState(false);
@@ -158,6 +160,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             >
               {t("langNameEn")}
             </button>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 4 }}>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={oauthBusy || busy}
+            style={{ width: "100%", justifyContent: "center" }}
+            onClick={async () => {
+              setOauthError(null);
+              setOauthBusy(true);
+              try {
+                await invoke("connect_with_osu_browser");
+                window.location.reload();
+              } catch (err) {
+                setOauthError(typeof err === "string" ? err : String(err));
+                setOauthBusy(false);
+              }
+            }}
+          >
+            {oauthBusy ? (
+              <>
+                <Loader2 size={15} style={{ animation: "spin 1s linear infinite" }} />
+                {lang === "en" ? "Waiting for browser..." : "Czekam na przegl\u0105dark\u0119..."}
+              </>
+            ) : (
+              <>
+                <ExternalLink size={15} />
+                {lang === "en" ? "Connect with osu! (browser, 1 click)" : "Po\u0142\u0105cz z osu! (przegl\u0105darka, 1 klik)"}
+              </>
+            )}
+          </button>
+          {oauthError && <div style={{ fontSize: 12, color: "#fca5a5" }}>{oauthError}</div>}
+          <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
+            {lang === "en" ? "Or keep your manual API keys below:" : "Albo zostaw poni\u017cej w\u0142asne klucze API:"}
           </div>
         </div>
 

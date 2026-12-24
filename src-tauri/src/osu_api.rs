@@ -10,6 +10,8 @@ const USER_AGENT: &str = "OsuManiaCoach/0.1.1";
 const DOWNLOAD_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub const MAX_OSZ_DOWNLOAD_BYTES: usize = 200 * 1024 * 1024;
 pub const MAX_OSU_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
+pub const OAUTH_WORKER_URL: &str = "https://osu4kcoach-auth.xkertix.workers.dev";
+pub const PUBLIC_OSU_CLIENT_ID: &str = "79736";
 const API_MAX_TOKENS: f64 = 15.0;
 const API_REFILL_PER_SEC: f64 = 1.0; // <= 60 req/min
 const MIRROR_MAX_TOKENS: f64 = 24.0;
@@ -195,9 +197,100 @@ impl OsuClient {
         }
     }
 
+    pub async fn exchange_worker_oauth_code(&self, code: &str) -> Result<(String, Option<String>, i64), String> {
+        let url = format!("{OAUTH_WORKER_URL}/token");
+        let resp = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({ "code": code }))
+            .send()
+            .await
+            .map_err(|e| format!("B\u{0142}\u{0105}d po\u{0142}\u{0105}czenia z serwerem logowania: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Nie uda\u{0142}o si\u{0119} wymieni\u{0107} kodu logowania (HTTP {}).", resp.status()));
+        }
+        let json: Value = resp.json().await.map_err(|e| format!("B\u{0142}\u{0119}dna odpowied\u{017a} OAuth: {e}"))?;
+        let access_token = json
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Brak access_token z serwera logowania.".to_string())?
+            .to_string();
+        let refresh_token = json
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let expires_in = json.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(86400);
+        Ok((access_token, refresh_token, expires_in))
+    }
+
+    pub async fn refresh_worker_token(&self, refresh_token: &str) -> Result<(String, Option<String>, i64), String> {
+        let url = format!("{OAUTH_WORKER_URL}/refresh");
+        let resp = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({ "refresh_token": refresh_token }))
+            .send()
+            .await
+            .map_err(|e| format!("B\u{0142}\u{0105}d od\u{015b}wie\u{017c}ania sesji osu!: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Sesja osu! wygas\u{0142}a (HTTP {}).", resp.status()));
+        }
+        let json: Value = resp.json().await.map_err(|e| format!("B\u{0142}\u{0119}dna odpowied\u{017a} od\u{015b}wie\u{017c}ania: {e}"))?;
+        let access_token = json
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Brak access_token przy od\u{015b}wie\u{017c}aniu.".to_string())?
+            .to_string();
+        let new_rt = json
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let expires_in = json.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(86400);
+        Ok((access_token, new_rt, expires_in))
+    }
+
+    pub async fn fetch_me_mania_identity(&self, bearer_token: &str) -> Result<(i64, String), String> {
+        let resp = self
+            .http
+            .get("https://osu.ppy.sh/api/v2/me/mania")
+            .bearer_auth(bearer_token)
+            .send()
+            .await
+            .map_err(|e| format!("Nie uda\u{0142}o si\u{0119} odczyta\u{0107} profilu osu!: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("B\u{0142}\u{0105}d pobierania profilu /me (HTTP {}).", resp.status()));
+        }
+        let v: Value = resp.json().await.map_err(|e| format!("B\u{0142}\u{0119}dny JSON profilu: {e}"))?;
+        let uid = v.get("id").and_then(|x| x.as_i64()).ok_or_else(|| "Brak ID gracza w profilu.".to_string())?;
+        let uname = v.get("username").and_then(|x| x.as_str()).ok_or_else(|| "Brak nicku w profilu.".to_string())?.to_string();
+        Ok((uid, uname))
+    }
     async fn get_token(&self) -> Result<String, String> {
         if let Ok(Some(tok)) = self.db.get_valid_token() {
             return Ok(tok);
+        }
+        if let Ok(Some((_, _, Some(rt), mode))) = self.db.get_token_record() {
+            if mode == "worker_oauth" && !rt.trim().is_empty() {
+                match self.refresh_worker_token(rt.trim()).await {
+                    Ok((new_at, new_rt, exp)) => {
+                        let _ = self.db.save_worker_token(&new_at, new_rt.as_deref().or(Some(rt.trim())), exp);
+                        return Ok(new_at);
+                    }
+                    Err(e) => {
+                        let has_manual = self
+                            .db
+                            .get_config()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|c| !c.client_id.trim().is_empty() && !c.client_secret.trim().is_empty());
+                        if !has_manual {
+                            return Err(format!("{e} Kliknij ponownie 'Po\u{0142}\u{0105}cz z osu!' w Ustawieniach."));
+                        }
+                    }
+                }
+            }
         }
         let cfg = self
             .db

@@ -651,6 +651,14 @@ impl Database {
         )?;
         ensure_columns(
             &conn,
+            "oauth_token",
+            &[
+                ("refresh_token", "TEXT"),
+                ("auth_mode", "TEXT NOT NULL DEFAULT 'client_credentials'"),
+            ],
+        )?;
+        ensure_columns(
+            &conn,
             "daily_warmup",
             &[
                 ("started_at", "INTEGER NOT NULL DEFAULT 0"),
@@ -912,12 +920,49 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO oauth_token (id, access_token, expires_at) VALUES (1, ?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET access_token = excluded.access_token, expires_at = excluded.expires_at",
+             ON CONFLICT(id) DO UPDATE SET access_token = excluded.access_token, expires_at = excluded.expires_at, refresh_token = NULL, auth_mode = 'client_credentials'",
             params![token, expires_at],
         )?;
         Ok(())
     }
 
+        pub fn save_worker_token(&self, token: &str, refresh_token: Option<&str>, expires_in: i64) -> SqlResult<()> {
+        let expires_at = chrono::Utc::now().timestamp() + expires_in;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO oauth_token (id, access_token, expires_at, refresh_token, auth_mode) VALUES (1, ?1, ?2, ?3, 'worker_oauth')
+             ON CONFLICT(id) DO UPDATE SET
+               access_token = excluded.access_token,
+               expires_at = excluded.expires_at,
+               refresh_token = excluded.refresh_token,
+               auth_mode = 'worker_oauth'",
+            params![token, expires_at, refresh_token],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_token_record(&self) -> SqlResult<Option<(String, i64, Option<String>, String)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT access_token, expires_at, refresh_token, auth_mode FROM oauth_token WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+    }
+
+    pub fn has_worker_oauth_token(&self) -> bool {
+        let Ok(conn) = self.conn.lock() else { return false; };
+        conn.query_row(
+            "SELECT 1 FROM oauth_token WHERE id = 1 AND auth_mode = 'worker_oauth' AND (expires_at > ?1 OR (refresh_token IS NOT NULL AND refresh_token != ''))",
+            params![chrono::Utc::now().timestamp()],
+            |_| Ok(true),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
     pub fn save_player_snapshot(&self, profile: &PlayerProfile) -> SqlResult<()> {
         let json = serde_json::to_string(profile).unwrap_or_default();
         let now = chrono::Utc::now().timestamp();
