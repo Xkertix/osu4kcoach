@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Activity, AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
+import { Activity, CheckCircle2, RefreshCw } from "lucide-react";
 
 interface ReplayCandidate {
   sha256: string;
@@ -143,8 +143,6 @@ export function useReplayDiagnosticsBackground(liveSyncVersion: number): ReplayD
         return;
       }
 
-      // After initial 200 plays, auto-runs only process strictly NEW replays.
-      // Older backlog is only scanned when the user clicks "Skanuj starsze".
       let queueToRun = q.candidates;
       if (!includeOlder && q.total_analyzed >= BATCH_LIMIT) {
         try {
@@ -157,7 +155,7 @@ export function useReplayDiagnosticsBackground(liveSyncVersion: number): ReplayD
       }
       if (queueToRun.length === 0) {
         setHasMore(q.total_queued > 0);
-        setRemaining(queueToRun.length);
+        setRemaining(q.total_queued);
         setVersion((v) => v + 1);
         return;
       }
@@ -234,9 +232,7 @@ export function useReplayDiagnosticsBackground(liveSyncVersion: number): ReplayD
               });
             }
           }
-        } catch {
-          // Ignore single replay failure and continue queue
-        }
+        } catch { /* continue queue */ }
         if (mountedRef.current) {
           setRemaining(Math.max(0, queueToRun.length - idx));
         }
@@ -244,13 +240,13 @@ export function useReplayDiagnosticsBackground(liveSyncVersion: number): ReplayD
       }
 
       if (mountedRef.current) {
-        const left = q.total_queued > idx;
-        setHasMore(left);
-        setRemaining(Math.max(0, q.total_queued - idx));
+        const backlogLeft = Math.max(0, q.total_queued - idx);
+        setHasMore(backlogLeft > 0);
+        setRemaining(backlogLeft);
         setVersion((v) => v + 1);
       }
     } catch {
-      // Keep UI quiet on background scan failure
+      /* keep quiet */
     } finally {
       activeRef.current = false;
       if (mountedRef.current) setRunning(false);
@@ -289,9 +285,22 @@ export function useReplayDiagnosticsBackground(liveSyncVersion: number): ReplayD
   };
 }
 
-function fmtMs(v: number): string {
+function fmtSignedMs(v: number): string {
   const s = v > 0 ? "+" : "";
   return `${s}${v.toFixed(1)} ms`;
+}
+
+function fmtEarlyLate(v: number, en: boolean): string {
+  if (Math.abs(v) < 2.0) return en ? "right on time" : "r\u00f3wno w punkt";
+  const abs = Math.abs(v).toFixed(1);
+  if (v < 0) return en ? `${abs} ms early` : `${abs} ms za wcze\u015bnie`;
+  return en ? `${abs} ms late` : `${abs} ms za p\u00f3\u017ano`;
+}
+
+function fmtShortTiming(v: number, en: boolean): string {
+  if (Math.abs(v) < 2.0) return en ? "on time" : "r\u00f3wno";
+  const s = v > 0 ? "+" : "";
+  return `${s}${v.toFixed(1)} ${v < 0 ? (en ? "early" : "wcz.") : (en ? "late" : "p\u00f3\u017a.")}`;
 }
 
 function fmtDateShort(ts: number, lang: string): string {
@@ -302,20 +311,22 @@ function fmtDateShort(ts: number, lang: string): string {
   });
 }
 
-function formatModBadges(modsJson: string, ratePct: number): string {
+function formatModBadgeIfNonDefault(modsJson: string, ratePct: number): string | null {
   let parts: string[] = [];
   try {
     const arr = JSON.parse(modsJson);
     if (Array.isArray(arr)) {
-      parts = arr.map((m) => String(typeof m === "string" ? m : m?.acronym || "").toUpperCase()).filter(Boolean);
+      parts = arr
+        .map((m) => String(typeof m === "string" ? m : m?.acronym || "").toUpperCase())
+        .filter((p) => p && p !== "4K");
     }
   } catch { /* ignore */ }
-  const label = parts.filter((p) => p !== "4K").join("");
+  const modsStr = parts.join("");
   if (ratePct !== 100) {
     const rx = `${(ratePct / 100).toFixed(2)}x`;
-    return label ? `${label} ${rx}` : rx;
+    return modsStr ? `${modsStr} ${rx}` : rx;
   }
-  return label || "NM";
+  return modsStr || null;
 }
 
 export const ReplayDiagnosticsPanel: React.FC<{
@@ -329,47 +340,97 @@ export const ReplayDiagnosticsPanel: React.FC<{
 
   const load = useCallback(async () => {
     try {
-      const res = await invoke<ReplayDiagnosticsSummary>("get_replay_diagnostics_summary", {
-        days,
-        style,
-      });
+      const res = await invoke<ReplayDiagnosticsSummary>("get_replay_diagnostics_summary", { days, style });
       setSummary(res);
-    } catch {
-      /* ignore */
-    } finally {
-      setLoading(false);
-    }
+    } catch { /* ignore */ }
+    finally { setLoading(false); }
   }, [days, style]);
 
-  useEffect(() => {
-    void load();
-  }, [load, diagStatus?.version]);
+  useEffect(() => { void load(); }, [load, diagStatus?.version]);
 
   const en = lang === "en";
+  const keyNames = en
+    ? ["left out", "left mid", "right mid", "right out"]
+    : ["lewy zewn.", "lewy \u015brod.", "prawy \u015brod.", "prawy zewn."];
+
   const weakestColIdx = (() => {
     if (!summary || summary.col_plays_count === 0) return -1;
-    let best = 0;
-    for (let i = 1; i < 4; i++) {
-      if (summary.col_avg_acc[i] < summary.col_avg_acc[best]) best = i;
-    }
-    return best;
+    let idx = 0;
+    for (let i = 1; i < 4; i++) if (summary.col_avg_acc[i] < summary.col_avg_acc[idx]) idx = i;
+    return idx;
   })();
 
-  const offsetVerdict = (() => {
+  const mostMissIdx = (() => {
+    if (!summary || summary.col_plays_count === 0) return -1;
+    let idx = 0;
+    for (let i = 1; i < 4; i++) if (summary.col_total_miss[i] > summary.col_total_miss[idx]) idx = i;
+    return idx;
+  })();
+
+  const timingTitle = !summary || summary.total_filtered === 0
+    ? ""
+    : Math.abs(summary.avg_offset_ms) < 3.5
+      ? (en ? "Right on beat" : "R\u00f3wno w punkt")
+      : summary.avg_offset_ms < 0
+        ? (en ? "Slightly early" : "Lekko za wcze\u015bnie")
+        : (en ? "Slightly late" : "Lekko za p\u00f3\u017ano");
+
+  const spreadLabel = !summary
+    ? ""
+    : summary.avg_std_ms <= 22
+      ? (en ? "very steady" : "bardzo r\u00f3wne")
+      : summary.avg_std_ms <= 30
+        ? (en ? "good consistency" : "dobra r\u00f3wno\u015b\u0107")
+        : (en ? "quite spread out" : "du\u017cy rozrzut");
+
+  const staminaState = !summary || summary.total_filtered === 0
+    ? { color: "var(--text-muted)", label: "" }
+    : summary.stamina_delta_acc > -0.9
+      ? { color: "#4ade80", label: en ? "Holding steady to the end" : "Trzymasz poziom do ko\u0144ca" }
+      : summary.stamina_delta_acc > -1.8
+        ? { color: "#fbbf24", label: en ? "Slight fade in 2nd half" : "Lekki spadek w 2. po\u0142owie" }
+        : { color: "#f87171", label: en ? "Big fade near the end" : "Du\u017cy spadek pod koniec" };
+
+  const mashState = !summary
+    ? { color: "#4ade80", label: "" }
+    : summary.avg_unmatched_pct < 1.0
+      ? { color: "#4ade80", label: en ? "Very clean" : "Bez chaosu" }
+      : summary.avg_unmatched_pct < 2.0
+        ? { color: "#fbbf24", label: en ? "Some extra taps" : "Troch\u0119 zb\u0119dnych klik\u00f3w" }
+        : { color: "#f87171", label: en ? "Too much mashing" : "Za du\u017co mashingu" };
+
+  const plainSummary = (() => {
     if (!summary || summary.total_filtered === 0) return "";
-    const m = summary.avg_offset_ms;
-    if (m <= -3.5) return en ? "Slightly early" : "Lekko za wcze\u015bnie";
-    if (m >= 3.5) return en ? "Slightly late" : "Lekko za p\u00f3\u017ano";
-    return en ? "Well centered" : "Bardzo r\u00f3wno";
+    const parts: string[] = [];
+    if (Math.abs(summary.avg_offset_ms) < 3.5 && summary.avg_unmatched_pct < 1.0) {
+      parts.push(en ? "Timing is centered and clean." : "Trafiasz r\u00f3wno i bez chaosu.");
+    } else if (Math.abs(summary.avg_offset_ms) >= 3.5) {
+      parts.push(en ? `You hit ${fmtEarlyLate(summary.avg_offset_ms, true)}.` : `Klikasz ${fmtEarlyLate(summary.avg_offset_ms, false)}.`);
+    }
+    if (summary.stamina_delta_acc <= -0.9) {
+      parts.push(en
+        ? `You lose ${Math.abs(summary.stamina_delta_acc).toFixed(1)}% in the 2nd half of maps.`
+        : `Najwi\u0119cej tracisz w ko\u0144c\u00f3wkach map (${summary.stamina_delta_acc.toFixed(1)}%).`);
+    }
+    if (weakestColIdx >= 0) {
+      parts.push(en
+        ? `Key ${weakestColIdx + 1} (${keyNames[weakestColIdx]}) has the lowest accuracy` + (mostMissIdx !== weakestColIdx ? `, key ${mostMissIdx + 1} misses the most.` : ".")
+        : `Klawisz ${weakestColIdx + 1} (${keyNames[weakestColIdx]}) ma najs\u0142absz\u0105 celno\u015b\u0107` + (mostMissIdx !== weakestColIdx ? `, a ${mostMissIdx + 1} robi najwi\u0119cej miss\u00f3w.` : "."));
+    }
+    if (summary.ln_plays_count >= 5 && Math.abs(summary.ln_tail_avg_ms) >= 5.0) {
+      parts.push(en
+        ? `On long notes, you release ${fmtEarlyLate(summary.ln_tail_avg_ms, true)}.`
+        : `D\u0142ugie nuty puszczasz ${fmtEarlyLate(summary.ln_tail_avg_ms, false)}.`);
+    }
+    return parts.join(" ");
   })();
 
-  const staminaColor = !summary || summary.total_filtered === 0
-    ? "var(--text-muted)"
-    : summary.stamina_delta_acc >= -0.6
-      ? "#4ade80"
-      : summary.stamina_delta_acc >= -1.8
-        ? "#fbbf24"
-        : "#f87171";
+  const skippedItems = !summary ? [] : [
+    summary.skipped_other_user > 0 ? `${summary.skipped_other_user} ${en ? "other players" : "cudze"}` : "",
+    summary.pending_missing_osu > 0 ? `${summary.pending_missing_osu} ${en ? "waiting for map file" : "czeka na pobranie mapy"}` : "",
+    summary.skipped_retry > 0 ? `${summary.skipped_retry} ${en ? "unfinished" : "niedoko\u0144czonych"}` : "",
+    summary.skipped_non_4k > 0 ? `${summary.skipped_non_4k} ${en ? "not 4K" : "nie-4K"}` : "",
+  ].filter(Boolean);
 
   return (
     <div className="warmup-bar" style={{ flexDirection: "column", flexWrap: "nowrap", alignItems: "stretch", gap: 12, padding: 16, height: "auto" }}>
@@ -377,7 +438,7 @@ export const ReplayDiagnosticsPanel: React.FC<{
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Activity size={17} color="#818cf8" />
           <strong style={{ fontSize: 15 }}>
-            {en ? "Replay diagnostics (osu!lazer)" : "Diagnoza z powt\u00f3rek (osu!lazer)"}
+            {en ? "What your replays say (osu!lazer)" : "Co m\u00f3wi\u0105 Twoje powt\u00f3rki (osu!lazer)"}
           </strong>
           {summary && summary.total_analyzed > 0 && (
             <span className="badge" style={{ background: "rgba(129,140,248,0.16)", color: "#a5b4fc", fontSize: 11 }}>
@@ -391,17 +452,17 @@ export const ReplayDiagnosticsPanel: React.FC<{
             <span style={{ fontSize: 11.5, color: "#a5b4fc", display: "flex", alignItems: "center", gap: 5 }}>
               <RefreshCw size={12} className="spin" />
               {en
-                ? `Background: ${diagStatus.acceptedThisBatch}/${diagStatus.batchLimit} (left ~${diagStatus.remaining})`
-                : `W tle: ${diagStatus.acceptedThisBatch}/${diagStatus.batchLimit} (w kolejce ~${diagStatus.remaining})`}
+                ? `Checking in background: ${diagStatus.acceptedThisBatch}/${diagStatus.batchLimit}`
+                : `Sprawdzam w tle: ${diagStatus.acceptedThisBatch}/${diagStatus.batchLimit}`}
             </span>
-          ) : diagStatus?.hasMore ? (
+          ) : diagStatus?.hasMore && diagStatus.remaining > 0 ? (
             <button type="button" className="btn-secondary" style={{ padding: "4px 9px", fontSize: 11.5 }} onClick={diagStatus.scanMore}>
-              {en ? `Scan older (${diagStatus.remaining})` : `Skanuj starsze (${diagStatus.remaining})`}
+              {en ? `Check older (${diagStatus.remaining})` : `Sprawd\u017a starsze (${diagStatus.remaining})`}
             </button>
           ) : summary && summary.total_analyzed > 0 ? (
             <span style={{ fontSize: 11.5, color: "#4ade80", display: "flex", alignItems: "center", gap: 4 }}>
               <CheckCircle2 size={12} />
-              {en ? "Saved in SQLite" : "Zapisane w SQLite"}
+              {en ? "Ready" : "Gotowe"}
             </span>
           ) : null}
         </div>
@@ -415,30 +476,18 @@ export const ReplayDiagnosticsPanel: React.FC<{
             [90, en ? "90 days" : "90 dni"],
             [null, en ? "All" : "Wszystkie"],
           ] as Array<[number | null, string]>).map(([val, label]) => (
-            <button
-              key={String(val)}
-              type="button"
-              className={days === val ? "btn-primary" : "btn-secondary"}
-              style={{ padding: "4px 10px", fontSize: 11.5 }}
-              onClick={() => setDays(val)}
-            >
+            <button key={String(val)} type="button" className={days === val ? "btn-primary" : "btn-secondary"} style={{ padding: "4px 10px", fontSize: 11.5 }} onClick={() => setDays(val)}>
               {label}
             </button>
           ))}
         </div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {([
-            ["all", en ? "All styles" : "RC + LN"],
-            ["rc", "RC"],
-            ["ln", "LN (\u226525%)"],
+            ["all", en ? "All maps" : "Wszystkie"],
+            ["rc", en ? "Normal (RC)" : "Zwyk\u0142e (RC)"],
+            ["ln", en ? "Long notes (LN)" : "D\u0142ugie (LN)"],
           ] as Array<["all" | "rc" | "ln", string]>).map(([val, label]) => (
-            <button
-              key={val}
-              type="button"
-              className={style === val ? "btn-primary" : "btn-secondary"}
-              style={{ padding: "4px 10px", fontSize: 11.5 }}
-              onClick={() => setStyle(val)}
-            >
+            <button key={val} type="button" className={style === val ? "btn-primary" : "btn-secondary"} style={{ padding: "4px 10px", fontSize: 11.5 }} onClick={() => setStyle(val)}>
               {label}
             </button>
           ))}
@@ -451,143 +500,153 @@ export const ReplayDiagnosticsPanel: React.FC<{
         </div>
       ) : diagStatus?.noUserId ? (
         <div style={{ padding: 14, borderRadius: 10, background: "rgba(251,191,36,0.1)", fontSize: 12.5, color: "#fde68a" }}>
-          {en ? "Connect your osu! account first so replays are filtered by your user_id." : "Najpierw po\u0142\u0105cz konto osu!, aby odfiltrowa\u0107 powt\u00f3rki po Twoim user_id."}
+          {en ? "Connect your osu! account first." : "Najpierw po\u0142\u0105cz konto osu!, \u017ceby apka bra\u0142a tylko Twoje powt\u00f3rki."}
         </div>
       ) : loading || !summary ? (
         <div style={{ padding: 18, textAlign: "center", color: "var(--text-muted)", fontSize: 13 }}>
-          {en ? "Loading replay diagnostics..." : "\u0141adowanie diagnozy powt\u00f3rek..."}
+          {en ? "Loading..." : "\u0141adowanie..."}
         </div>
       ) : summary.total_filtered === 0 ? (
         <div style={{ padding: 18, textAlign: "center", color: "var(--text-muted)", fontSize: 13 }}>
           {diagStatus?.running
-            ? (en ? "Analyzing newest completed osu!lazer replays in the background..." : "Analizuj\u0119 najnowsze uko\u0144czone powt\u00f3rki osu!lazer w tle...")
-            : (en ? "No completed replays for this filter yet." : "Brak uko\u0144czonych powt\u00f3rek dla tego filtra.")}
+            ? (en ? "Reading your newest osu!lazer replays..." : "Czytam Twoje najnowsze powt\u00f3rki z osu!lazer...")
+            : (en ? "No completed plays for this filter yet." : "Brak uko\u0144czonych gier dla tego filtra.")}
         </div>
       ) : (
         <>
-          {/* 4 diagnostic cards */}
+          {/* One-sentence plain-language summary */}
+          {plainSummary && (
+            <div style={{ padding: "10px 13px", borderRadius: 10, background: "rgba(129,140,248,0.10)", border: "1px solid rgba(129,140,248,0.28)", fontSize: 12.5, color: "#e0e7ff", lineHeight: 1.45 }}>
+              <strong>{en ? "In short: " : "W skr\u00f3cie: "}</strong>
+              {plainSummary}
+            </div>
+          )}
+
+          {/* 4 plain-Polish cards */}
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "stretch", gap: 10, width: "100%", height: "auto" }}>
             {/* 1. Timing */}
             <div style={{ flex: "1 1 200px", minWidth: 195, height: "auto", minHeight: 0, boxSizing: "border-box", padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.07)" }}>
               <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginBottom: 4 }}>
-                {en ? "Timing (real ms)" : "Offset (real ms)"}
+                {en ? "When do you hit?" : "Kiedy trafiasz?"}
               </div>
-              <div style={{ fontSize: 20, fontWeight: 700, color: Math.abs(summary.avg_offset_ms) >= 3.5 ? "#fbbf24" : "#4ade80" }}>
-                {fmtMs(summary.avg_offset_ms)}
+              <div style={{ fontSize: 18, fontWeight: 700, color: Math.abs(summary.avg_offset_ms) >= 3.5 ? "#fbbf24" : "#4ade80" }}>
+                {timingTitle}
               </div>
-              <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
-                {offsetVerdict}{DOT}med {fmtMs(summary.median_offset_ms)}{DOT}std {summary.avg_std_ms.toFixed(1)} ms
+              <div style={{ fontSize: 11.5, color: "#e5e7eb", marginTop: 4 }}>
+                {en ? `Average: ${fmtSignedMs(summary.avg_offset_ms)}` : `\u015arednio: ${fmtSignedMs(summary.avg_offset_ms)}`}
               </div>
-              <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginTop: 3 }}>
-                {en ? "- early / + late" : "- za wcze\u015bnie / + za p\u00f3\u017ano"}
+              <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }} title={en ? "Smaller spread means more consistent timing" : "Mniejszy rozrzut = bardziej powtarzalne trafienia"}>
+                {en ? `Consistency: ${spreadLabel} (\u00b1${summary.avg_std_ms.toFixed(0)} ms)` : `R\u00f3wno\u015b\u0107: ${spreadLabel} (\u00b1${summary.avg_std_ms.toFixed(0)} ms)`}
               </div>
             </div>
 
-            {/* 2. Columns 1-4 */}
-            <div style={{ flex: "1 1 200px", minWidth: 195, height: "auto", minHeight: 0, boxSizing: "border-box", padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.07)" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "var(--text-muted)", marginBottom: 6 }}>
-                <span>{en ? "Columns 1-4" : "Kolumny 1-4"}</span>
-                <span>{summary.col_plays_count} {en ? "plays" : "gier"}{summary.mr_plays_included > 0 ? ` (MR:${summary.mr_plays_included})` : ""}</span>
+            {/* 2. Keys 1-4 */}
+            <div style={{ flex: "1 1 230px", minWidth: 220, height: "auto", minHeight: 0, boxSizing: "border-box", padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.07)" }}>
+              <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginBottom: 6 }}>
+                {en ? "Which key lags behind?" : "Kt\u00f3ry klawisz odstaje?"}
               </div>
               {summary.col_plays_count === 0 ? (
                 <div style={{ fontSize: 12, color: "var(--text-dim)" }}>
-                  {en ? "All filtered plays used RD." : "Wszystkie gry w filtrze mia\u0142y mod RD."}
+                  {en ? "Skipped (Random mod was used)." : "Pomini\u0119te (u\u017cyto losowania kolejno\u015bci)."}
                 </div>
               ) : (
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6, textAlign: "center" }}>
-                  {[0, 1, 2, 3].map((c) => {
-                    const isWeak = c === weakestColIdx;
-                    return (
-                      <div
-                        key={c}
-                        style={{
-                          padding: "5px 3px",
-                          borderRadius: 7,
-                          background: isWeak ? "rgba(248,113,113,0.14)" : "rgba(255,255,255,0.04)",
-                          border: isWeak ? "1px solid rgba(248,113,113,0.4)" : "1px solid transparent",
-                        }}
-                      >
-                        <div style={{ fontSize: 10.5, fontWeight: 700, color: isWeak ? "#fca5a5" : "var(--text-muted)" }}>K{c + 1}</div>
-                        <div style={{ fontSize: 12.5, fontWeight: 700, color: isWeak ? "#f87171" : "#fff" }}>{summary.col_avg_acc[c].toFixed(1)}%</div>
-                        <div style={{ fontSize: 10, color: "var(--text-dim)" }}>{summary.col_total_miss[c]} m</div>
-                      </div>
-                    );
-                  })}
-                </div>
+                <>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 5, textAlign: "center" }}>
+                    {[0, 1, 2, 3].map((c) => {
+                      const isWeak = c === weakestColIdx;
+                      const isMiss = c === mostMissIdx && mostMissIdx !== weakestColIdx;
+                      return (
+                        <div
+                          key={c}
+                          title={`${en ? "Key" : "Klawisz"} ${c + 1} (${keyNames[c]}): ${summary.col_avg_acc[c].toFixed(2)}%${DOT}${summary.col_total_miss[c]} miss`}
+                          style={{
+                            padding: "5px 2px",
+                            borderRadius: 7,
+                            background: isWeak ? "rgba(248,113,113,0.14)" : isMiss ? "rgba(251,191,36,0.10)" : "rgba(255,255,255,0.04)",
+                            border: isWeak ? "1px solid rgba(248,113,113,0.4)" : isMiss ? "1px solid rgba(251,191,36,0.3)" : "1px solid transparent",
+                          }}
+                        >
+                          <div style={{ fontSize: 10.5, fontWeight: 700, color: isWeak ? "#fca5a5" : "var(--text-muted)" }}>{c + 1}</div>
+                          <div style={{ fontSize: 12, fontWeight: 700, color: isWeak ? "#f87171" : "#fff" }}>{summary.col_avg_acc[c].toFixed(1)}%</div>
+                          <div style={{ fontSize: 9.5, color: "var(--text-dim)" }}>{summary.col_total_miss[c]} miss</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div style={{ fontSize: 10, color: "var(--text-dim)", marginTop: 5 }}>
+                    {en
+                      ? "1=left out, 4=right out · red=lowest acc"
+                      : "1=lewy zewn., 4=prawy zewn. \u00b7 czerwony=najs\u0142absza celno\u015b\u0107"}
+                  </div>
+                </>
               )}
-              <div style={{ fontSize: 10, color: "var(--text-dim)", marginTop: 4 }}>
-                {en ? "RD excluded; MR mapped to physical fingers" : "RD pomini\u0119te; MR przypisane do fizycznych palc\u00f3w"}
-              </div>
             </div>
 
             {/* 3. Stamina */}
             <div style={{ flex: "1 1 200px", minWidth: 195, height: "auto", minHeight: 0, boxSizing: "border-box", padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.07)" }}>
               <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginBottom: 4 }}>
-                {en ? "Stamina (1st vs 2nd half)" : "Stamina (1. vs 2. po\u0142owa)"}
+                {en ? "Do you fade at the end?" : "Czy s\u0142abniesz pod koniec?"}
               </div>
-              <div style={{ fontSize: 20, fontWeight: 700, color: staminaColor }}>
+              <div style={{ fontSize: 18, fontWeight: 700, color: staminaState.color }}>
                 {summary.stamina_delta_acc >= 0 ? "+" : ""}{summary.stamina_delta_acc.toFixed(2)}%
               </div>
-              <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
-                {summary.avg_first_half_acc.toFixed(2)}% ({summary.total_first_half_miss}m) {"\u2192"} {summary.avg_second_half_acc.toFixed(2)}% ({summary.total_second_half_miss}m)
+              <div style={{ fontSize: 11.5, color: "#e5e7eb", marginTop: 4 }}>
+                {en ? "Start" : "Pocz\u0105tek"} {summary.avg_first_half_acc.toFixed(1)}% {"\u2192"} {en ? "End" : "Koniec"} {summary.avg_second_half_acc.toFixed(1)}%
               </div>
-              <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginTop: 3 }}>
-                {summary.stamina_delta_acc < -1.5
-                  ? (en ? "Noticeable drop in the 2nd half" : "Wyra\u017any spadek w 2. po\u0142owie")
-                  : (en ? "Steady endurance across maps" : "Stabilna wytrzyma\u0142o\u015b\u0107 na mapach")}
+              <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                {staminaState.label} ({summary.total_first_half_miss} {"\u2192"} {summary.total_second_half_miss} miss)
               </div>
             </div>
 
-            {/* 4. Mashing + LN head vs release */}
-            <div style={{ flex: "1 1 200px", minWidth: 195, height: "auto", minHeight: 0, boxSizing: "border-box", padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.07)" }}>
+            {/* 4. LN & extra taps */}
+            <div style={{ flex: "1 1 215px", minWidth: 205, height: "auto", minHeight: 0, boxSizing: "border-box", padding: 12, borderRadius: 10, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.07)" }}>
               <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginBottom: 4 }}>
-                {en ? "Mashing & LN (head vs release)" : "Mashing i LN (head vs release)"}
+                {en ? "Long notes (LN) & button mash" : "D\u0142ugie nuty (LN) i chaos"}
               </div>
-              <div style={{ display: "flex", alignItems: "baseline", gap: 6 }}>
-                <span style={{ fontSize: 18, fontWeight: 700, color: summary.avg_unmatched_pct >= 2.0 ? "#f87171" : "#4ade80" }}>
-                  {summary.avg_unmatched_pct.toFixed(2)}%
-                </span>
-                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  {en ? "unmatched taps" : "niesparowanych klik\u00f3w"}
-                </span>
+              <div style={{ fontSize: 14, fontWeight: 700, color: mashState.color }}>
+                {mashState.label} <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--text-muted)" }}>({summary.avg_unmatched_pct.toFixed(1)}%)</span>
               </div>
-              <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
-                {summary.ln_plays_count > 0 ? (
-                  <>
-                    LN ({summary.ln_plays_count}): head <strong>{fmtMs(summary.ln_head_avg_ms)}</strong> ({summary.ln_head_miss}m){DOT}rel <strong>{fmtMs(summary.ln_tail_avg_ms)}</strong> ({summary.ln_tail_bad} bad)
-                  </>
-                ) : (
-                  <span style={{ color: "var(--text-dim)" }}>
-                    {en ? "LN head/release needs maps with \u226530 holds" : "LN head/release wymaga map z \u226530 hold\u00f3w"}
-                  </span>
-                )}
-              </div>
-              <div style={{ fontSize: 10, color: "var(--text-dim)", marginTop: 3 }}>
-                {en ? "1-to-1 near notes (breaks, intro & fast jacks excluded)" : "Dopasowanie 1:1 przy nutach (bez przerw, intro i jack\u00f3w)"}
-              </div>
+              {summary.ln_plays_count > 0 ? (
+                <div style={{ fontSize: 11, color: "#e5e7eb", marginTop: 5, lineHeight: 1.45 }}>
+                  <div>{en ? "Pressing LN:" : "Wci\u015bni\u0119cie:"} <strong>{fmtEarlyLate(summary.ln_head_avg_ms, en)}</strong></div>
+                  <div>{en ? "Releasing LN:" : "Puszczenie:"} <strong>{fmtEarlyLate(summary.ln_tail_avg_ms, en)}</strong></div>
+                </div>
+              ) : (
+                <div style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 5 }}>
+                  {en ? "Not enough long-note maps yet." : "Za ma\u0142o map z d\u0142ugimi nutami."}
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Skipped summary footer */}
-          <div style={{ fontSize: 10.5, color: "var(--text-dim)", display: "flex", flexWrap: "wrap", gap: 8 }}>
-            <span>
-              {en ? "Ignored:" : "Odsiane:"} {summary.skipped_retry} retry{DOT}{summary.skipped_other_user} {en ? "other user" : "cudze"}{DOT}{summary.skipped_non_4k} non-4K{DOT}{summary.skipped_blocked_mod} AT/CN/RX{DOT}{summary.skipped_mismatch} mismatch
-              {summary.pending_missing_osu > 0 ? `${DOT}${summary.pending_missing_osu} ${en ? "missing .osu (rechecked later)" : "brak .osu (sprawdzi p\u00f3\u017aniej)"}` : ""}
-            </span>
-          </div>
+          {/* Simple footer */}
+          {skippedItems.length > 0 && (
+            <div style={{ fontSize: 10.5, color: "var(--text-dim)" }}>
+              {en ? "Skipped automatically: " : "Pomini\u0119to automatycznie: "}
+              {skippedItems.join(DOT)}
+            </div>
+          )}
 
-          {/* Recent analyzed plays */}
+          {/* Recent plays with clear Polish labels */}
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <strong style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
-              {en ? "Recent diagnosed plays (acc from .osr header)" : "Ostatnie zdiagnozowane gry (acc z nag\u0142\u00f3wka gry)"}
-            </strong>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <strong style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+                {en ? "Your recent games" : "Ostatnie przeanalizowane gry"}
+              </strong>
+              <span style={{ fontSize: 10.5, color: "var(--text-dim)" }}>
+                {en
+                  ? "wcz.=early · p\u00f3\u017a.=late · end=2nd half drop · LN=press/release ms"
+                  : "wcz.=za wcze\u015bnie \u00b7 p\u00f3\u017a.=za p\u00f3\u017ano \u00b7 koniec=spadek w 2. po\u0142. \u00b7 LN=wci\u015b./puszcz. (ms)"}
+              </span>
+            </div>
             {summary.recent_plays.slice(0, 12).map((p) => {
               const delta = p.second_half_acc - p.first_half_acc;
-              let weakLabel = p.has_rd ? "RD" : "-";
+              const modBadge = formatModBadgeIfNonDefault(p.mods_json, p.rate_pct);
+              let weakLabel = p.has_rd ? (en ? "random" : "losowe") : "-";
               if (!p.has_rd && p.col_acc.length === 4) {
                 let wi = 0;
                 for (let i = 1; i < 4; i++) if (p.col_acc[i] < p.col_acc[wi]) wi = i;
-                weakLabel = `K${wi + 1} ${p.col_acc[wi].toFixed(1)}%`;
+                weakLabel = `${en ? "weak" : "s\u0142abszy"}: ${wi + 1}`;
               }
               return (
                 <div
@@ -610,24 +669,45 @@ export const ReplayDiagnosticsPanel: React.FC<{
                     <strong>{p.title}</strong>
                     <span style={{ color: "var(--text-muted)" }}> [{p.version}]</span>
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 11.5 }}>
-                    <span className="badge" style={{ background: "rgba(255,255,255,0.08)", color: "#e5e7eb" }}>
-                      {formatModBadges(p.mods_json, p.rate_pct)}
+                  <div style={{ display: "flex", alignItems: "center", gap: 9, flexWrap: "wrap", fontSize: 11.5 }}>
+                    {modBadge && (
+                      <span className="badge" style={{ background: "rgba(129,140,248,0.16)", color: "#c7d2fe" }}>
+                        {modBadge}
+                      </span>
+                    )}
+                    <strong title={en ? "Accuracy from osu!lazer" : "Celno\u015b\u0107 z osu!lazer"}>{p.acc_hdr.toFixed(2)}%</strong>
+                    <span
+                      title={en ? "Average timing (- early / + late)" : "\u015aredni timing (- za wcze\u015bnie / + za p\u00f3\u017ano)"}
+                      style={{ color: Math.abs(p.avg_offset_ms) >= 4 ? "#fbbf24" : "var(--text-muted)" }}
+                    >
+                      {fmtShortTiming(p.avg_offset_ms, en)}
                     </span>
-                    <strong>{p.acc_hdr.toFixed(2)}%</strong>
-                    <span style={{ color: Math.abs(p.avg_offset_ms) >= 4 ? "#fbbf24" : "var(--text-muted)" }}>{fmtMs(p.avg_offset_ms)}</span>
-                    <span style={{ color: p.has_rd ? "var(--text-dim)" : "#fca5a5" }}>{weakLabel}</span>
-                    <span style={{ color: delta < -1.5 ? "#f87171" : "var(--text-muted)" }}>
-                      {delta >= 0 ? "+" : ""}{delta.toFixed(1)}%
+                    <span
+                      title={en ? "Key with lowest accuracy on this map" : "Klawisz z najs\u0142absz\u0105 celno\u015bci\u0105 na tej mapie (1-4)"}
+                      style={{ color: p.has_rd ? "var(--text-dim)" : "#fca5a5" }}
+                    >
+                      {weakLabel}
+                    </span>
+                    <span
+                      title={en ? "Accuracy change in the 2nd half of the map" : "Zmiana celno\u015bci w 2. po\u0142owie mapy"}
+                      style={{ color: delta <= -1.5 ? "#f87171" : delta >= 0 ? "#86efac" : "var(--text-muted)" }}
+                    >
+                      {en ? "end " : "koniec "}{delta >= 0 ? "+" : ""}{delta.toFixed(1)}%
                     </span>
                     {p.ln_has_separate && p.ln_head_avg_ms != null && p.ln_tail_avg_ms != null && (
-                      <span style={{ color: "#a5b4fc" }}>
-                        LN {fmtMs(p.ln_head_avg_ms)}/{fmtMs(p.ln_tail_avg_ms)}
+                      <span
+                        title={en ? "Long notes: press ms / release ms" : "D\u0142ugie nuty: wci\u015bni\u0119cie / puszczenie (ms)"}
+                        style={{ color: "#a5b4fc" }}
+                      >
+                        LN {p.ln_head_avg_ms >= 0 ? "+" : ""}{p.ln_head_avg_ms.toFixed(0)}/{p.ln_tail_avg_ms >= 0 ? "+" : ""}{p.ln_tail_avg_ms.toFixed(0)}
                       </span>
                     )}
                     {p.unmatched_tap_pct >= 2.0 && (
-                      <span style={{ color: "#f87171", display: "flex", alignItems: "center", gap: 2 }}>
-                        <AlertTriangle size={11} />{p.unmatched_tap_pct.toFixed(1)}%
+                      <span
+                        title={en ? "Extra taps near notes (possible mashing)" : "Zb\u0119dne klikni\u0119cia przy nutach (mo\u017cliwy mashing)"}
+                        style={{ color: "#f87171", fontWeight: 600 }}
+                      >
+                        {en ? "mash " : "chaos "}{p.unmatched_tap_pct.toFixed(1)}%
                       </span>
                     )}
                   </div>
