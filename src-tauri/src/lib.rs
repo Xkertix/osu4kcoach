@@ -1,3 +1,4 @@
+mod replay_diag;
 pub mod catalog;
 pub mod db;
 mod dan_engine;
@@ -46,12 +47,117 @@ use warmup_generator::{
     reset_warmup_session, WarmupPlan, WarmupSessionResponse,
 };
 
+#[derive(Debug, Default)]
+pub struct LivePollState {
+    pub last_api_fetch_ms: i64,
+    pub last_signature: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RateAccEntry {
+    pub rate: i32,
+    pub acc: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HeatmapDay {
+    pub date: String,
+    pub passed_count: usize,
+    pub total_count: usize,
+    pub avg_acc: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionAndStreakStats {
+    pub today_date: String,
+    pub today_total_plays: usize,
+    pub today_passed_plays: usize,
+    pub today_fails: usize,
+    pub today_avg_acc: f64,
+    pub today_ma_ratio: f64,
+    pub week_avg_acc: f64,
+    pub acc_delta_vs_week: f64,
+    pub fatigue_warning: bool,
+    pub fatigue_reason: String,
+    pub current_streak_days: usize,
+    pub best_streak_days: usize,
+    pub total_active_days: usize,
+    pub heatmap_days: Vec<HeatmapDay>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveSyncSnapshot {
+    pub changed: bool,
+    pub throttled: bool,
+    pub new_scores_count: usize,
+    pub completed_beatmap_ids: Vec<i64>,
+    pub best_acc_by_beatmap: std::collections::HashMap<String, f64>,
+    pub rate_acc_by_beatmap: std::collections::HashMap<String, Vec<RateAccEntry>>,
+    pub warmup_progress: Option<DailyWarmupState>,
+    pub lucky_status: Option<String>,
+    pub lucky_attempts_used: Option<i64>,
+}
+
+fn build_rate_acc_map(db: &Database) -> std::collections::HashMap<String, Vec<RateAccEntry>> {
+    let rows = db.get_passed_scores_rate_acc().unwrap_or_default();
+    let mut map: std::collections::HashMap<String, Vec<RateAccEntry>> = std::collections::HashMap::new();
+    for (bmid, rate, acc) in rows {
+        map.entry(bmid.to_string()).or_default().push(RateAccEntry { rate, acc });
+    }
+    map
+}
+
+pub(crate) fn persist_recent_scores(db: &Database, recent: &[osu_api::ApiScore]) -> usize {
+    if recent.is_empty() {
+        return 0;
+    }
+    for s in recent {
+        if let Some(ref bm) = s.beatmap {
+            if bm.id > 0 && !bm.checksum.is_empty() {
+                let _ = db.migrate_negative_beatmap_id_by_md5(
+                    &bm.checksum,
+                    bm.id,
+                    Some(s.beatmapset_id),
+                    Some(&bm.status),
+                );
+            }
+        }
+    }
+    let records: Vec<db::PlayerScoreRecord> = recent
+        .iter()
+        .filter(|s| s.score_id != 0)
+        .map(|s| player_profiler::api_score_to_record(s, false))
+        .collect();
+    if records.is_empty() {
+        return 0;
+    }
+    let existing_ids: std::collections::HashSet<i64> = db
+        .list_player_scores()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.score_id)
+        .collect();
+    let new_count = records
+        .iter()
+        .filter(|r| !existing_ids.contains(&r.score_id))
+        .count();
+    let _ = db.upsert_recent_scores(&records);
+    let pairs: Vec<(i64, i64)> = recent
+        .iter()
+        .map(|s| (s.score_id, s.beatmapset_id))
+        .collect();
+    let _ = db.update_player_score_beatmapset_ids(&pairs);
+    new_count
+}
+
 pub struct AppState {
     pub db: Arc<Database>,
     pub api: Arc<OsuClient>,
     pub data_dir: PathBuf,
     pub scan_progress: Arc<Mutex<ScanProgress>>,
     pub scan_cancel: Arc<AtomicBool>,
+    pub lazer_auto_scan_running: Arc<AtomicBool>,
+    pub live_poll_state: Arc<Mutex<LivePollState>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,10 +172,11 @@ pub struct PublicAppConfig {
     pub global_rank: Option<i64>,
     pub lazer_path: Option<String>,
     pub resolved_lazer_path: Option<String>,
+    pub auto_scan_lazer: bool,
 }
 
 impl PublicAppConfig {
-    fn from_config(cfg: &AppConfig, resolved_lazer: Option<PathBuf>) -> Self {
+    fn from_config(cfg: &AppConfig, resolved_lazer: Option<PathBuf>, auto_scan_lazer: bool) -> Self {
         Self {
             username: cfg.username.clone(),
             client_id: cfg.client_id.clone(),
@@ -81,6 +188,7 @@ impl PublicAppConfig {
             global_rank: cfg.global_rank,
             lazer_path: cfg.lazer_path.clone(),
             resolved_lazer_path: resolved_lazer.map(|p| p.to_string_lossy().to_string()),
+            auto_scan_lazer,
         }
     }
 }
@@ -110,9 +218,10 @@ async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateRes
         .map(|c| !c.username.trim().is_empty() && has_api_keys)
         .unwrap_or(false);
     let resolved_lazer = resolve_lazer_path(&state.db);
+    let auto_scan_lazer = state.db.get_auto_scan_lazer();
     let config = raw_config
         .as_ref()
-        .map(|c| PublicAppConfig::from_config(c, resolved_lazer));
+        .map(|c| PublicAppConfig::from_config(c, resolved_lazer, auto_scan_lazer));
     let profile = state.db.get_player_snapshot().unwrap_or(None);
     let dismissed_count = state.db.get_dismissed_count().unwrap_or(0);
     let beatmaps_count = state.db.count_beatmaps().unwrap_or(0);
@@ -193,7 +302,8 @@ async fn save_lazer_path(
         .map_err(|e| format!("Błąd odczytu konfiguracji: {e}"))?
         .ok_or_else(|| "Brak zapisanej konfiguracji konta.".to_string())?;
     let resolved = resolve_lazer_path(&state.db);
-    Ok(PublicAppConfig::from_config(&raw, resolved))
+    let auto_scan_lazer = state.db.get_auto_scan_lazer();
+    Ok(PublicAppConfig::from_config(&raw, resolved, auto_scan_lazer))
 }
 
 #[tauri::command]
@@ -464,7 +574,8 @@ async fn get_discover_cached_recommendations(
     max_duration_sec: Option<i32>,
     limit: Option<usize>,
 ) -> Result<Vec<BeatmapWithMetrics>, String> {
-    let mut rows = query_discover_cached_with_duration(
+    let target_limit = limit.unwrap_or(24).max(1);
+    let mut raw_rows = query_discover_cached_with_duration(
         &state.db,
         only_new_unplayed.unwrap_or(false),
         &status_filter,
@@ -477,8 +588,19 @@ async fn get_discover_cached_recommendations(
         length_max,
         max_ln_percent,
         max_duration_sec.filter(|&v| v > 0),
-        limit.unwrap_or(24),
+        target_limit.saturating_mul(3).max(target_limit),
     )?;
+    let mut seen_sets = std::collections::HashSet::new();
+    let mut rows = Vec::with_capacity(target_limit.min(raw_rows.len()));
+    for r in raw_rows.drain(..) {
+        if r.beatmap.beatmapset_id > 0 && !seen_sets.insert(r.beatmap.beatmapset_id) {
+            continue;
+        }
+        rows.push(r);
+        if rows.len() >= target_limit {
+            break;
+        }
+    }
     let osu_cache_dir = state.data_dir.join("osu_cache");
     for row in &mut rows {
         if row.meta.is_none() {
@@ -698,15 +820,374 @@ async fn sync_weekly_new_maps(
 
 #[tauri::command]
 async fn get_played_beatmap_ids(state: State<'_, AppState>) -> Result<Vec<i64>, String> {
-    let scores = state
+    let best = state
+        .db
+        .get_best_acc_at_or_above_100()
+        .map_err(|e| format!("Blad odczytu player_scores: {e}"))?;
+    Ok(best.into_keys().collect())
+}
+
+#[tauri::command]
+async fn get_best_acc_by_beatmap(
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, f64>, String> {
+    let best = state
+        .db
+        .get_best_acc_at_or_above_100()
+        .map_err(|e| format!("Blad odczytu best_acc: {e}"))?;
+    Ok(best.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+#[tauri::command]
+async fn get_rate_acc_by_beatmap(
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, Vec<RateAccEntry>>, String> {
+    Ok(build_rate_acc_map(&state.db))
+}
+
+#[tauri::command]
+async fn reroll_practice_map(
+    state: State<'_, AppState>,
+    session_num: usize,
+    beatmap_id: i64,
+) -> Result<practice_plan::PracticePlan, String> {
+    practice_plan::reroll_practice_map(&state, session_num, beatmap_id)
+}
+#[tauri::command]
+async fn get_full_session_plan(state: State<'_, AppState>, length_mode: Option<String>, focus_skill: Option<String>, force_new: Option<bool>) -> Result<practice_plan::FullSessionPlan, String> {
+    practice_plan::get_or_build_full_session(&state, length_mode, focus_skill, force_new.unwrap_or(false))
+}
+#[tauri::command]
+async fn toggle_full_session_done(state: State<'_, AppState>, beatmap_id: i64) -> Result<practice_plan::FullSessionPlan, String> {
+    practice_plan::toggle_full_session_done(&state, beatmap_id)
+}
+#[tauri::command]
+async fn reroll_full_session_map(state: State<'_, AppState>, beatmap_id: i64) -> Result<practice_plan::FullSessionPlan, String> {
+    practice_plan::reroll_full_session_map(&state, beatmap_id)
+}
+
+#[tauri::command]
+async fn get_session_and_streak_stats(
+    state: State<'_, AppState>,
+) -> Result<SessionAndStreakStats, String> {
+    let mut scores = state
         .db
         .list_player_scores()
         .map_err(|e| format!("Blad odczytu player_scores: {e}"))?;
-    let mut set = std::collections::HashSet::with_capacity(scores.len());
-    for s in scores {
-        set.insert(s.beatmap_id);
+    scores.sort_by(|a, b| b.played_at.cmp(&a.played_at).then(b.score_id.cmp(&a.score_id)));
+
+    let today = chrono::Local::now().date_naive();
+    let today_date = today.format("%Y-%m-%d").to_string();
+    let mut week_start = today;
+    for _ in 0..7 {
+        if let Some(prev) = week_start.pred_opt() { week_start = prev; }
     }
-    Ok(set.into_iter().collect())
+
+    let mut day_map: std::collections::HashMap<String, (usize, usize, f64)> = std::collections::HashMap::new();
+    let mut active_date_set: std::collections::HashSet<chrono::NaiveDate> = std::collections::HashSet::new();
+
+    let mut today_scores = Vec::new();
+    let mut week_acc_sum = 0.0_f64;
+    let mut week_acc_cnt = 0usize;
+
+    for s in &scores {
+        if s.played_at <= 0 { continue; }
+        let Some(dt) = chrono::TimeZone::timestamp_opt(&chrono::Local, s.played_at, 0).single() else {
+            continue;
+        };
+        let d = dt.date_naive();
+        let key = d.format("%Y-%m-%d").to_string();
+        let entry = day_map.entry(key).or_insert((0, 0, 0.0));
+        entry.1 += 1;
+        if s.passed {
+            entry.0 += 1;
+            if s.acc_305 > 0.0 {
+                entry.2 += s.acc_305;
+            }
+            active_date_set.insert(d);
+        }
+        if d == today {
+            today_scores.push(s);
+        } else if d >= week_start && d < today && s.passed && s.acc_305 > 0.0 {
+            week_acc_sum += s.acc_305;
+            week_acc_cnt += 1;
+        }
+    }
+
+    let today_total_plays = today_scores.len();
+    let today_passed_vec: Vec<_> = today_scores.iter().filter(|s| s.passed).copied().collect();
+    let today_passed_plays = today_passed_vec.len();
+    let today_fails = today_total_plays.saturating_sub(today_passed_plays);
+
+    let mut t_acc_sum = 0.0_f64;
+    let mut t_acc_cnt = 0usize;
+    let mut t_320 = 0_i64;
+    let mut t_300 = 0_i64;
+    for s in &today_passed_vec {
+        if s.acc_305 > 0.0 {
+            t_acc_sum += s.acc_305;
+            t_acc_cnt += 1;
+        }
+        t_320 += s.n320;
+        t_300 += s.n300;
+    }
+    let today_avg_acc = if t_acc_cnt > 0 { t_acc_sum / t_acc_cnt as f64 } else { 0.0 };
+    let today_ma_ratio = if t_300 > 0 { t_320 as f64 / t_300 as f64 } else { 0.0 };
+    let week_avg_acc = if week_acc_cnt > 0 { week_acc_sum / week_acc_cnt as f64 } else { 0.0 };
+    let acc_delta_vs_week = if t_acc_cnt > 0 && week_avg_acc > 0.0 {
+        today_avg_acc - week_avg_acc
+    } else {
+        0.0
+    };
+
+    let mut fatigue_warning = false;
+    let mut fatigue_reason = String::new();
+    if today_total_plays >= 5 {
+        let last4_fails = today_scores.iter().take(4).filter(|s| !s.passed).count();
+        if last4_fails >= 3 {
+            fatigue_warning = true;
+            fatigue_reason = "fails".to_string();
+        } else if today_passed_vec.len() >= 3 {
+            let valid_passed: Vec<f64> = today_passed_vec
+                .iter()
+                .filter(|s| s.acc_305 > 0.0)
+                .map(|s| s.acc_305)
+                .collect();
+            if valid_passed.len() >= 3 {
+                let recent3 = (valid_passed[0] + valid_passed[1] + valid_passed[2]) / 3.0;
+                if valid_passed.len() >= 5 {
+                    let earlier = &valid_passed[3..];
+                    let earlier_avg = earlier.iter().sum::<f64>() / earlier.len() as f64;
+                    if recent3 + 1.8 <= earlier_avg {
+                        fatigue_warning = true;
+                        fatigue_reason = "drop_today".to_string();
+                    }
+                }
+                if !fatigue_warning && week_avg_acc > 0.0 && recent3 + 2.2 <= week_avg_acc {
+                    fatigue_warning = true;
+                    fatigue_reason = "drop_week".to_string();
+                }
+            }
+        }
+    }
+
+    let mut active_dates: Vec<chrono::NaiveDate> = active_date_set.iter().copied().collect();
+    active_dates.sort();
+    let total_active_days = active_dates.len();
+    let mut best_streak_days = 0usize;
+    let mut run_len = 0usize;
+    let mut prev_d: Option<chrono::NaiveDate> = None;
+    for d in &active_dates {
+        if prev_d.is_some_and(|p| p.succ_opt() == Some(*d)) {
+            run_len += 1;
+        } else {
+            run_len = 1;
+        }
+        if run_len > best_streak_days {
+            best_streak_days = run_len;
+        }
+        prev_d = Some(*d);
+    }
+
+    let mut current_streak_days = 0usize;
+    let mut check_d = if active_date_set.contains(&today) {
+        Some(today)
+    } else {
+        today.pred_opt().filter(|y| active_date_set.contains(y))
+    };
+    while let Some(d) = check_d {
+        if active_date_set.contains(&d) {
+            current_streak_days += 1;
+            check_d = d.pred_opt();
+        } else {
+            break;
+        }
+    }
+
+    let mut cursor = today;
+    for _ in 0..83 {
+        if let Some(prev) = cursor.pred_opt() { cursor = prev; }
+    }
+    let mut heatmap_days = Vec::with_capacity(84);
+    for _ in 0..84 {
+        let key = cursor.format("%Y-%m-%d").to_string();
+        let (passed_count, total_count, acc_sum) = day_map.get(&key).copied().unwrap_or((0, 0, 0.0));
+        let avg_acc = if passed_count > 0 { acc_sum / passed_count as f64 } else { 0.0 };
+        heatmap_days.push(HeatmapDay {
+            date: key,
+            passed_count,
+            total_count,
+            avg_acc,
+        });
+        if let Some(next) = cursor.succ_opt() { cursor = next; }
+    }
+
+    Ok(SessionAndStreakStats {
+        today_date,
+        today_total_plays,
+        today_passed_plays,
+        today_fails,
+        today_avg_acc,
+        today_ma_ratio,
+        week_avg_acc,
+        acc_delta_vs_week,
+        fatigue_warning,
+        fatigue_reason,
+        current_streak_days,
+        best_streak_days,
+        total_active_days,
+        heatmap_days,
+    })
+}
+
+#[tauri::command]
+async fn poll_live_progress(
+    state: State<'_, AppState>,
+    force_api: Option<bool>,
+) -> Result<LiveSyncSnapshot, String> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_utc = now_ms / 1000;
+    let force = force_api.unwrap_or(false);
+
+    if !force {
+        let guard = state.live_poll_state.lock().unwrap();
+        if guard.last_api_fetch_ms > 0 && now_ms - guard.last_api_fetch_ms < 4_000 {
+            return Ok(LiveSyncSnapshot {
+                changed: false,
+                throttled: true,
+                new_scores_count: 0,
+                completed_beatmap_ids: Vec::new(),
+                best_acc_by_beatmap: std::collections::HashMap::new(),
+                rate_acc_by_beatmap: std::collections::HashMap::new(),
+                warmup_progress: None,
+                lucky_status: None,
+                lucky_attempts_used: None,
+            });
+        }
+    }
+    {
+        let mut guard = state.live_poll_state.lock().unwrap();
+        guard.last_api_fetch_ms = now_ms;
+    }
+
+    let user_id_opt = state
+        .db
+        .get_config()
+        .ok()
+        .flatten()
+        .and_then(|c| c.user_id)
+        .filter(|&id| id > 0);
+    let mut new_scores_count = 0usize;
+    let mut warmup_progress_opt: Option<DailyWarmupState> = None;
+
+    if let Some(user_id) = user_id_opt {
+        if let Ok(recent) = state.api.fetch_user_recent_scores(user_id, 50).await {
+            new_scores_count = persist_recent_scores(&state.db, &recent);
+
+            if let Ok((plan, mut w_state)) =
+                get_or_create_warmup_session(&state.db, None, now_utc)
+            {
+                let prev_ids = w_state.completed_map_ids.clone();
+                let prev_flags = (w_state.stage1_done, w_state.stage2_done, w_state.stage3_done);
+                let prev_acc_len = w_state.card_achieved_acc.len();
+                let prev_acc_sum: f64 = w_state.card_achieved_acc.values().sum();
+                warmup_generator::evaluate_warmup_scores(&plan, &mut w_state, &recent);
+                let w_changed = w_state.completed_map_ids != prev_ids
+                    || (w_state.stage1_done, w_state.stage2_done, w_state.stage3_done) != prev_flags
+                    || w_state.card_achieved_acc.len() != prev_acc_len
+                    || (w_state.card_achieved_acc.values().sum::<f64>() - prev_acc_sum).abs() > 1e-6;
+                if w_changed {
+                    let _ = state.db.save_daily_warmup(&w_state);
+                }
+                warmup_progress_opt = Some(w_state);
+            }
+
+            if let Ok(Some(mut run)) = state.db.get_active_lucky_run() {
+                if now_utc >= run.started_at + lucky_map::LUCKY_RUN_TTL_SEC {
+                    run.status = "failed".to_string();
+                    run.finished_at = Some(run.started_at + lucky_map::LUCKY_RUN_TTL_SEC);
+                    let _ = state.db.update_lucky_run(&run);
+                } else {
+                    let outcome = lucky_map::evaluate_lucky_attempts(&mut run, &recent, now_utc);
+                    if outcome.processed_count > 0 || outcome.status_changed {
+                        let _ = state.db.update_lucky_run(&run);
+                    }
+                }
+            }
+        }
+    }
+
+    let best_acc_raw = state.db.get_best_acc_at_or_above_100().unwrap_or_default();
+    let mut completed_ids: Vec<i64> = best_acc_raw.keys().copied().collect();
+    completed_ids.sort_unstable();
+    let acc_sum: f64 = best_acc_raw.values().sum();
+    let best_acc_map: std::collections::HashMap<String, f64> = best_acc_raw
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let rate_acc_map = build_rate_acc_map(&state.db);
+    let rate_entries_cnt: usize = rate_acc_map.values().map(|v| v.len()).sum();
+
+    let lucky_opt = state
+        .db
+        .list_lucky_runs()
+        .ok()
+        .and_then(|runs| runs.into_iter().last());
+    let lucky_status = lucky_opt.as_ref().map(|r| r.status.clone());
+    let lucky_attempts_used = lucky_opt.as_ref().map(|r| r.attempts_used);
+
+    if warmup_progress_opt.is_none() {
+        warmup_progress_opt = get_or_create_warmup_session(&state.db, None, now_utc)
+            .ok()
+            .map(|(_, st)| st);
+    }
+
+    let warmup_sig = warmup_progress_opt
+        .as_ref()
+        .map(|w| {
+            let mut ids = w.completed_map_ids.clone();
+            ids.sort_unstable();
+            format!(
+                "{}{}{}:{:?}",
+                w.stage1_done as u8, w.stage2_done as u8, w.stage3_done as u8, ids
+            )
+        })
+        .unwrap_or_default();
+    let latest_score_id = state
+        .db
+        .list_player_scores()
+        .ok()
+        .and_then(|v| v.first().map(|s| s.score_id))
+        .unwrap_or(0);
+    let sig = format!(
+        "{}|{}|{}|{:.3}|{}|{:?}|{:?}",
+        latest_score_id,
+        completed_ids.len(),
+        rate_entries_cnt,
+        acc_sum,
+        warmup_sig,
+        lucky_status,
+        lucky_attempts_used
+    );
+
+    let changed = {
+        let mut guard = state.live_poll_state.lock().unwrap();
+        let is_changed = new_scores_count > 0 || guard.last_signature != sig;
+        guard.last_signature = sig;
+        is_changed
+    };
+
+    Ok(LiveSyncSnapshot {
+        changed,
+        throttled: false,
+        new_scores_count,
+        completed_beatmap_ids: completed_ids,
+        best_acc_by_beatmap: best_acc_map,
+        rate_acc_by_beatmap: rate_acc_map,
+        warmup_progress: warmup_progress_opt,
+        lucky_status,
+        lucky_attempts_used,
+    })
 }
 
 #[tauri::command]
@@ -916,6 +1397,71 @@ async fn run_silent_auto_sync(state: State<'_, AppState>) -> Result<usize, Strin
     run_silent_auto_sync_impl(&state.db, &state.api, &osu_cache_dir).await
 }
 
+struct AtomicFlagResetGuard(Arc<AtomicBool>);
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+async fn set_auto_scan_lazer(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    state
+        .db
+        .set_auto_scan_lazer(enabled)
+        .map_err(|e| format!("Nie udało się zapisać ustawienia auto-skanu: {e}"))?;
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn run_silent_lazer_scan(
+    state: State<'_, AppState>,
+) -> Result<Option<LazerScanSummary>, String> {
+    if !state.db.get_auto_scan_lazer() {
+        return Ok(None);
+    }
+    let Some(lazer_dir) = resolve_lazer_path(&state.db) else {
+        return Ok(None);
+    };
+    if !lazer_dir.join("files").is_dir() {
+        return Ok(None);
+    }
+    if state.scan_progress.lock().unwrap().is_running {
+        return Ok(None);
+    }
+    if state
+        .lazer_auto_scan_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(None);
+    }
+
+    let db_clone = Arc::clone(&state.db);
+    let cancel_clone = Arc::clone(&state.scan_cancel);
+    let flag_clone = Arc::clone(&state.lazer_auto_scan_running);
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = AtomicFlagResetGuard(flag_clone);
+        let out = scan_lazer_library_cancellable(&db_clone, &lazer_dir, None, Some(&cancel_clone));
+        if let Ok(ref sum) = out {
+            if sum.indexed_4k > 0 {
+                let _ = recompute_skill_profiles(&db_clone, chrono::Utc::now().timestamp());
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("Błąd wątku auto-skanera osu!lazer: {e}"))?;
+
+    match res {
+        Ok(sum) => Ok(Some(sum)),
+        Err(_) => Ok(None),
+    }
+}
+
 #[tauri::command]
 async fn dismiss_beatmap(state: State<'_, AppState>, beatmap_id: i64) -> Result<(), String> {
     state
@@ -930,6 +1476,89 @@ async fn clear_dismissed_beatmaps(state: State<'_, AppState>) -> Result<usize, S
         .db
         .clear_all_dismissed()
         .map_err(|e| format!("Błąd czyszczenia ukrytych map: {e}"))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HiddenMapItem {
+    pub beatmap_id: i64,
+    pub beatmapset_id: i64,
+    pub title: String,
+    pub artist: String,
+    pub version: String,
+    pub star_rating: f64,
+    pub bpm: f64,
+    pub style_label: String,
+    pub reason: String,
+    pub created_at: i64,
+}
+
+#[tauri::command]
+async fn list_hidden_maps(state: State<'_, AppState>) -> Result<Vec<HiddenMapItem>, String> {
+    let entries = state
+        .db
+        .list_dismissed_entries()
+        .map_err(|e| format!("B\u{0142}\u{0105}d odczytu ukrytych map: {e}"))?;
+    let mut meta_by_id: std::collections::HashMap<i64, crate::db::CachedMapAnalysis> =
+        std::collections::HashMap::new();
+    if let Ok(all_meta) = state.db.list_all_cached_meta() {
+        for m in all_meta {
+            meta_by_id.insert(m.beatmap_id, m);
+        }
+    }
+    let mut style_by_id: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    if let Ok(bms) = state.db.list_beatmaps() {
+        for bm in bms {
+            if !bm.dominant_style.is_empty() {
+                style_by_id.insert(bm.beatmap_id, bm.dominant_style);
+            }
+        }
+    }
+    Ok(entries
+        .into_iter()
+        .map(|(beatmap_id, entry_set_id, reason, created_at)| {
+            let meta = meta_by_id.get(&beatmap_id);
+            let style_label = style_by_id
+                .get(&beatmap_id)
+                .cloned()
+                .or_else(|| meta.map(|m| m.style_label.clone()))
+                .unwrap_or_default();
+            let beatmapset_id = if entry_set_id > 0 {
+                entry_set_id
+            } else {
+                meta.map(|m| m.beatmapset_id).unwrap_or(0)
+            };
+            HiddenMapItem {
+                beatmap_id,
+                beatmapset_id,
+                title: meta
+                    .map(|m| m.title.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("Beatmap #{beatmap_id}")),
+                artist: meta.map(|m| m.artist.clone()).unwrap_or_default(),
+                version: meta.map(|m| m.version.clone()).unwrap_or_default(),
+                star_rating: meta.map(|m| m.star_rating).unwrap_or(0.0),
+                bpm: meta.map(|m| m.bpm).unwrap_or(0.0),
+                style_label,
+                reason,
+                created_at,
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+async fn restore_dismissed_beatmap(
+    state: State<'_, AppState>,
+    beatmap_id: i64,
+) -> Result<i64, String> {
+    state
+        .db
+        .restore_dismissed_beatmap(beatmap_id)
+        .map_err(|e| format!("B\u{0142}\u{0105}d przywracania mapy: {e}"))?;
+    state
+        .db
+        .get_dismissed_count()
+        .map_err(|e| format!("B\u{0142}\u{0105}d odczytu liczby ukrytych map: {e}"))
 }
 
 #[tauri::command]
@@ -1066,12 +1695,16 @@ pub fn run() {
             let api = Arc::new(OsuClient::new(Arc::clone(&db)));
             let scan_progress = Arc::new(Mutex::new(ScanProgress::default()));
             let scan_cancel = Arc::new(AtomicBool::new(false));
+            let lazer_auto_scan_running = Arc::new(AtomicBool::new(false));
+            let live_poll_state = Arc::new(Mutex::new(LivePollState::default()));
             app.manage(AppState {
                 db,
                 api,
                 data_dir,
                 scan_progress,
                 scan_cancel,
+                lazer_auto_scan_running,
+                live_poll_state,
             });
             Ok(())
         })
@@ -1091,6 +1724,8 @@ pub fn run() {
             toggle_queue,
             get_queue,
             clear_manual_dismissed,
+            list_hidden_maps,
+            restore_dismissed_beatmap,
             open_in_osu,
             open_beatmap_in_lazer,
             fetch_media_data_url,
@@ -1112,6 +1747,8 @@ pub fn run() {
             manual_lucky_attempt,
             get_skill_profiles,
             sync_lazer_library,
+            set_auto_scan_lazer,
+            run_silent_lazer_scan,
             sync_missing_top100,
             scan_pp_farm_shards,
             run_silent_auto_sync,
@@ -1124,8 +1761,21 @@ pub fn run() {
             sync_weekly_new_maps,
             find_similar_maps,
             get_played_beatmap_ids,
+            get_best_acc_by_beatmap,
+            get_rate_acc_by_beatmap,
+            reroll_practice_map,
+            get_full_session_plan,
+            toggle_full_session_done,
+            reroll_full_session_map,
+            get_session_and_streak_stats,
+            poll_live_progress,
             get_practice_plan,
             toggle_practice_done,
+            replay_diag::prepare_replay_queue,
+            replay_diag::load_replay_payload,
+            replay_diag::mark_replay_checked,
+            replay_diag::save_replay_diagnostic,
+            replay_diag::get_replay_diagnostics_summary,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

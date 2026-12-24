@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const USER_AGENT: &str = "OsuManiaCoach/0.1.1";
-pub const MAX_OSZ_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
+const DOWNLOAD_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub const MAX_OSZ_DOWNLOAD_BYTES: usize = 200 * 1024 * 1024;
 pub const MAX_OSU_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
 const API_MAX_TOKENS: f64 = 15.0;
 const API_REFILL_PER_SEC: f64 = 1.0; // <= 60 req/min
@@ -136,6 +137,7 @@ pub struct OsuClient {
     api_bucket: Mutex<TokenBucket>,
     mirror_bucket: Mutex<TokenBucket>,
     osu_file_bucket: Mutex<TokenBucket>,
+    mirror_cooldowns: Mutex<HashMap<&'static str, Instant>>,
 }
 
 impl OsuClient {
@@ -146,8 +148,9 @@ impl OsuClient {
             .build()
             .expect("Failed to build reqwest client");
         let download_http = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(25))
+            .user_agent(DOWNLOAD_USER_AGENT)
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(45))
             .build()
             .expect("Failed to build reqwest download client");
         Self {
@@ -158,6 +161,7 @@ impl OsuClient {
             api_bucket: Mutex::new(TokenBucket::new(API_MAX_TOKENS, API_REFILL_PER_SEC)),
             mirror_bucket: Mutex::new(TokenBucket::new(MIRROR_MAX_TOKENS, MIRROR_REFILL_PER_SEC)),
             osu_file_bucket: Mutex::new(TokenBucket::new(OSU_FILE_MAX_TOKENS, OSU_FILE_REFILL_PER_SEC)),
+            mirror_cooldowns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -385,8 +389,8 @@ impl OsuClient {
     }
 
     /// Downloads an `.osz` archive (no video) through the mirror cascade:
-    /// `catboy.best/d/{id}n` -> `api.nerinyan.moe/d/{id}?nv=1` -> `dl.sayobot.cn/beatmaps/download/novideo/{id}`.
-    /// Enforces `<= 120 downloads/min`, 25s timeout, 50 MB size cap, error MIME rejection, and `PK\x03\x04` magic bytes.
+    /// `catboy.best/d/{id}n` -> `osu.direct/api/d/{id}?noVideo=1` -> `api.nerinyan.moe/d/{id}?nv=1` -> `dl.sayobot.cn/beatmaps/download/novideo/{id}`.
+    /// Enforces `<= 120 downloads/min`, 45s timeout (4s connect, 6s chunk stall), 200 MB size cap, error MIME rejection, and ZIP header/footer validation.
     pub async fn download_osz_cascade(&self, beatmapset_id: i64) -> Result<Vec<u8>, String> {
         let now_utc = chrono::Utc::now().timestamp();
         if self
@@ -399,18 +403,43 @@ impl OsuClient {
             ));
         }
 
-        let urls = [
-            format!("https://catboy.best/d/{beatmapset_id}n"),
-            format!("https://api.nerinyan.moe/d/{beatmapset_id}?nv=1"),
-            format!("https://dl.sayobot.cn/beatmaps/download/novideo/{beatmapset_id}"),
+        let candidates: [(&'static str, String); 4] = [
+            ("catboy.best", format!("https://catboy.best/d/{beatmapset_id}n")),
+            ("osu.direct", format!("https://osu.direct/api/d/{beatmapset_id}?noVideo=1")),
+            ("api.nerinyan.moe", format!("https://api.nerinyan.moe/d/{beatmapset_id}?nv=1")),
+            ("dl.sayobot.cn", format!("https://dl.sayobot.cn/beatmaps/download/novideo/{beatmapset_id}")),
         ];
 
+        // Healthy mirrors first; cooled-down mirrors kept last sorted by soonest expiry.
+        let now_inst = Instant::now();
+        let (mut ordered, mut cooling): (Vec<(&'static str, &String)>, Vec<(Instant, &'static str, &String)>) =
+            (Vec::with_capacity(4), Vec::new());
+        {
+            let mut guard = self.mirror_cooldowns.lock().unwrap();
+            guard.retain(|_, until| *until > now_inst);
+            for (host, url) in &candidates {
+                if let Some(until) = guard.get(*host).copied() {
+                    cooling.push((until, *host, url));
+                } else {
+                    ordered.push((*host, url));
+                }
+            }
+        }
+        cooling.sort_by_key(|(until, _, _)| *until);
+        for (_, host, url) in cooling {
+            ordered.push((host, url));
+        }
+
         let mut last_err = String::new();
-        for url in &urls {
+        for (host, url) in ordered {
             self.wait_mirror_token().await;
             let resp = match self.download_http.get(url).send().await {
                 Ok(r) => r,
                 Err(e) => {
+                    self.mirror_cooldowns
+                        .lock()
+                        .unwrap()
+                        .insert(host, Instant::now() + Duration::from_secs(45));
                     last_err = format!("{url}: {e}");
                     continue;
                 }
@@ -418,18 +447,27 @@ impl OsuClient {
             if resp.status() == StatusCode::TOO_MANY_REQUESTS
                 || resp.status() == StatusCode::SERVICE_UNAVAILABLE
             {
-                let wait_secs = resp
+                let cooldown_secs = resp
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.trim().parse::<u64>().ok())
-                    .unwrap_or(2)
-                    .clamp(1, 15);
+                    .unwrap_or(30)
+                    .clamp(15, 120);
+                self.mirror_cooldowns
+                    .lock()
+                    .unwrap()
+                    .insert(host, Instant::now() + Duration::from_secs(cooldown_secs));
                 last_err = format!("{url}: HTTP {}", resp.status());
-                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
                 continue;
             }
             if !resp.status().is_success() {
+                if resp.status().is_server_error() || resp.status() == StatusCode::FORBIDDEN {
+                    self.mirror_cooldowns
+                        .lock()
+                        .unwrap()
+                        .insert(host, Instant::now() + Duration::from_secs(45));
+                }
                 last_err = format!("{url}: HTTP {}", resp.status());
                 continue;
             }
@@ -443,42 +481,68 @@ impl OsuClient {
                     || ct_low.starts_with("application/json")
                     || ct_low.starts_with("text/plain")
                 {
-                    last_err = format!("{url}: nieprawidłowy Content-Type ({ct})");
+                    last_err = format!("{url}: nieprawid\u{0142}owy Content-Type ({ct})");
                     continue;
                 }
             }
             if let Some(cl) = resp.content_length() {
                 if cl as usize > MAX_OSZ_DOWNLOAD_BYTES {
-                    last_err = format!("{url}: przekroczono limit 50 MB ({cl} bajtów)");
+                    last_err = format!("{url}: przekroczono limit 200 MB ({cl} bajt\u{00f3}w)");
                     continue;
                 }
             }
 
             let mut buf: Vec<u8> = Vec::new();
             let mut resp = resp;
-            let mut too_big = false;
-            while let Ok(Some(chunk)) = resp.chunk().await {
-                if buf.len() + chunk.len() > MAX_OSZ_DOWNLOAD_BYTES {
-                    too_big = true;
-                    break;
+            let mut stream_err: Option<String> = None;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(6), resp.chunk()).await {
+                    Ok(Ok(Some(chunk))) => {
+                        if buf.len() + chunk.len() > MAX_OSZ_DOWNLOAD_BYTES {
+                            stream_err = Some(format!("{url}: archiwum przekracza limit 200 MB"));
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => {
+                        self.mirror_cooldowns
+                            .lock()
+                            .unwrap()
+                            .insert(host, Instant::now() + Duration::from_secs(45));
+                        stream_err = Some(format!("{url}: b\u{0142}\u{0105}d strumienia ({e})"));
+                        break;
+                    }
+                    Err(_) => {
+                        self.mirror_cooldowns
+                            .lock()
+                            .unwrap()
+                            .insert(host, Instant::now() + Duration::from_secs(45));
+                        stream_err = Some(format!("{url}: timeout podczas pobierania (.osz)"));
+                        break;
+                    }
                 }
-                buf.extend_from_slice(&chunk);
             }
-            if too_big {
-                last_err = format!("{url}: archiwum przekracza limit 50 MB");
+            if let Some(err) = stream_err {
+                last_err = err;
                 continue;
             }
-            if !buf.starts_with(b"PK\x03\x04") {
-                last_err = format!("{url}: odpowiedź nie jest prawidłowym archiwum ZIP (.osz)");
+            let tail_start = buf.len().saturating_sub(65_557);
+            if buf.len() < 22
+                || !buf.starts_with(b"PK\x03\x04")
+                || !buf[tail_start..].windows(4).any(|w| w == b"PK\x05\x06")
+            {
+                last_err = format!("{url}: odpowied\u{017a} nie jest prawid\u{0142}owym archiwum ZIP (.osz)");
                 continue;
             }
 
+            self.mirror_cooldowns.lock().unwrap().remove(host);
             let _ = self.db.clear_failed_download(beatmapset_id);
             return Ok(buf);
         }
 
         let err_msg = if last_err.is_empty() {
-            format!("Wszystkie mirrory zawiodły dla beatmapset {beatmapset_id}")
+            format!("Wszystkie mirrory zawiod\u{0142}y dla beatmapset {beatmapset_id}")
         } else {
             last_err
         };
@@ -590,6 +654,56 @@ impl OsuClient {
         );
         let v = self.authed_get_json(&url).await?;
         Ok(parse_scores_array(&v))
+    }
+
+    pub async fn fetch_user_best_offset(
+        &self,
+        user_id: i64,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ApiScore>, String> {
+        let url = format!(
+            "https://osu.ppy.sh/api/v2/users/{user_id}/scores/best?mode=mania&limit={limit}&offset={offset}"
+        );
+        let v = self.authed_get_json(&url).await?;
+        Ok(parse_scores_array(&v))
+    }
+
+    pub async fn fetch_user_recent_passes(
+        &self,
+        user_id: i64,
+        limit: usize,
+    ) -> Result<Vec<ApiScore>, String> {
+        let url = format!(
+            "https://osu.ppy.sh/api/v2/users/{user_id}/scores/recent?mode=mania&include_fails=0&limit={limit}"
+        );
+        let v = self.authed_get_json(&url).await?;
+        Ok(parse_scores_array(&v))
+    }
+
+    pub async fn fetch_beatmap_statuses(
+        &self,
+        beatmap_ids: &[i64],
+    ) -> Result<Vec<(i64, i64, String)>, String> {
+        let mut out = Vec::new();
+        let ids: Vec<i64> = beatmap_ids.iter().copied().filter(|&id| id > 0).collect();
+        for chunk in ids.chunks(50) {
+            let query = chunk.iter().map(|id| format!("ids[]={id}")).collect::<Vec<_>>().join("&");
+            let url = format!("https://osu.ppy.sh/api/v2/beatmaps?{query}");
+            if let Ok(v) = self.authed_get_json(&url).await {
+                if let Some(arr) = v.get("beatmaps").and_then(|x| x.as_array()) {
+                    for bm in arr {
+                        let bmid = bm.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+                        let set_id = bm.get("beatmapset_id").and_then(|x| x.as_i64()).unwrap_or(0);
+                        let status = bm.get("status").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+                        if bmid > 0 && !status.is_empty() {
+                            out.push((bmid, set_id, status));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub async fn fetch_user_taste_beatmapsets(&self, user_id: i64) -> Vec<ApiBeatmapset> {

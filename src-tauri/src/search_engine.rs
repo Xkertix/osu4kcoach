@@ -166,16 +166,45 @@ fn similarity_score(
     }
 
     let q_words: Vec<&str> = norm_q.split_whitespace().collect();
+    let is_acronym = q_words.len() >= 2 && q_words.iter().all(|w| w.chars().count() == 1);
+    if is_acronym {
+        let q_compact: String = q_words.iter().copied().collect();
+        let no_sp = |x: &str| -> String { x.chars().filter(|c| !c.is_whitespace()).collect() };
+        let has_spaced = |x: &str| -> bool {
+            x.split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(q_words.len())
+                .any(|w| w == q_words.as_slice())
+        };
+        let nt_c = no_sp(&nt);
+        let na_c = no_sp(&na);
+        let nv_c = no_sp(&nv);
+        let nc_c = no_sp(&nc);
+        if nt_c == q_compact || has_spaced(&nt) {
+            return 3.6;
+        } else if na_c == q_compact || has_spaced(&na) {
+            return 2.1;
+        } else if nv_c == q_compact || has_spaced(&nv) {
+            return 1.6;
+        } else if nc_c == q_compact || has_spaced(&nc) {
+            return 1.5;
+        } else if has_spaced(&ntags) {
+            return 0.9;
+        }
+        return 0.0;
+    }
     if !q_words.is_empty() {
+        let meaningful: Vec<&str> = q_words.iter().copied().filter(|w| w.chars().count() >= 2).collect();
+        let eff_words = if meaningful.is_empty() { &q_words } else { &meaningful };
         let mut hits = 0usize;
-        for w in &q_words {
+        for w in eff_words {
             if combined.contains(w) || ntags.contains(w) {
                 hits += 1;
-            } else if w.chars().count() >= 4 && best_window_dice(w, &combined) >= 0.60 {
+            } else if w.chars().count() >= 4 && best_window_dice(w, &combined) >= 0.75 {
                 hits += 1;
             }
         }
-        score += (hits as f64 / q_words.len() as f64) * 0.9;
+        score += (hits as f64 / eff_words.len() as f64) * 0.9;
     }
 
     let best_dice = best_window_dice(norm_q, &nt)
@@ -297,6 +326,15 @@ fn search_local_items(
         if bm.key_count != 4 {
             continue;
         }
+        if bm.beatmap_id.unsigned_abs() > 9_007_199_254_740_991 {
+            continue;
+        }
+        if bm.beatmap_id < 0
+            && (bm.osu_file_path.trim().is_empty()
+                || !std::path::Path::new(&bm.osu_file_path).is_file())
+        {
+            continue;
+        }
         let meta = meta_map.get(&bm.beatmap_id);
         let id_exact = id_hint.is_some_and(|id| bm.beatmap_id == id || bm.beatmapset_id == id);
         let (title, artist, version, creator, genre_name, language_name, tags, favs, plays, cj_s, sj_s, wave) =
@@ -322,7 +360,7 @@ fn search_local_items(
         } else {
             similarity_score(&norm_q, &title, &artist, &version, &creator, &tags)
         };
-        if !id_exact && sim < 0.58 {
+        if !id_exact && sim < 0.78 {
             continue;
         }
         let rosu_sr = metrics_100
@@ -331,9 +369,12 @@ fn search_local_items(
             .unwrap_or_else(|| meta.map(|c| c.star_rating).unwrap_or(0.0));
         let dan_rec = dan_map.get(&bm.beatmap_id);
         let dan_label = dan_rec.map(|d| pretty_dan_name(&d.display_name, d.family == "ln"));
-        let style = dan_rec
-            .and_then(|d| if d.primary_tile.is_empty() { None } else { Some(d.primary_tile.clone()) })
-            .unwrap_or_else(|| bm.dominant_style.clone());
+        let style = crate::dan_engine::resolve_display_style(
+            &bm.dominant_style,
+            bm.ln_ratio,
+            dan_rec,
+            false,
+        );
         let peer_count = peers.get(&bm.beatmap_id).copied().unwrap_or(0);
 
         scored.push((
@@ -616,10 +657,12 @@ pub async fn search_and_fetch_maps(
             let dan_label = dan_rec
                 .as_ref()
                 .map(|d| pretty_dan_name(&d.display_name, d.family == "ln"));
-            let style = dan_rec
-                .as_ref()
-                .and_then(|d| if d.primary_tile.is_empty() { None } else { Some(d.primary_tile.clone()) })
-                .unwrap_or_else(|| bm_rec.dominant_style.clone());
+            let style = crate::dan_engine::resolve_display_style(
+                &bm_rec.dominant_style,
+                bm_rec.ln_ratio,
+                dan_rec.as_ref(),
+                false,
+            );
             let sim = similarity_score(&norm_q, &title, &artist, &version, &creator, &tags);
 
             downloaded_items.push(SearchResultItem {

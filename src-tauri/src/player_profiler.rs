@@ -505,7 +505,7 @@ pub fn recompute_skill_profiles(
             }
         }
         // Fallback to rate_pct = 100 metrics if exact rate wasn't cached & no local file path
-        if let Ok(Some(m)) = db.get_beatmap_rate_metrics(s.beatmap_id, s.rate_pct) {
+        if let Ok(Some(m)) = db.get_beatmap_rate_metrics(s.beatmap_id, 100) {
             if m.rosu_sr > 0.0 {
                 sr_cache.insert(key, m.rosu_sr);
                 return Some(m.rosu_sr);
@@ -680,15 +680,32 @@ pub async fn sync_player_scores(
 ) -> Result<(Vec<ApiScore>, Vec<ApiScore>), String> {
     let best = api.fetch_user_best_scores(user_id, 100).await?;
     let recent = api.fetch_user_recent_scores(user_id, 100).await?;
+    let extra_best = if best.len() >= 100 {
+        api.fetch_user_best_offset(user_id, 100, 100).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let recent_passes = api.fetch_user_recent_passes(user_id, 100).await.unwrap_or_default();
 
+    let mut top_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let top_records: Vec<PlayerScoreRecord> = best
         .iter()
         .filter(|s| s.score_id != 0)
-        .map(|s| api_score_to_record(s, true))
+        .map(|s| {
+            top_ids.insert(s.score_id);
+            api_score_to_record(s, true)
+        })
         .collect();
-    let recent_records: Vec<PlayerScoreRecord> = recent
+
+    let mut extra_scores: Vec<&ApiScore> = Vec::new();
+    let mut seen_extra: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for s in recent.iter().chain(recent_passes.iter()).chain(extra_best.iter()) {
+        if s.score_id != 0 && !top_ids.contains(&s.score_id) && seen_extra.insert(s.score_id) {
+            extra_scores.push(s);
+        }
+    }
+    let recent_records: Vec<PlayerScoreRecord> = extra_scores
         .iter()
-        .filter(|s| s.score_id != 0)
         .map(|s| api_score_to_record(s, false))
         .collect();
 
@@ -701,8 +718,30 @@ pub async fn sync_player_scores(
     if !recent_records.is_empty() {
         db.upsert_recent_scores(&recent_records)
             .map_err(|e| format!("Błąd zapisu ostatnich wyników: {e}"))?;
-        let pairs: Vec<(i64, i64)> = recent.iter().map(|s| (s.score_id, s.beatmapset_id)).collect();
+        let pairs: Vec<(i64, i64)> = extra_scores.iter().map(|s| (s.score_id, s.beatmapset_id)).collect();
         let _ = db.update_player_score_beatmapset_ids(&pairs);
+    }
+
+    let mut status_ids: Vec<i64> = Vec::new();
+    let mut seen_bm: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for s in recent.iter().chain(recent_passes.iter()).chain(best.iter()).chain(extra_best.iter()) {
+        let mut got_status = false;
+        if let Some(ref bm) = s.beatmap {
+            if bm.id > 0 && !bm.status.trim().is_empty() {
+                let _ = db.update_beatmap_status_and_set(bm.id, s.beatmapset_id, &bm.status.trim().to_ascii_lowercase());
+                got_status = true;
+            }
+        }
+        if !got_status && s.beatmap_id > 0 && seen_bm.insert(s.beatmap_id) && status_ids.len() < 500 {
+            status_ids.push(s.beatmap_id);
+        }
+    }
+    if !status_ids.is_empty() {
+        if let Ok(statuses) = api.fetch_beatmap_statuses(&status_ids).await {
+            for (bmid, set_id, status) in statuses {
+                let _ = db.update_beatmap_status_and_set(bmid, set_id, &status);
+            }
+        }
     }
 
     Ok((best, recent))

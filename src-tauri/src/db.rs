@@ -490,6 +490,66 @@ impl Database {
                 PRIMARY KEY (beatmap_id, rate_pct)
              );
 
+             CREATE TABLE IF NOT EXISTS replay_diagnostics (
+                sha256 TEXT PRIMARY KEY,
+                beatmap_md5 TEXT NOT NULL,
+                beatmap_id INTEGER,
+                beatmapset_id INTEGER,
+                title TEXT NOT NULL DEFAULT '',
+                artist TEXT NOT NULL DEFAULT '',
+                version TEXT NOT NULL DEFAULT '',
+                online_id INTEGER,
+                user_id INTEGER NOT NULL DEFAULT 0,
+                played_at INTEGER NOT NULL,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                mods_json TEXT NOT NULL DEFAULT '[]',
+                rate_pct INTEGER NOT NULL DEFAULT 100,
+                is_classic INTEGER NOT NULL DEFAULT 0,
+                has_mr INTEGER NOT NULL DEFAULT 0,
+                has_rd INTEGER NOT NULL DEFAULT 0,
+                ln_ratio REAL NOT NULL DEFAULT 0.0,
+                note_count INTEGER NOT NULL DEFAULT 0,
+                hold_count INTEGER NOT NULL DEFAULT 0,
+                n320 INTEGER NOT NULL DEFAULT 0,
+                n300 INTEGER NOT NULL DEFAULT 0,
+                n200 INTEGER NOT NULL DEFAULT 0,
+                n100 INTEGER NOT NULL DEFAULT 0,
+                n50 INTEGER NOT NULL DEFAULT 0,
+                n_miss INTEGER NOT NULL DEFAULT 0,
+                acc_hdr REAL NOT NULL DEFAULT 0.0,
+                sim_acc_diff REAL NOT NULL DEFAULT 0.0,
+                avg_offset_ms REAL NOT NULL DEFAULT 0.0,
+                median_offset_ms REAL NOT NULL DEFAULT 0.0,
+                std_offset_ms REAL NOT NULL DEFAULT 0.0,
+                col_acc_json TEXT NOT NULL DEFAULT '[]',
+                col_miss_json TEXT NOT NULL DEFAULT '[]',
+                first_half_acc REAL NOT NULL DEFAULT 0.0,
+                second_half_acc REAL NOT NULL DEFAULT 0.0,
+                first_half_miss INTEGER NOT NULL DEFAULT 0,
+                second_half_miss INTEGER NOT NULL DEFAULT 0,
+                unmatched_taps INTEGER NOT NULL DEFAULT 0,
+                unmatched_tap_pct REAL NOT NULL DEFAULT 0.0,
+                ln_has_separate INTEGER NOT NULL DEFAULT 0,
+                ln_head_avg_ms REAL,
+                ln_head_bad INTEGER NOT NULL DEFAULT 0,
+                ln_head_miss INTEGER NOT NULL DEFAULT 0,
+                ln_tail_avg_ms REAL,
+                ln_tail_bad INTEGER NOT NULL DEFAULT 0,
+                ln_tail_miss INTEGER NOT NULL DEFAULT 0,
+                analyzed_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_replay_diag_played ON replay_diagnostics(played_at DESC);
+
+             CREATE TABLE IF NOT EXISTS replay_checked_files (
+                sha256 TEXT PRIMARY KEY,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                beatmap_md5 TEXT NOT NULL DEFAULT '',
+                played_at INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                checked_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_replay_checked_status ON replay_checked_files(status);
+
              CREATE TABLE IF NOT EXISTS player_scores (
                 score_id INTEGER PRIMARY KEY,
                 beatmap_id INTEGER NOT NULL,
@@ -586,6 +646,7 @@ impl Database {
                 ("lazer_path", "TEXT"),
                 ("updated_at", "TEXT"),
                 ("peer_sync_at", "INTEGER NOT NULL DEFAULT 0"),
+                ("auto_scan_lazer", "INTEGER NOT NULL DEFAULT 1"),
             ],
         )?;
         ensure_columns(
@@ -1399,7 +1460,7 @@ impl Database {
             ON CONFLICT(beatmap_id) DO UPDATE SET
                 beatmapset_id = CASE WHEN excluded.beatmapset_id > 0 THEN excluded.beatmapset_id ELSE beatmaps.beatmapset_id END,
                 key_count = excluded.key_count,
-                ranked_status = CASE WHEN excluded.ranked_status != '' THEN excluded.ranked_status ELSE beatmaps.ranked_status END,
+                ranked_status = CASE WHEN LOWER(beatmaps.ranked_status) IN ('loved', '4') AND LOWER(excluded.ranked_status) IN ('ranked', '1') THEN beatmaps.ranked_status WHEN excluded.ranked_status != '' THEN excluded.ranked_status ELSE beatmaps.ranked_status END,
                 total_notes = excluded.total_notes,
                 ln_count = excluded.ln_count,
                 ln_ratio = excluded.ln_ratio,
@@ -2400,7 +2461,7 @@ impl Database {
                    SELECT 1 FROM played_or_dismissed pod WHERE pod.beatmap_id = b.beatmap_id
                )
                AND (?2 = 0 OR (b.in_lazer_library = 0 AND NOT EXISTS (
-                   SELECT 1 FROM player_scores ps WHERE ps.beatmap_id = b.beatmap_id
+                   SELECT 1 FROM player_scores ps WHERE ps.beatmap_id = b.beatmap_id AND ps.passed = 1 AND ps.rate_pct >= m.rate_pct
                )))
              ORDER BY m.rosu_pp_96 DESC, b.beatmap_id ASC
              LIMIT ?3",
@@ -2474,6 +2535,13 @@ impl Database {
             _ => "1 = 1",
         };
         let style_lower = style_filter.trim().to_lowercase();
+        let style_clause = if style_lower.is_empty() || style_lower == "all" {
+            "LOWER(b.dominant_style) != 'sv' AND (?7 = ?7)"
+        } else if style_lower == "stream" {
+            "LOWER(b.dominant_style) IN ('stream', 'speed', 'stamina') AND (?7 = ?7)"
+        } else {
+            "LOWER(b.dominant_style) = ?7"
+        };
         let sql = format!(
             "{}
              WHERE b.key_count = 4
@@ -2483,12 +2551,12 @@ impl Database {
                AND b.drain_sec BETWEEN ?5 AND ?6
                AND b.ln_ratio <= ?10
                AND ({status_clause})
-               AND (?7 = 'all' OR ?7 = '' OR LOWER(b.dominant_style) = ?7)
+               AND ({style_clause})
                AND NOT EXISTS (
                    SELECT 1 FROM played_or_dismissed pod WHERE pod.beatmap_id = b.beatmap_id
                )
                AND (?8 = 0 OR (NOT EXISTS (
-                   SELECT 1 FROM player_scores ps WHERE ps.beatmap_id = b.beatmap_id
+                   SELECT 1 FROM player_scores ps WHERE ps.beatmap_id = b.beatmap_id AND ps.passed = 1 AND ps.rate_pct >= 100
                )))
              ORDER BY (peer_count > 0) DESC, (peer_count * 20 + COALESCE(c.favourite_count, 0) / 25) DESC, b.indexed_at DESC, b.beatmap_id ASC
              LIMIT ?9",
@@ -2538,6 +2606,30 @@ impl Database {
             map.insert(bmid, acc);
         }
         Ok(map)
+    }
+
+    pub fn get_best_acc_at_or_above_100(&self) -> SqlResult<std::collections::HashMap<i64, f64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT beatmap_id, MAX(acc_305) FROM player_scores WHERE passed = 1 AND rate_pct >= 100 GROUP BY beatmap_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?;
+        let mut map = std::collections::HashMap::new();
+        for (bmid, acc) in rows.flatten() {
+            map.insert(bmid, acc);
+        }
+        Ok(map)
+    }
+
+    pub fn get_passed_scores_rate_acc(&self) -> SqlResult<Vec<(i64, i32, f64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT beatmap_id, rate_pct, MAX(acc_305) FROM player_scores WHERE passed = 1 GROUP BY beatmap_id, rate_pct",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?, r.get::<_, f64>(2)?))
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
     fn map_lucky_run_row(row: &rusqlite::Row<'_>) -> SqlResult<LuckyRunRecord> {
@@ -2700,6 +2792,59 @@ impl Database {
             params![ts],
         )?;
         Ok(())
+    }
+
+    pub fn get_auto_scan_lazer(&self) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COALESCE(auto_scan_lazer, 1) FROM config WHERE id = 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|v| v != 0)
+        .unwrap_or(true)
+    }
+
+    pub fn set_auto_scan_lazer(&self, enabled: bool) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE config SET auto_scan_lazer = ?1 WHERE id = 1",
+            params![if enabled { 1i64 } else { 0i64 }],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_beatmapset_in_lazer(&self, beatmapset_id: i64) -> SqlResult<bool> {
+        if beatmapset_id <= 0 {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let found: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM beatmaps WHERE beatmapset_id = ?1 AND in_lazer_library = 1)",
+            params![beatmapset_id],
+            |r| r.get(0),
+        )?;
+        Ok(found != 0)
+    }
+
+    pub fn mark_beatmapset_in_lazer(&self, beatmapset_id: i64, beatmap_id: i64) -> SqlResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        if beatmapset_id > 0 {
+            conn.execute(
+                "UPDATE beatmaps SET in_lazer_library = 1 WHERE beatmapset_id = ?1 OR beatmap_id = ?2",
+                params![beatmapset_id, beatmap_id],
+            )
+        } else if beatmap_id > 0 {
+            conn.execute(
+                "UPDATE beatmaps SET in_lazer_library = 1 WHERE beatmap_id = ?1",
+                params![beatmap_id],
+            )
+        } else {
+            Ok(0)
+        }
     }
 
     pub fn replace_all_peer_popularity(&self, records: &[PeerPopularityRecord]) -> SqlResult<()> {
@@ -2938,6 +3083,25 @@ impl Database {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    pub fn list_dismissed_entries(&self) -> SqlResult<Vec<(i64, i64, String, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT beatmap_id, beatmapset_id, reason, created_at
+             FROM played_or_dismissed
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn restore_dismissed_beatmap(&self, beatmap_id: i64) -> SqlResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM played_or_dismissed WHERE beatmap_id = ?1",
+            params![beatmap_id],
+        )
+    }
+
     pub fn get_active_lucky_beatmapset_ids(&self) -> SqlResult<HashSet<i64>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -2973,7 +3137,7 @@ impl Database {
                 "LOWER(b.ranked_status) IN ('ranked', 'approved', '1', '2')"
             };
             format!(
-                "({status_part}) AND NOT EXISTS (SELECT 1 FROM player_scores ps WHERE ps.beatmap_id = b.beatmap_id)"
+                "({status_part}) AND NOT EXISTS (SELECT 1 FROM player_scores ps WHERE ps.beatmap_id = b.beatmap_id AND ps.passed = 1 AND ps.rate_pct >= 100)"
             )
         } else {
             "b.in_lazer_library = 1".to_string()

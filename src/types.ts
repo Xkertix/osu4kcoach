@@ -15,6 +15,7 @@ export interface PublicAppConfig {
   global_rank?: number | null;
   lazer_path?: string | null;
   resolved_lazer_path?: string | null;
+  auto_scan_lazer?: boolean;
 }
 
 export interface SkillBars {

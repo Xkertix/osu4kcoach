@@ -21,6 +21,8 @@ import { useI18n } from "../i18n";
 interface LuckyMapTabProps {
   isActiveTab: boolean;
   hasApiKeys: boolean;
+  liveSyncVersion?: number;
+  onOpenedMap?: () => void;
   onOpenSettings: () => void;
   onNotify: (msg: string, tone: "info" | "success" | "error") => void;
 }
@@ -35,6 +37,8 @@ function isUnrankedOrGraveyardStatus(status: string): boolean {
 export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
   isActiveTab,
   hasApiKeys,
+  liveSyncVersion,
+  onOpenedMap,
   onOpenSettings,
   onNotify,
 }) => {
@@ -74,6 +78,11 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
   useEffect(() => {
     loadState();
   }, [loadState]);
+  useEffect(() => {
+    if (liveSyncVersion && liveSyncVersion > 0) {
+      void loadState();
+    }
+  }, [liveSyncVersion, loadState]);
 
 
   const handleCheckNow = useCallback(
@@ -150,7 +159,7 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
     return () => window.clearInterval(id);
   }, [activeRunStatus, state?.active_run?.started_at, loadState]);
   useEffect(() => {
-    if (!isActiveTab || activeRunStatus !== "active" || !hasApiKeys) {
+    if (liveSyncVersion !== undefined || !isActiveTab || activeRunStatus !== "active" || !hasApiKeys) {
       return;
     }
     let cancelled = false;
@@ -164,7 +173,7 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isActiveTab, activeRunStatus, hasApiKeys, handleCheckNow]);
+  }, [liveSyncVersion, isActiveTab, activeRunStatus, hasApiKeys, handleCheckNow]);
 
   const handleDraw = async () => {
     setDrawing(true);
@@ -229,6 +238,7 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
     if (!state?.active_run) return;
     setOpeningMap(true);
     try {
+      onOpenedMap?.();
       await invoke("open_beatmap_in_lazer", { beatmapId: state.active_run.beatmap_id });
       onNotify(t("toastOpeningGeneric"), "info");
     } catch (err) {
@@ -285,7 +295,7 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
             <button
               type="button"
               className={`pill-btn ${sourceMode === "library" ? "active" : ""}`}
-              onClick={() => setSourceMode("library")}
+              onClick={() => setSourceMode("library")} title={isRunActive ? "Finish or forfeit active run first / Najpierw doko\u0144cz lub poddaj aktywny run" : undefined}
               disabled={isRunActive}
             >
               {t("luckySourceLibrary")}
@@ -293,7 +303,7 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
             <button
               type="button"
               className={`pill-btn ${sourceMode === "new" ? "active" : ""}`}
-              onClick={() => setSourceMode("new")}
+              onClick={() => setSourceMode("new")} title={isRunActive ? "Finish or forfeit active run first / Najpierw doko\u0144cz lub poddaj aktywny run" : undefined}
               disabled={isRunActive}
             >
               {t("luckySourceNew")}
@@ -421,7 +431,7 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
           <div className="card-content">
             <div className="card-top-badges">
               <div className="badge-row">
-                <span className="badge">{bm.ranked_status || "local"}</span>
+                <span className="badge">{bm.ranked_status ? bm.ranked_status[0].toUpperCase() + bm.ranked_status.slice(1) : "Local"}</span>
                 <span className="badge">
                   {activeRun.source_mode === "new" ? t("luckySourceNewBadge") : t("luckySourceLibrary")}
                 </span>
@@ -490,11 +500,11 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
               <span className="stat-dot">•</span>
               <span>{Math.round(bm.bpm_mode)} BPM</span>
               <span className="stat-dot">•</span>
-              <span>{Math.round(bm.drain_sec)}s</span>
+              <span>{`${Math.floor(Math.max(0, Math.round(bm.drain_sec)) / 60)}:${String(Math.max(0, Math.round(bm.drain_sec)) % 60).padStart(2, "0")}`}</span>
               <span className="stat-dot">•</span>
               <span style={{ color: "var(--accent)" }}>
                 {bm.dominant_style.toUpperCase()}
-                {bm.is_stamina_trap ? " · Stamina" : ""}
+                {bm.is_stamina_trap ? " \u2022 Stamina" : ""}
               </span>
               <span className="stat-dot">•</span>
               <span>LN {Math.round(bm.ln_ratio * 100)}%</span>

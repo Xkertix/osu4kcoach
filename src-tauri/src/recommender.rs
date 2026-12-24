@@ -155,19 +155,38 @@ pub async fn build_or_refresh_profile(
     let user = api.fetch_user(username).await?;
     let best_scores = api.fetch_user_best_scores(user.id, 100).await?;
     let recent_scores = api.fetch_user_recent_scores(user.id, 100).await?;
+    let extra_best = if best_scores.len() >= 100 {
+        api.fetch_user_best_offset(user.id, 100, 100).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let recent_passes = api.fetch_user_recent_passes(user.id, 100).await.unwrap_or_default();
     let taste_sets = api.fetch_user_taste_beatmapsets(user.id).await;
 
+    let mut top_ids: HashSet<i64> = HashSet::new();
     let top_records: Vec<crate::db::PlayerScoreRecord> = best_scores
         .iter()
         .filter(|s| s.score_id != 0)
-        .map(|s| crate::player_profiler::api_score_to_record(s, true))
+        .map(|s| {
+            top_ids.insert(s.score_id);
+            crate::player_profiler::api_score_to_record(s, true)
+        })
         .collect();
-    let recent_records: Vec<crate::db::PlayerScoreRecord> = recent_scores
+    let mut extra_scores: Vec<&ApiScore> = Vec::new();
+    let mut seen_extra: HashSet<i64> = HashSet::new();
+    for s in recent_scores.iter().chain(recent_passes.iter()).chain(extra_best.iter()) {
+        if s.score_id != 0 && !top_ids.contains(&s.score_id) && seen_extra.insert(s.score_id) {
+            extra_scores.push(s);
+        }
+    }
+    let recent_records: Vec<crate::db::PlayerScoreRecord> = extra_scores
         .iter()
-        .filter(|s| s.score_id != 0)
         .map(|s| crate::player_profiler::api_score_to_record(s, false))
         .collect();
-    for s in best_scores.iter().chain(recent_scores.iter()) {
+    let mut missing_status_ids: Vec<i64> = Vec::new();
+    let mut seen_bm_st: HashSet<i64> = HashSet::new();
+    for s in recent_scores.iter().chain(recent_passes.iter()).chain(best_scores.iter()).chain(extra_best.iter()) {
+        let mut got_status = false;
         if let Some(ref bm) = s.beatmap {
             if bm.id > 0 && !bm.checksum.is_empty() {
                 let _ = db.migrate_negative_beatmap_id_by_md5(
@@ -177,22 +196,30 @@ pub async fn build_or_refresh_profile(
                     Some(&bm.status),
                 );
             }
+            if bm.id > 0 && !bm.status.trim().is_empty() {
+                let _ = db.update_beatmap_status_and_set(bm.id, s.beatmapset_id, &bm.status.trim().to_ascii_lowercase());
+                got_status = true;
+            }
+        }
+        if !got_status && s.beatmap_id > 0 && seen_bm_st.insert(s.beatmap_id) && missing_status_ids.len() < 500 {
+            missing_status_ids.push(s.beatmap_id);
+        }
+    }
+    if !missing_status_ids.is_empty() {
+        if let Ok(statuses) = api.fetch_beatmap_statuses(&missing_status_ids).await {
+            for (bmid, set_id, status) in statuses {
+                let _ = db.update_beatmap_status_and_set(bmid, set_id, &status);
+            }
         }
     }
     if !top_records.is_empty() {
         let _ = db.replace_top100_scores(&top_records);
-        let pairs: Vec<(i64, i64)> = best_scores
-            .iter()
-            .map(|s| (s.score_id, s.beatmapset_id))
-            .collect();
+        let pairs: Vec<(i64, i64)> = best_scores.iter().map(|s| (s.score_id, s.beatmapset_id)).collect();
         let _ = db.update_player_score_beatmapset_ids(&pairs);
     }
     if !recent_records.is_empty() {
         let _ = db.upsert_recent_scores(&recent_records);
-        let pairs: Vec<(i64, i64)> = recent_scores
-            .iter()
-            .map(|s| (s.score_id, s.beatmapset_id))
-            .collect();
+        let pairs: Vec<(i64, i64)> = extra_scores.iter().map(|s| (s.score_id, s.beatmapset_id)).collect();
         let _ = db.update_player_score_beatmapset_ids(&pairs);
     }
     let _ = crate::player_profiler::recompute_skill_profiles(db, chrono::Utc::now().timestamp());
@@ -945,7 +972,14 @@ pub async fn get_warmup_cards(
                         false,
                         use_new_maps,
                     ),
-                    _ => (100.0, 400.0, 0.1, 15.0, false, false),
+                    _ => (
+                        75.0,
+                        max_warmup_bpm + 55.0,
+                        (targets[0].1 - 1.0).max(0.8),
+                        (targets[2].1 + 1.15).min(max_sr_bound + 0.65),
+                        false,
+                        false,
+                    ),
                 };
 
             let mut ranked_candidates: Vec<(f64, &CachedMapAnalysis)> = pool

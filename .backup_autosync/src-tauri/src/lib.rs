@@ -1,0 +1,1206 @@
+pub mod catalog;
+pub mod db;
+mod dan_engine;
+mod search_engine;
+mod insights;
+mod practice_plan;
+mod updater;
+pub mod hash_utils;
+mod lucky_map;
+mod osu_api;
+pub mod osu_parser;
+pub mod player_profiler;
+mod pp_push;
+mod recommender;
+mod sync_engine;
+mod warmup_generator;
+
+use db::{AppConfig, BeatmapWithMetrics, DailyWarmupState, Database, PlayerProfile, SkillProfileRecord};
+use lucky_map::{check_lucky_run_live, get_lucky_state, LuckyStatePayload};
+use osu_api::OsuClient;
+use player_profiler::{recompute_skill_profiles, sync_player_scores, sync_recent_scores_only};
+use pp_push::{
+    query_dan_browser, query_discover_cached_with_duration, recommend_pp_farm_with_mode, recover_meta_from_osu_file, DanBrowserResult,
+    recommend_push_with_mode, PpFarmResult, PushResult, DEFAULT_MAX_DURATION_SEC,
+};
+use recommender::{
+    apply_music_vote_weights, build_or_refresh_profile, get_recommendations, get_warmup_cards,
+    FilterParams, MapCard, WarmupPayload,
+};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use sync_engine::{
+    bootstrap_env_config, build_and_export_seed_pack as build_and_export_seed_pack_impl,
+    draw_or_fetch_lucky_new, lazy_fetch_missing_osu_for_candidates,
+    open_beatmap_in_lazer as open_lazer_impl, resolve_lazer_path,
+    run_pp_farm_shard_scan, run_silent_auto_sync as run_silent_auto_sync_impl,
+    scan_lazer_library_cancellable, sync_missing_top100_and_refresh_skills,
+    sync_peer_recommendations as sync_peer_recommendations_impl, LazerScanSummary, PeerSyncSummary,
+    ScanProgress, SeedPackExportSummary,
+};
+use tauri::{AppHandle, Manager, State};
+use warmup_generator::{
+    check_warmup_progress_live as check_warmup_live_v2, get_or_create_warmup_session,
+    reset_warmup_session, WarmupPlan, WarmupSessionResponse,
+};
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub api: Arc<OsuClient>,
+    pub data_dir: PathBuf,
+    pub scan_progress: Arc<Mutex<ScanProgress>>,
+    pub scan_cancel: Arc<AtomicBool>,
+    pub lazer_auto_scan_running: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublicAppConfig {
+    pub username: String,
+    pub client_id: String,
+    pub has_client_secret: bool,
+    pub user_id: Option<i64>,
+    pub avatar_url: Option<String>,
+    pub country_code: Option<String>,
+    pub pp: Option<f64>,
+    pub global_rank: Option<i64>,
+    pub lazer_path: Option<String>,
+    pub resolved_lazer_path: Option<String>,
+    pub auto_scan_lazer: bool,
+}
+
+impl PublicAppConfig {
+    fn from_config(cfg: &AppConfig, resolved_lazer: Option<PathBuf>, auto_scan_lazer: bool) -> Self {
+        Self {
+            username: cfg.username.clone(),
+            client_id: cfg.client_id.clone(),
+            has_client_secret: !cfg.client_secret.trim().is_empty(),
+            user_id: cfg.user_id,
+            avatar_url: cfg.avatar_url.clone(),
+            country_code: cfg.country_code.clone(),
+            pp: cfg.pp,
+            global_rank: cfg.global_rank,
+            lazer_path: cfg.lazer_path.clone(),
+            resolved_lazer_path: resolved_lazer.map(|p| p.to_string_lossy().to_string()),
+            auto_scan_lazer,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct InitialStateResponse {
+    pub configured: bool,
+    pub has_api_keys: bool,
+    pub config: Option<PublicAppConfig>,
+    pub profile: Option<PlayerProfile>,
+    pub dismissed_count: i64,
+    pub beatmaps_count: i64,
+}
+
+#[tauri::command]
+async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialStateResponse, String> {
+    let raw_config = state
+        .db
+        .get_config()
+        .map_err(|e| format!("Błąd bazy danych: {e}"))?;
+    let has_api_keys = raw_config
+        .as_ref()
+        .map(|c| !c.client_id.trim().is_empty() && !c.client_secret.trim().is_empty())
+        .unwrap_or(false);
+    let configured = raw_config
+        .as_ref()
+        .map(|c| !c.username.trim().is_empty() && has_api_keys)
+        .unwrap_or(false);
+    let resolved_lazer = resolve_lazer_path(&state.db);
+    let auto_scan_lazer = state.db.get_auto_scan_lazer();
+    let config = raw_config
+        .as_ref()
+        .map(|c| PublicAppConfig::from_config(c, resolved_lazer, auto_scan_lazer));
+    let profile = state.db.get_player_snapshot().unwrap_or(None);
+    let dismissed_count = state.db.get_dismissed_count().unwrap_or(0);
+    let beatmaps_count = state.db.count_beatmaps().unwrap_or(0);
+    Ok(InitialStateResponse {
+        configured,
+        has_api_keys,
+        config,
+        profile,
+        dismissed_count,
+        beatmaps_count,
+    })
+}
+
+#[tauri::command]
+async fn save_and_connect(
+    state: State<'_, AppState>,
+    username: String,
+    client_id: String,
+    client_secret: Option<String>,
+    lazer_path: Option<String>,
+) -> Result<PlayerProfile, String> {
+    let existing = state.db.get_config().ok().flatten();
+    let effective_secret = client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            existing
+                .as_ref()
+                .map(|c| c.client_secret.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+
+    if username.trim().is_empty() || client_id.trim().is_empty() || effective_secret.is_empty() {
+        return Err(
+            "Wypełnij wszystkie pola: nick z osu!, Client ID oraz Client Secret.".to_string(),
+        );
+    }
+    let effective_lazer = lazer_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing.and_then(|c| c.lazer_path));
+
+    let cfg = AppConfig {
+        username: username.trim().to_string(),
+        client_id: client_id.trim().to_string(),
+        client_secret: effective_secret,
+        user_id: None,
+        avatar_url: None,
+        country_code: None,
+        pp: None,
+        global_rank: None,
+        lazer_path: effective_lazer,
+    };
+    state
+        .db
+        .save_config(&cfg)
+        .map_err(|e| format!("Nie udało się zapisać konfiguracji: {e}"))?;
+    let _ = state.db.clear_token();
+
+    build_or_refresh_profile(&state.db, &state.api, &cfg.username).await
+}
+
+#[tauri::command]
+async fn save_lazer_path(
+    state: State<'_, AppState>,
+    lazer_path: Option<String>,
+) -> Result<PublicAppConfig, String> {
+    state
+        .db
+        .update_lazer_path(lazer_path.as_deref())
+        .map_err(|e| format!("Nie udało się zapisać ścieżki osu!lazer: {e}"))?;
+    let raw = state
+        .db
+        .get_config()
+        .map_err(|e| format!("Błąd odczytu konfiguracji: {e}"))?
+        .ok_or_else(|| "Brak zapisanej konfiguracji konta.".to_string())?;
+    let resolved = resolve_lazer_path(&state.db);
+    let auto_scan_lazer = state.db.get_auto_scan_lazer();
+    Ok(PublicAppConfig::from_config(&raw, resolved, auto_scan_lazer))
+}
+
+#[tauri::command]
+async fn refresh_profile(state: State<'_, AppState>) -> Result<PlayerProfile, String> {
+    let cfg = state
+        .db
+        .get_config()
+        .map_err(|e| format!("Błąd odczytu konfiguracji: {e}"))?
+        .ok_or_else(|| "Brak zapisanej konfiguracji konta.".to_string())?;
+    build_or_refresh_profile(&state.db, &state.api, &cfg.username).await
+}
+
+#[tauri::command]
+async fn get_warmup(
+    state: State<'_, AppState>,
+    mood: String,
+    use_new_maps: bool,
+) -> Result<WarmupPayload, String> {
+    let profile = get_or_load_profile(&state).await?;
+    get_warmup_cards(&state.db, &state.api, &profile, &mood, use_new_maps).await
+}
+
+#[tauri::command]
+async fn check_warmup_progress(state: State<'_, AppState>) -> Result<DailyWarmupState, String> {
+    let profile = get_or_load_profile(&state).await?;
+    check_warmup_live_v2(&state.db, &state.api, profile.user_id).await
+}
+
+#[tauri::command]
+async fn fetch_recommendations(
+    state: State<'_, AppState>,
+    filters: FilterParams,
+) -> Result<Vec<MapCard>, String> {
+    let profile = get_or_load_profile(&state).await?;
+    get_recommendations(&state.db, &state.api, &profile, &filters).await
+}
+
+#[tauri::command]
+async fn dismiss_map(
+    state: State<'_, AppState>,
+    beatmap_id: i64,
+    beatmapset_id: i64,
+    reason: String,
+) -> Result<(), String> {
+    state
+        .db
+        .add_played_or_dismissed(beatmap_id, beatmapset_id, &reason)
+        .map_err(|e| format!("Nie udało się zapisać odrzucenia mapy: {e}"))
+}
+
+#[tauri::command]
+async fn vote_music(
+    state: State<'_, AppState>,
+    beatmapset_id: i64,
+    genre_name: String,
+    language_name: String,
+    artist: String,
+    tags: String,
+    vote: i32,
+) -> Result<i32, String> {
+    let prev = state.db.get_music_feedback(beatmapset_id).unwrap_or(None).unwrap_or(0);
+    let next_vote = if prev == vote { 0 } else { vote };
+    let delta = (next_vote - prev) as f64;
+    state
+        .db
+        .set_music_feedback(beatmapset_id, next_vote)
+        .map_err(|e| format!("Błąd zapisu oceny utworu: {e}"))?;
+    if delta.abs() > 0.1 {
+        apply_music_vote_weights(&state.db, &genre_name, &language_name, &artist, &tags, delta);
+    }
+    Ok(next_vote)
+}
+
+#[tauri::command]
+async fn toggle_queue(
+    state: State<'_, AppState>,
+    card: MapCard,
+    add: bool,
+) -> Result<bool, String> {
+    if add {
+        let mut stored = card.clone();
+        stored.in_queue = true;
+        let json = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
+        state
+            .db
+            .add_to_queue(card.beatmap_id, card.beatmapset_id, &json)
+            .map_err(|e| format!("Błąd dodawania do kolejki: {e}"))?;
+        Ok(true)
+    } else {
+        state
+            .db
+            .remove_from_queue(card.beatmap_id)
+            .map_err(|e| format!("Błąd usuwania z kolejki: {e}"))?;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn get_queue(state: State<'_, AppState>) -> Result<Vec<MapCard>, String> {
+    let rows = state
+        .db
+        .list_queue_json()
+        .map_err(|e| format!("Błąd odczytu kolejki: {e}"))?;
+    let votes = state.db.get_all_music_feedback().unwrap_or_default();
+    let mut out = Vec::new();
+    for j in rows {
+        if let Ok(mut card) = serde_json::from_str::<MapCard>(&j) {
+            card.in_queue = true;
+            card.music_vote = votes.get(&card.beatmapset_id).copied().unwrap_or(0);
+            out.push(card);
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn clear_manual_dismissed(state: State<'_, AppState>) -> Result<usize, String> {
+    state
+        .db
+        .clear_manual_dismissed()
+        .map_err(|e| format!("Błąd czyszczenia listy pominiętych: {e}"))
+}
+
+#[tauri::command]
+async fn open_in_osu(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    beatmap_id: i64,
+) -> Result<(), String> {
+    let osz_cache_dir = state.data_dir.join("osz_cache");
+    let lucky_cache_dir = state.data_dir.join("lucky_cache");
+    open_lazer_impl(&app, &state.db, &state.api, &osz_cache_dir, &lucky_cache_dir, beatmap_id).await
+}
+
+#[tauri::command]
+async fn open_beatmap_in_lazer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    beatmap_id: i64,
+) -> Result<(), String> {
+    let osz_cache_dir = state.data_dir.join("osz_cache");
+    let lucky_cache_dir = state.data_dir.join("lucky_cache");
+    open_lazer_impl(&app, &state.db, &state.api, &osz_cache_dir, &lucky_cache_dir, beatmap_id).await
+}
+
+#[tauri::command]
+async fn fetch_media_data_url(
+    state: State<'_, AppState>,
+    url: String,
+    fallback_mime: String,
+) -> Result<String, String> {
+    state.api.fetch_data_url(&url, &fallback_mime).await
+}
+
+#[tauri::command]
+async fn get_pp_farm_recommendations(
+    state: State<'_, AppState>,
+    only_new_unplayed: Option<bool>,
+    include_stamina_traps: Option<bool>,
+    style_filter: Option<String>,
+    max_ln_percent: Option<f64>,
+    min_pp: Option<f64>,
+    max_pp: Option<f64>,
+    max_duration_sec: Option<i32>,
+    limit: Option<usize>,
+    form_mode: Option<String>,
+    mood: Option<String>,
+) -> Result<PpFarmResult, String> {
+    let eff_max_dur = match max_duration_sec {
+        None => Some(DEFAULT_MAX_DURATION_SEC),
+        Some(v) if v <= 0 => None,
+        Some(v) => Some(v),
+    };
+    let mood_sr_offset = match mood.as_deref().map(str::trim) {
+        Some("chill") => Some(-0.35),
+        Some("tryhard") => Some(0.25),
+        _ => Some(0.0),
+    };
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    let req_limit = limit.unwrap_or(24);
+    let mut res = recommend_pp_farm_with_mode(
+        &state.db,
+        only_new_unplayed.unwrap_or(false),
+        include_stamina_traps.unwrap_or(false),
+        style_filter.as_deref(),
+        max_ln_percent,
+        min_pp,
+        max_pp,
+        eff_max_dur,
+        Some(&osu_cache_dir),
+        req_limit.saturating_mul(2).min(120),
+        match form_mode.as_deref().map(str::trim) {
+            Some("top100") | Some("peak") | Some("records") => Some("records"),
+            _ => Some("recent"),
+        },
+        mood_sr_offset,
+    )?;
+    let mut seen_pp_sets = std::collections::HashSet::new();
+    res.items.retain(|it| it.beatmapset_id <= 0 || seen_pp_sets.insert(it.beatmapset_id));
+    res.items.truncate(req_limit);
+    Ok(res)
+}
+
+#[tauri::command]
+async fn get_push_recommendations(
+    state: State<'_, AppState>,
+    target_style: Option<String>,
+    only_new_unplayed: Option<bool>,
+    max_duration_sec: Option<i32>,
+    limit: Option<usize>,
+    nomod_only: Option<bool>,
+) -> Result<PushResult, String> {
+    let comfort = state
+        .db
+        .get_player_snapshot()
+        .ok()
+        .flatten()
+        .map(|p| p.comfort_sr)
+        .filter(|&c| c > 0.0)
+        .unwrap_or(4.5);
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    let _ = lazy_fetch_missing_osu_for_candidates(
+        &state.db,
+        &state.api,
+        &osu_cache_dir,
+        (comfort - 1.5).max(1.0),
+        comfort + 1.5,
+        6,
+    )
+    .await;
+    let eff_max_dur = max_duration_sec.filter(|&v| v > 0);
+    let mut res = recommend_push_with_mode(
+        &state.db,
+        target_style.as_deref(),
+        only_new_unplayed.unwrap_or(false),
+        eff_max_dur,
+        limit.unwrap_or(24),
+        nomod_only,
+    )?;
+    for it in &mut res.items {
+        if it.meta.is_none() {
+            it.meta = recover_meta_from_osu_file(
+                &state.db,
+                it.beatmap_id,
+                it.beatmapset_id,
+                &it.ranked_status,
+                it.rosu_sr,
+                Some(&osu_cache_dir),
+            );
+        }
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+async fn get_discover_cached_recommendations(
+    state: State<'_, AppState>,
+    only_new_unplayed: Option<bool>,
+    status_filter: String,
+    style_filter: String,
+    sr_min: f64,
+    sr_max: f64,
+    bpm_min: f64,
+    bpm_max: f64,
+    length_min: i64,
+    length_max: i64,
+    max_ln_percent: Option<f64>,
+    max_duration_sec: Option<i32>,
+    limit: Option<usize>,
+) -> Result<Vec<BeatmapWithMetrics>, String> {
+    let mut rows = query_discover_cached_with_duration(
+        &state.db,
+        only_new_unplayed.unwrap_or(false),
+        &status_filter,
+        &style_filter,
+        sr_min,
+        sr_max,
+        bpm_min,
+        bpm_max,
+        length_min,
+        length_max,
+        max_ln_percent,
+        max_duration_sec.filter(|&v| v > 0),
+        limit.unwrap_or(24),
+    )?;
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    for row in &mut rows {
+        if row.meta.is_none() {
+            row.meta = recover_meta_from_osu_file(
+                &state.db,
+                row.beatmap.beatmap_id,
+                row.beatmap.beatmapset_id,
+                &row.beatmap.ranked_status,
+                row.metrics.rosu_sr,
+                Some(&osu_cache_dir),
+            );
+        }
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+async fn get_dan_browser_recommendations(
+    state: State<'_, AppState>,
+    family: String,
+    target_dan: f64,
+    wide_range: Option<bool>,
+    skill_tile: Option<String>,
+    rate_filter: Option<i32>,
+    only_new_unplayed: Option<bool>,
+    analyze_budget: Option<usize>,
+    limit: Option<usize>,
+) -> Result<DanBrowserResult, String> {
+    let db_clone = Arc::clone(&state.db);
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    tokio::task::spawn_blocking(move || {
+        query_dan_browser(
+            &db_clone,
+            Some(&osu_cache_dir),
+            &family,
+            target_dan,
+            wide_range.unwrap_or(false),
+            skill_tile.as_deref(),
+            rate_filter,
+            only_new_unplayed.unwrap_or(false),
+            analyze_budget.unwrap_or(40),
+            limit.unwrap_or(60),
+        )
+    })
+    .await
+    .map_err(|e| format!("Błąd wyszukiwania map Dan: {e}"))?
+}
+
+#[tauri::command]
+async fn get_warmup_plan(
+    state: State<'_, AppState>,
+    target_style: Option<String>,
+) -> Result<WarmupPlan, String> {
+    let comfort = state
+        .db
+        .get_player_snapshot()
+        .ok()
+        .flatten()
+        .map(|p| p.comfort_sr)
+        .filter(|&c| c > 0.0)
+        .unwrap_or(4.5);
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    let _ = lazy_fetch_missing_osu_for_candidates(
+        &state.db,
+        &state.api,
+        &osu_cache_dir,
+        (comfort * 0.75).max(1.0),
+        comfort * 1.05,
+        4,
+    )
+    .await;
+    let now_utc = chrono::Utc::now().timestamp();
+    let (mut plan, _) = get_or_create_warmup_session(&state.db, target_style.as_deref(), now_utc)?;
+    for s in &mut plan.stages {
+        if s.meta.is_none() {
+            let st = state
+                .db
+                .get_beatmap(s.beatmap_id)
+                .ok()
+                .flatten()
+                .map(|b| b.ranked_status)
+                .unwrap_or_default();
+            let _ = &osu_cache_dir;
+            s.meta = recover_meta_with_online_fallback(
+                &state,
+                s.beatmap_id,
+                s.beatmapset_id,
+                &st,
+                s.rosu_sr,
+            )
+            .await;
+        }
+    }
+    Ok(plan)
+}
+
+#[tauri::command]
+async fn get_warmup_state(state: State<'_, AppState>) -> Result<DailyWarmupState, String> {
+    let now_utc = chrono::Utc::now().timestamp();
+    get_or_create_warmup_session(&state.db, None, now_utc).map(|(_, st)| st)
+}
+
+#[tauri::command]
+async fn reset_warmup(
+    state: State<'_, AppState>,
+    target_style: Option<String>,
+) -> Result<WarmupSessionResponse, String> {
+    let now_utc = chrono::Utc::now().timestamp();
+    let (mut plan, progress) = reset_warmup_session(&state.db, target_style.as_deref(), now_utc)?;
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    for s in &mut plan.stages {
+        if s.meta.is_none() {
+            let st = state
+                .db
+                .get_beatmap(s.beatmap_id)
+                .ok()
+                .flatten()
+                .map(|b| b.ranked_status)
+                .unwrap_or_default();
+            let _ = &osu_cache_dir;
+            s.meta = recover_meta_with_online_fallback(
+                &state,
+                s.beatmap_id,
+                s.beatmapset_id,
+                &st,
+                s.rosu_sr,
+            )
+            .await;
+        }
+    }
+    Ok(WarmupSessionResponse { plan, progress })
+}
+
+async fn recover_meta_with_online_fallback(
+    state: &AppState,
+    beatmap_id: i64,
+    beatmapset_id: i64,
+    ranked_status: &str,
+    rosu_sr: f64,
+) -> Option<db::BeatmapCacheMeta> {
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    if let Some(m) = recover_meta_from_osu_file(
+        &state.db,
+        beatmap_id,
+        beatmapset_id,
+        ranked_status,
+        rosu_sr,
+        Some(&osu_cache_dir),
+    ) {
+        return Some(m);
+    }
+    if beatmap_id <= 0 {
+        return None;
+    }
+    let bytes = state.api.fetch_osu_file_bytes(beatmap_id).await.ok()?;
+    if !osu_api::is_valid_osu_file_bytes(&bytes) {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(&osu_cache_dir);
+    let dest = osu_cache_dir.join(format!("{beatmap_id}.osu"));
+    std::fs::write(&dest, &bytes).ok()?;
+    recover_meta_from_osu_file(
+        &state.db,
+        beatmap_id,
+        beatmapset_id,
+        ranked_status,
+        rosu_sr,
+        Some(&osu_cache_dir),
+    )
+}
+
+async fn hydrate_lucky_meta(state: &AppState, payload: &mut LuckyStatePayload) {
+    if payload.meta.is_none() {
+        if let Some(ref bm) = payload.beatmap {
+            let sr = payload.metrics.as_ref().map(|m| m.rosu_sr).unwrap_or(0.0);
+            payload.meta = recover_meta_with_online_fallback(
+                state,
+                bm.beatmap_id,
+                bm.beatmapset_id,
+                &bm.ranked_status,
+                sr,
+            )
+            .await;
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_practice_plan(state: State<'_, AppState>, focus_skill: Option<String>, force_new: Option<bool>) -> Result<practice_plan::PracticePlan, String> {
+    practice_plan::get_or_build_practice_plan(&state, focus_skill, force_new.unwrap_or(false))
+}
+#[tauri::command]
+async fn toggle_practice_done(state: State<'_, AppState>, beatmap_id: i64) -> Result<practice_plan::PracticePlan, String> {
+    practice_plan::toggle_practice_done(&state, beatmap_id)
+}
+#[tauri::command]
+async fn get_progress_report(state: State<'_, AppState>) -> Result<insights::ProgressReport, String> {
+    insights::get_progress_report(&state.db)
+}
+
+#[tauri::command]
+async fn get_map_attempt_history(
+    state: State<'_, AppState>,
+    beatmap_id: i64,
+) -> Result<insights::MapAttemptHistory, String> {
+    insights::get_map_attempt_history(&state.db, beatmap_id)
+}
+
+#[tauri::command]
+async fn sync_weekly_new_maps(
+    state: State<'_, AppState>,
+    days: Option<i64>,
+    force: Option<bool>,
+) -> Result<insights::WeeklyNewResponse, String> {
+    insights::sync_weekly_new_maps(&state, days.unwrap_or(7), force.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn get_played_beatmap_ids(state: State<'_, AppState>) -> Result<Vec<i64>, String> {
+    let scores = state
+        .db
+        .list_player_scores()
+        .map_err(|e| format!("Blad odczytu player_scores: {e}"))?;
+    let mut set = std::collections::HashSet::with_capacity(scores.len());
+    for s in scores {
+        set.insert(s.beatmap_id);
+    }
+    Ok(set.into_iter().collect())
+}
+
+#[tauri::command]
+async fn find_similar_maps(
+    state: State<'_, AppState>,
+    beatmap_id: i64,
+    limit: Option<usize>,
+) -> Result<Vec<insights::SimilarMapItem>, String> {
+    insights::find_similar_maps(&state.db, beatmap_id, limit.unwrap_or(12))
+}
+
+#[tauri::command]
+async fn get_lucky_map_state(state: State<'_, AppState>) -> Result<LuckyStatePayload, String> {
+    let mut payload = get_lucky_state(&state.db)?;
+    hydrate_lucky_meta(&state, &mut payload).await;
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn draw_lucky_map(
+    state: State<'_, AppState>,
+    source_mode: String,
+    chaos_mode: Option<bool>,
+    include_loved: Option<bool>,
+) -> Result<LuckyStatePayload, String> {
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    let lucky_cache_dir = state.data_dir.join("lucky_cache");
+    let mut payload = draw_or_fetch_lucky_new(
+        &state.db,
+        &state.api,
+        &osu_cache_dir,
+        &lucky_cache_dir,
+        &source_mode,
+        chaos_mode.unwrap_or(false),
+        include_loved.unwrap_or(true),
+    )
+    .await?;
+    hydrate_lucky_meta(&state, &mut payload).await;
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn abandon_lucky_run(state: State<'_, AppState>) -> Result<LuckyStatePayload, String> {
+    let now_utc = chrono::Utc::now().timestamp();
+    let mut payload = lucky_map::abandon_lucky_run(&state.db, now_utc)?;
+    hydrate_lucky_meta(&state, &mut payload).await;
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn check_lucky_run(state: State<'_, AppState>) -> Result<LuckyStatePayload, String> {
+    let profile = get_or_load_profile(&state).await?;
+    let mut payload = check_lucky_run_live(&state.db, &state.api, profile.user_id).await?;
+    hydrate_lucky_meta(&state, &mut payload).await;
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn manual_lucky_attempt(
+    state: State<'_, AppState>,
+    passed: bool,
+    acc_305: f64,
+) -> Result<LuckyStatePayload, String> {
+    let now_utc = chrono::Utc::now().timestamp();
+    let mut payload = lucky_map::manual_lucky_attempt(&state.db, passed, acc_305, now_utc)?;
+    hydrate_lucky_meta(&state, &mut payload).await;
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn get_skill_profiles(state: State<'_, AppState>) -> Result<Vec<SkillProfileRecord>, String> {
+    state
+        .db
+        .list_skill_profiles()
+        .map_err(|e| format!("Błąd odczytu skill_profile: {e}"))
+}
+
+#[tauri::command]
+async fn sync_lazer_library(state: State<'_, AppState>) -> Result<LazerScanSummary, String> {
+    let lazer_dir = resolve_lazer_path(&state.db).ok_or_else(|| {
+        "Nie wykryto katalogu osu!lazer (%APPDATA%\\osu). Ustaw ścieżkę w Ustawieniach.".to_string()
+    })?;
+    state.scan_cancel.store(false, Ordering::SeqCst);
+    {
+        let mut p = state.scan_progress.lock().unwrap();
+        p.is_running = true;
+        p.phase = "lazer_library".to_string();
+        p.message = format!("Skanowanie biblioteki {}...", lazer_dir.display());
+        p.last_error = None;
+        p.is_rate_limited = false;
+    }
+
+    let db_clone = Arc::clone(&state.db);
+    let progress_clone = Arc::clone(&state.scan_progress);
+    let cancel_clone = Arc::clone(&state.scan_cancel);
+    let res = tokio::task::spawn_blocking(move || {
+        let out = scan_lazer_library_cancellable(&db_clone, &lazer_dir, Some(&progress_clone), Some(&cancel_clone));
+        if out.is_ok() {
+            let _ = recompute_skill_profiles(&db_clone, chrono::Utc::now().timestamp());
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("Błąd wątku skanera osu!lazer: {e}"))?;
+
+    {
+        let mut p = state.scan_progress.lock().unwrap();
+        p.is_running = false;
+        match &res {
+            Ok(sum) => {
+                p.message = format!(
+                    "Biblioteka osu!lazer zindeksowana ({} nowych, {} z cache).",
+                    sum.indexed_4k, sum.skipped_cached
+                );
+            }
+            Err(e) => {
+                p.last_error = Some(e.clone());
+                p.message = e.clone();
+            }
+        }
+    }
+    res
+}
+
+#[tauri::command]
+async fn sync_missing_top100(state: State<'_, AppState>) -> Result<usize, String> {
+    let profile = get_or_load_profile(&state).await?;
+    let (best_scores, _) = sync_player_scores(&state.db, &state.api, profile.user_id).await?;
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    state.scan_cancel.store(false, Ordering::SeqCst);
+    {
+        let mut p = state.scan_progress.lock().unwrap();
+        p.is_running = true;
+        p.phase = "top100".to_string();
+        p.last_error = None;
+        p.is_rate_limited = false;
+    }
+    let res = sync_missing_top100_and_refresh_skills(
+        &state.db,
+        &state.api,
+        &osu_cache_dir,
+        &best_scores,
+        Some(&state.scan_progress),
+        Some(&state.scan_cancel),
+    )
+    .await;
+    {
+        let mut p = state.scan_progress.lock().unwrap();
+        p.is_running = false;
+        if let Err(ref e) = res {
+            p.is_rate_limited = e.contains("429");
+            p.last_error = Some(e.clone());
+        }
+    }
+    res
+}
+
+#[tauri::command]
+async fn scan_pp_farm_shards(
+    state: State<'_, AppState>,
+    deep: Option<bool>,
+    max_ln_percent: Option<f64>,
+    include_stamina_traps: Option<bool>,
+) -> Result<usize, String> {
+    {
+        let guard = state.scan_progress.lock().unwrap();
+        if guard.is_running {
+            return Ok(0);
+        }
+    }
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    run_pp_farm_shard_scan(
+        &state.db,
+        &state.api,
+        &osu_cache_dir,
+        deep.unwrap_or(false),
+        max_ln_percent,
+        include_stamina_traps.unwrap_or(false),
+        &state.scan_progress,
+        &state.scan_cancel,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn cancel_scan(state: State<'_, AppState>) -> Result<(), String> {
+    state.scan_cancel.store(true, Ordering::SeqCst);
+    let mut guard = state.scan_progress.lock().unwrap();
+    if guard.is_running {
+        guard.message = "Zatrzymywanie skanu...".to_string();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn refresh_recent_scores(state: State<'_, AppState>) -> Result<usize, String> {
+    let user_id = match state.db.get_config().ok().flatten().and_then(|c| c.user_id) {
+        Some(uid) if uid > 0 => uid,
+        _ => get_or_load_profile(&state).await?.user_id,
+    };
+    sync_recent_scores_only(&state.db, &state.api, user_id).await
+}
+
+#[tauri::command]
+async fn run_silent_auto_sync(state: State<'_, AppState>) -> Result<usize, String> {
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    run_silent_auto_sync_impl(&state.db, &state.api, &osu_cache_dir).await
+}
+
+struct AtomicFlagResetGuard(Arc<AtomicBool>);
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+async fn set_auto_scan_lazer(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    state
+        .db
+        .set_auto_scan_lazer(enabled)
+        .map_err(|e| format!("Nie udało się zapisać ustawienia auto-skanu: {e}"))?;
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn run_silent_lazer_scan(
+    state: State<'_, AppState>,
+) -> Result<Option<LazerScanSummary>, String> {
+    if !state.db.get_auto_scan_lazer() {
+        return Ok(None);
+    }
+    let Some(lazer_dir) = resolve_lazer_path(&state.db) else {
+        return Ok(None);
+    };
+    if !lazer_dir.join("files").is_dir() {
+        return Ok(None);
+    }
+    if state.scan_progress.lock().unwrap().is_running {
+        return Ok(None);
+    }
+    if state
+        .lazer_auto_scan_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(None);
+    }
+
+    let db_clone = Arc::clone(&state.db);
+    let cancel_clone = Arc::clone(&state.scan_cancel);
+    let flag_clone = Arc::clone(&state.lazer_auto_scan_running);
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = AtomicFlagResetGuard(flag_clone);
+        let out = scan_lazer_library_cancellable(&db_clone, &lazer_dir, None, Some(&cancel_clone));
+        if let Ok(ref sum) = out {
+            if sum.indexed_4k > 0 {
+                let _ = recompute_skill_profiles(&db_clone, chrono::Utc::now().timestamp());
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("Błąd wątku auto-skanera osu!lazer: {e}"))?;
+
+    match res {
+        Ok(sum) => Ok(Some(sum)),
+        Err(_) => Ok(None),
+    }
+}
+
+#[tauri::command]
+async fn dismiss_beatmap(state: State<'_, AppState>, beatmap_id: i64) -> Result<(), String> {
+    state
+        .db
+        .dismiss_beatmap_by_id(beatmap_id, "manual_skip")
+        .map_err(|e| format!("Nie udało się ukryć mapy: {e}"))
+}
+
+#[tauri::command]
+async fn clear_dismissed_beatmaps(state: State<'_, AppState>) -> Result<usize, String> {
+    state
+        .db
+        .clear_all_dismissed()
+        .map_err(|e| format!("Błąd czyszczenia ukrytych map: {e}"))
+}
+
+#[tauri::command]
+async fn sync_peer_recommendations(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<PeerSyncSummary, String> {
+    state.scan_cancel.store(false, Ordering::SeqCst);
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    let res = sync_peer_recommendations_impl(
+        &state.db,
+        &state.api,
+        &osu_cache_dir,
+        force,
+        Some(&state.scan_progress),
+        Some(&state.scan_cancel),
+    )
+    .await;
+    if let Err(ref e) = res {
+        let mut p = state.scan_progress.lock().unwrap();
+        p.is_running = false;
+        p.is_rate_limited = e.contains("429");
+        p.last_error = Some(e.clone());
+    }
+    res
+}
+
+#[tauri::command]
+async fn build_and_export_seed_pack(
+    state: State<'_, AppState>,
+    fetch_missing: Option<bool>,
+) -> Result<SeedPackExportSummary, String> {
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    let output_path = if PathBuf::from("src-tauri").is_dir() {
+        PathBuf::from("src-tauri").join("assets").join("seed_4k.json.gz")
+    } else if PathBuf::from("assets").is_dir() || PathBuf::from("Cargo.toml").is_file() {
+        PathBuf::from("assets").join("seed_4k.json.gz")
+    } else {
+        state.data_dir.join("seed_4k.json.gz")
+    };
+    build_and_export_seed_pack_impl(
+        &state.db,
+        &state.api,
+        &osu_cache_dir,
+        fetch_missing.unwrap_or(true),
+        &output_path,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_scan_progress(state: State<'_, AppState>) -> Result<ScanProgress, String> {
+    let guard = state.scan_progress.lock().unwrap();
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+async fn search_and_fetch_maps(
+    state: State<'_, AppState>,
+    query: String,
+    force_online: Option<bool>,
+    limit: Option<usize>,
+) -> Result<search_engine::SearchMapsResponse, String> {
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    search_engine::search_and_fetch_maps(
+        &state.db,
+        &state.api,
+        &osu_cache_dir,
+        &query,
+        force_online.unwrap_or(false),
+        limit.unwrap_or(30),
+    )
+    .await
+}
+
+#[tauri::command]
+fn get_third_party_notices() -> String {
+    include_str!("THIRD_PARTY_NOTICES.txt").to_string()
+}
+
+#[tauri::command]
+async fn check_app_update(app: AppHandle) -> Result<updater::UpdateInfo, String> {
+    let cur = app.package_info().version.to_string();
+    updater::check_for_update(&cur).await
+}
+
+#[tauri::command]
+async fn download_app_update(url: String, version: String) -> Result<String, String> {
+    updater::download_and_launch_installer(&url, &version).await
+}
+
+async fn get_or_load_profile(state: &State<'_, AppState>) -> Result<PlayerProfile, String> {
+    if let Ok(Some(p)) = state.db.get_player_snapshot() {
+        return Ok(p);
+    }
+    let cfg = state
+        .db
+        .get_config()
+        .map_err(|e| format!("Błąd bazy danych: {e}"))?
+        .ok_or_else(|| "Najpierw skonfiguruj konto osu!.".to_string())?;
+    build_or_refresh_profile(&state.db, &state.api, &cfg.username).await
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_local_data_dir()
+                .expect("Failed to resolve local app data directory");
+            let _ = std::fs::create_dir_all(data_dir.join("osu_cache"));
+            let _ = std::fs::create_dir_all(data_dir.join("osz_cache"));
+            let _ = std::fs::create_dir_all(data_dir.join("lucky_cache"));
+            let db_path = data_dir.join("osu_mania_coach.db");
+            let db = Arc::new(Database::open(&db_path).expect("Failed to initialize SQLite database"));
+            let _ = db.import_embedded_seed_pack_if_needed();
+            let _ = catalog::auto_import_local_catalog_if_present(&db, &data_dir);
+            {
+                let db_cat = Arc::clone(&db);
+                let dir_cat = data_dir.clone();
+                let handle_cat = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(inserted) = updater::sync_remote_catalog_if_newer(&db_cat, &dir_cat).await {
+                        if inserted > 0 {
+                            use tauri::Emitter;
+                            let _ = handle_cat.emit("catalog-synced", inserted);
+                        }
+                    }
+                });
+            }
+            bootstrap_env_config(&db, &data_dir);
+            let api = Arc::new(OsuClient::new(Arc::clone(&db)));
+            let scan_progress = Arc::new(Mutex::new(ScanProgress::default()));
+            let scan_cancel = Arc::new(AtomicBool::new(false));
+            let lazer_auto_scan_running = Arc::new(AtomicBool::new(false));
+            app.manage(AppState {
+                db,
+                api,
+                data_dir,
+                scan_progress,
+                scan_cancel,
+                lazer_auto_scan_running,
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_initial_state,
+            save_and_connect,
+            save_lazer_path,
+            refresh_profile,
+            refresh_recent_scores,
+            get_warmup,
+            check_warmup_progress,
+            fetch_recommendations,
+            dismiss_map,
+            dismiss_beatmap,
+            clear_dismissed_beatmaps,
+            vote_music,
+            toggle_queue,
+            get_queue,
+            clear_manual_dismissed,
+            open_in_osu,
+            open_beatmap_in_lazer,
+            fetch_media_data_url,
+            get_pp_farm_recommendations,
+            get_push_recommendations,
+            get_discover_cached_recommendations,
+            get_dan_browser_recommendations,
+            search_and_fetch_maps,
+            get_third_party_notices,
+            check_app_update,
+            download_app_update,
+            get_warmup_plan,
+            get_warmup_state,
+            reset_warmup,
+            get_lucky_map_state,
+            draw_lucky_map,
+            abandon_lucky_run,
+            check_lucky_run,
+            manual_lucky_attempt,
+            get_skill_profiles,
+            sync_lazer_library,
+            set_auto_scan_lazer,
+            run_silent_lazer_scan,
+            sync_missing_top100,
+            scan_pp_farm_shards,
+            run_silent_auto_sync,
+            sync_peer_recommendations,
+            build_and_export_seed_pack,
+            cancel_scan,
+            get_scan_progress,
+            get_progress_report,
+            get_map_attempt_history,
+            sync_weekly_new_maps,
+            find_similar_maps,
+            get_played_beatmap_ids,
+            get_practice_plan,
+            toggle_practice_done,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

@@ -43,6 +43,7 @@ pub const ACTIVE_ROW_MAX_DT_MS: f64 = 500.0;
 pub const MIN_SPEEDJACK_RUNS: usize = 3;
 pub const SPEEDJACK_MIN_HITS: usize = 4;
 pub const SPEEDJACK_MAX_DT_MS: f64 = 140.0;
+pub const FAST_SPEEDJACK_MAX_DT_MS: f64 = 118.0;
 pub const MIN_SPEEDJACK_NOTE_RATIO: f64 = 0.12;
 pub const MIN_MINIJACK_RATIO: f64 = 0.15;
 
@@ -759,6 +760,35 @@ pub fn parse_osu_4k(content: &str) -> Result<ParsedManiaMetrics, String> {
             notes_in_minijack_runs += run_hits;
         }
     }
+    let mut fast_speedjack_runs = 0usize;
+    let mut notes_in_fast_speedjack_runs = 0usize;
+    for col_times in &head_times_by_col {
+        if col_times.len() < 2 {
+            continue;
+        }
+        let mut run_hits = 1usize;
+        for w in col_times.windows(2) {
+            let dt = w[1] - w[0];
+            if dt < MIN_JACK_DT_FILTER_MS {
+                continue;
+            }
+            if dt <= FAST_SPEEDJACK_MAX_DT_MS {
+                run_hits += 1;
+            } else {
+                if run_hits >= SPEEDJACK_MIN_HITS {
+                    fast_speedjack_runs += 1;
+                    notes_in_fast_speedjack_runs += run_hits;
+                }
+                run_hits = 1;
+            }
+        }
+        if run_hits >= SPEEDJACK_MIN_HITS {
+            fast_speedjack_runs += 1;
+            notes_in_fast_speedjack_runs += run_hits;
+        }
+    }
+    let fast_speedjack_note_ratio =
+        notes_in_fast_speedjack_runs as f64 / total_notes.max(1) as f64;
     let speedjack_note_ratio = notes_in_speedjack_runs as f64 / total_notes.max(1) as f64;
     let minijack_ratio = notes_in_minijack_runs as f64 / total_notes.max(1) as f64;
 
@@ -781,10 +811,13 @@ pub fn parse_osu_4k(content: &str) -> Result<ParsedManiaMetrics, String> {
         "sv"
     } else if ln_ratio >= LN_RATIO_HYBRID {
         "hybrid"
-    } else if speedjack_runs >= MIN_SPEEDJACK_RUNS && speedjack_note_ratio >= MIN_SPEEDJACK_NOTE_RATIO {
-        "speedjack"
     } else if avg_row_size >= CJ_MIN_AVG_ROW_SIZE && overlap_ratio >= CJ_MIN_OVERLAP_RATIO {
         "cj"
+    } else if fast_speedjack_runs >= MIN_SPEEDJACK_RUNS
+        && fast_speedjack_note_ratio >= MIN_SPEEDJACK_NOTE_RATIO
+        && avg_row_size < 1.90
+    {
+        "speedjack"
     } else if off_grid_ratio >= DUMP_MIN_OFF_GRID_RATIO && p90_nps >= DUMP_MIN_P90_NPS {
         "dump"
     } else if triplet_ratio >= TECH_MIN_TRIPLET_RATIO

@@ -80,6 +80,17 @@ fn effective_drain(drain_sec: f64, rate_pct: i32) -> f64 {
     drain_sec / ((rate_pct.max(25) as f64) / 100.0)
 }
 
+fn warmup_style_matches(bm_style: &str, target: &str) -> bool {
+    if target.eq_ignore_ascii_case("stream") {
+        matches!(
+            bm_style.trim().to_ascii_lowercase().as_str(),
+            "stream" | "speed" | "stamina"
+        )
+    } else {
+        bm_style.eq_ignore_ascii_case(target)
+    }
+}
+
 fn style_comfort_for_warmup(
     style: &str,
     profiles: &[SkillProfileRecord],
@@ -91,6 +102,20 @@ fn style_comfort_for_warmup(
     {
         if !p.is_estimated && p.comfort_level > 0.0 {
             return p.comfort_level;
+        }
+    }
+    if style.eq_ignore_ascii_case("stream") {
+        let mut sum = 0.0_f64;
+        let mut w = 0_i64;
+        for p in profiles {
+            if warmup_style_matches(&p.skill_name, "stream") && !p.is_estimated && p.comfort_level > 0.0 {
+                let pw = p.sample_count.max(1);
+                sum += p.comfort_level * pw as f64;
+                w += pw;
+            }
+        }
+        if w > 0 {
+            return sum / w as f64;
         }
     }
     if global_comfort > 0.0 {
@@ -290,7 +315,10 @@ pub fn generate_warmup_plan_with_options(
                 continue;
             }
             // Stage 1 hard locks (never relaxed): no cj, no stamina_trap, global hard locks
-            if bm.dominant_style.eq_ignore_ascii_case("cj") || bm.is_stamina_trap {
+            if bm.dominant_style.eq_ignore_ascii_case("cj")
+                || bm.dominant_style.eq_ignore_ascii_case("ln")
+                || bm.ln_ratio >= 0.25
+                || bm.is_stamina_trap {
                 continue;
             }
             let Some(m) = lookup_metrics(db, bm, 100, &mut metrics_by_map) else {
@@ -517,10 +545,11 @@ pub fn generate_warmup_plan_with_options(
             {
                 continue;
             }
-            if pass == 0 && chosen_style != "all" && !bm.dominant_style.eq_ignore_ascii_case(&chosen_style) {
+            if pass == 0 && chosen_style != "all" && !warmup_style_matches(&bm.dominant_style, &chosen_style) {
                 continue;
             }
-            let comfort = style_comfort_for_warmup(&bm.dominant_style, &profiles, global_comfort);
+            let raw_comfort = style_comfort_for_warmup(&bm.dominant_style, &profiles, global_comfort);
+            let comfort = if global_comfort > 0.0 { raw_comfort.min(global_comfort) } else { raw_comfort };
             let sr_lo = comfort * if pass == 2 { STAGE3_SR_MIN_MULT - 0.06 } else { STAGE3_SR_MIN_MULT };
             let sr_hi = comfort * if pass == 2 { STAGE3_SR_MAX_MULT + 0.06 } else { STAGE3_SR_MAX_MULT };
             let sr_mid = (sr_lo + sr_hi) * 0.5;
@@ -549,7 +578,7 @@ pub fn generate_warmup_plan_with_options(
                     continue;
                 }
                 let rate_pen = if rate_pct == 100 { 0.0 } else { 1.5 };
-                let style_pen = if chosen_style != "all" && !bm.dominant_style.eq_ignore_ascii_case(&chosen_style) {
+                let style_pen = if chosen_style != "all" && !warmup_style_matches(&bm.dominant_style, &chosen_style) {
                     0.5
                 } else {
                     0.0
@@ -789,9 +818,9 @@ pub fn evaluate_warmup_scores(
 ) {
     recompute_stage_flags(plan, state);
 
-    let mut stage_and_gate: HashMap<i64, (u8, f64)> = HashMap::new();
+    let mut stage_and_gate: HashMap<i64, (u8, f64, i32)> = HashMap::new();
     for item in &plan.stages {
-        stage_and_gate.insert(item.beatmap_id, (item.stage, item.gate_acc));
+        stage_and_gate.insert(item.beatmap_id, (item.stage, item.gate_acc, item.rate_pct));
     }
 
     let mut sorted_scores: Vec<&ApiScore> = scores.iter().collect();
@@ -804,9 +833,12 @@ pub fn evaluate_warmup_scores(
         if s.played_at < state.started_at {
             continue;
         }
-        let Some(&(stage, gate_acc)) = stage_and_gate.get(&s.beatmap_id) else {
+        let Some(&(stage, gate_acc, req_rate)) = stage_and_gate.get(&s.beatmap_id) else {
             continue;
         };
+        if s.rate_pct < req_rate {
+            continue;
+        }
         if stage == 2 && !state.stage1_done {
             continue;
         }
@@ -841,6 +873,7 @@ pub async fn check_warmup_progress_live(
     let now_utc = chrono::Utc::now().timestamp();
     let (plan, mut state) = get_or_create_warmup_session(db, None, now_utc)?;
     let recent = api.fetch_user_recent_scores(user_id, 50).await?;
+    let _ = crate::persist_recent_scores(db, &recent);
     evaluate_warmup_scores(&plan, &mut state, &recent);
     let _ = db.save_daily_warmup(&state);
     Ok(state)

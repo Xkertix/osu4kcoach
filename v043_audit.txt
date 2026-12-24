@@ -1,0 +1,2383 @@
+=== WERSJE ===
+package.json:4:   "version": "0.4.2",
+src-tauri\tauri.conf.json:4:   "version": "0.4.2",
+src-tauri\Cargo.toml:4: version = "0.4.2"
+
+=== src\components\PracticePlanTab.tsx (245..273 z 273) ===
+ 245:                               <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+ 246:                                 <button type="button" className="btn-secondary" style={{ padding: "3px 6px" }} disabled={rerollingKey === rk} onClick={() => { setRerollingKey(rk); void invoke<FullSessionPlan>("reroll_full_session_map", { beatmapId: m.beatmap_id }).then((r) => { setFullSession(r); onNotify(lang === "en" ? "Replaced map!" : "Wymieniono map\u0119!", "success"); }).catch((e) => onNotify(typeof e === "string" ? e : "Error", "error")).finally(() => setRerollingKey(null)); }} title={lang === "en" ? "Swap this map" : "Wymie\u0144 tylko t\u0119 map\u0119"}>{rerollingKey === rk ? <Loader2 size={12} style={{ animation: "spin 1s linear infinite" }} /> : <RefreshCw size={12} />}</button>
+ 247:                                 <button type="button" className="btn-secondary" style={{ padding: "3px 6px" }} onClick={() => void invoke<FullSessionPlan>("toggle_full_session_done", { beatmapId: m.beatmap_id }).then(setFullSession).catch((e) => onNotify(String(e), "error"))} title={lang === "en" ? "Toggle completed" : "Odhacz / cofnij"}><Check size={12} color={done ? "#4ade80" : undefined} /></button>
+ 248:                               </div>
+ 249:                             </div>
+ 250:                             <div className="card-title">{m.meta.title}</div>
+ 251:                             <div className="card-subtitle">{`${m.meta.artist}${DOT}[${m.meta.version}]`}</div>
+ 252:                             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12, color: "var(--text-muted)" }}><span>{"\u2605"}{m.rosu_sr.toFixed(2)}</span><span>{Math.round(m.bpm * rm)} BPM</span><span>{fmtLen(m.total_length / rm)}</span><span>LN {Math.round(m.ln_percent)}%</span><span style={{ color: "#f472b6" }}>{m.skill.toUpperCase()}</span></div>
+ 253:                             <MiniBars profile={m.meta.density_profile} />
+ 254:                             <MiniAudioPreview beatmapsetId={m.beatmapset_id} />
+ 255:                             <div className="card-actions">
+ 256:                               <button type="button" className="btn-primary" disabled={Boolean(openingMapIds[m.beatmap_id])} onClick={() => onOpenBeatmap(m.beatmap_id, m.meta.title)}>{openingMapIds[m.beatmap_id] ? <Loader2 size={14} style={{ animation: "spin 1s linear infinite" }} /> : <ExternalLink size={14} />}{lang === "en" ? "Open in osu!" : "Otw\u00f3rz w osu!"}</button>
+ 257:                               <button type="button" className="btn-secondary" onClick={() => onOpenSimilar(m.beatmap_id)} title={lang === "en" ? "Similar maps" : "Podobne mapy"}><Sparkles size={14} /></button>
+ 258:                               <button type="button" className="btn-secondary" onClick={() => onToggleQueueById(m.beatmap_id)} title={inQ ? (lang === "en" ? "In queue" : "W kolejce") : (lang === "en" ? "Add to queue" : "Dodaj do kolejki")}><Bookmark size={14} fill={inQ ? "currentColor" : "none"} /></button>
+ 259:                             </div>
+ 260:                           </div>
+ 261:                         </div>
+ 262:                       );
+ 263:                     })}
+ 264:                   </div>
+ 265:                 </div>
+ 266:               );
+ 267:             })}
+ 268:           </>
+ 269:         )}
+ 270:       </div>
+ 271:     </div>
+ 272:   );
+ 273: };
+
+=== src\styles.css (495..530 z 1248) ===
+ 495:   height: 5px;
+ 496:   border-left: 2px solid #fff;
+ 497:   border-bottom: 2px solid #fff;
+ 498:   transform: rotate(-45deg) translate(1px, -1px);
+ 499: }
+ 500: 
+ 501: /* Cards grid */
+ 502: .cards-grid {
+ 503:   display: grid;
+ 504:   grid-template-columns: repeat(3, minmax(0, 1fr));
+ 505:   gap: 16px;
+ 506: }
+ 507: 
+ 508: .cards-grid.three {
+ 509:   grid-template-columns: repeat(3, minmax(0, 1fr));
+ 510: }
+ 511: 
+ 512: .app-shell.compact .cards-grid,
+ 513: .app-shell.compact .cards-grid.three {
+ 514:   grid-template-columns: 1fr;
+ 515: }
+ 516: 
+ 517: @media (max-width: 1120px) {
+ 518:   .cards-grid,
+ 519:   .cards-grid.three {
+ 520:     grid-template-columns: repeat(2, minmax(0, 1fr));
+ 521:   }
+ 522: }
+ 523: 
+ 524: @media (max-width: 740px) {
+ 525:   .cards-grid,
+ 526:   .cards-grid.three {
+ 527:     grid-template-columns: 1fr;
+ 528:   }
+ 529: }
+ 530: 
+
+=== src-tauri\src\practice_plan.rs (1..326 z 1125) ===
+   1: use crate::db::{
+   2:     BeatmapCacheMeta, BeatmapRateMetricsRecord, CachedMapAnalysis, DanEstimateRecord, Database,
+   3:     PlayerScoreRecord,
+   4: };
+   5: use crate::pp_push::{compute_global_comfort, pretty_dan_name};
+   6: use crate::AppState;
+   7: use serde::{Deserialize, Serialize};
+   8: use std::collections::{HashMap, HashSet};
+   9: use std::fs;
+  10: use std::path::Path;
+  11: 
+  12: const TRAINABLE_SKILLS: [&str; 7] = ["stream", "js", "hs", "cj", "speedjack", "tech", "ln"];
+  13: const CURRENT_PLAN_VERSION: u32 = 3;
+  14: 
+  15: #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+  16: struct AdaptiveState {
+  17:     #[serde(default)]
+  18:     skill_dan_offset: HashMap<String, f64>,
+  19:     #[serde(default)]
+  20:     applied_map_steps: HashMap<String, f64>,
+  21:     #[serde(default)]
+  22:     fs_created_at: i64,
+  23:     #[serde(default)]
+  24:     fs_created_date: String,
+  25:     #[serde(default)]
+  26:     last_updated_at: i64,
+  27: }
+  28: 
+  29: fn adaptive_path(data_dir: &Path) -> std::path::PathBuf {
+  30:     data_dir.join("adaptive_training.json")
+  31: }
+  32: 
+  33: fn load_adaptive(data_dir: &Path) -> AdaptiveState {
+  34:     fs::read_to_string(adaptive_path(data_dir))
+  35:         .ok()
+  36:         .and_then(|s| serde_json::from_str(&s).ok())
+  37:         .unwrap_or_default()
+  38: }
+  39: 
+  40: fn save_adaptive(data_dir: &Path, st: &AdaptiveState) {
+  41:     if let Ok(j) = serde_json::to_string(st) {
+  42:         let _ = fs::write(adaptive_path(data_dir), j);
+  43:     }
+  44: }
+  45: 
+  46: fn adaptive_step_for_delta(delta_acc: f64, role: &str) -> f64 {
+  47:     let is_hard = role == "challenge" || role == "push";
+  48:     if delta_acc >= 1.8 {
+  49:         if is_hard { 0.30 } else { 0.22 }
+  50:     } else if delta_acc >= 0.4 {
+  51:         if is_hard { 0.16 } else { 0.10 }
+  52:     } else if delta_acc >= -0.4 {
+  53:         if is_hard { 0.06 } else { 0.02 }
+  54:     } else if delta_acc >= -1.8 {
+  55:         if is_hard { -0.08 } else { -0.10 }
+  56:     } else {
+  57:         -0.22
+  58:     }
+  59: }
+  60: 
+  61: fn apply_adaptive_result(
+  62:     st: &mut AdaptiveState,
+  63:     key: String,
+  64:     skill: &str,
+  65:     delta_acc: f64,
+  66:     role: &str,
+  67: ) -> bool {
+  68:     let step = adaptive_step_for_delta(delta_acc, role);
+  69:     let prev = st.applied_map_steps.get(&key).copied().unwrap_or(0.0);
+  70:     let diff = step - prev;
+  71:     if diff.abs() > 1e-6 {
+  72:         let cur = st.skill_dan_offset.get(skill).copied().unwrap_or(0.0);
+  73:         let next = (cur + diff).clamp(-0.60, 1.20);
+  74:         st.skill_dan_offset.insert(skill.to_string(), next);
+  75:         st.applied_map_steps.insert(key, step);
+  76:         true
+  77:     } else {
+  78:         false
+  79:     }
+  80: }
+  81: 
+  82: fn record_adaptive_from_plan(data_dir: &Path, db: &Database, plan: &PracticePlan) {
+  83:     if plan.created_at <= 0 {
+  84:         return;
+  85:     }
+  86:     let min_ts = plan.created_at.saturating_sub(300);
+  87:     let scores = db.list_player_scores().unwrap_or_default();
+  88:     let mut st = load_adaptive(data_dir);
+  89:     let mut changed = false;
+  90:     for sess in &plan.sessions {
+  91:         for m in &sess.maps {
+  92:             if m.role != "focus" && m.role != "challenge" {
+  93:                 continue;
+  94:             }
+  95:             let Some(best_acc) = scores
+  96:                 .iter()
+  97:                 .filter(|s| {
+  98:                     s.beatmap_id == m.beatmap_id
+  99:                         && s.passed
+ 100:                         && s.acc_305 > 0.0
+ 101:                         && s.rate_pct >= 100
+ 102:                         && s.played_at >= min_ts
+ 103:                         && !crate::player_profiler::has_disqualifying_mod(&s.mods_json)
+ 104:                 })
+ 105:                 .map(|s| s.acc_305)
+ 106:                 .reduce(f64::max)
+ 107:             else {
+ 108:                 continue;
+ 109:             };
+ 110:             let key = format!("plan:{}:{}", plan.created_at, m.beatmap_id);
+ 111:             if apply_adaptive_result(&mut st, key, &m.skill, best_acc - m.target_acc, &m.role) {
+ 112:                 changed = true;
+ 113:             }
+ 114:         }
+ 115:     }
+ 116:     if changed {
+ 117:         st.last_updated_at = chrono::Utc::now().timestamp();
+ 118:         save_adaptive(data_dir, &st);
+ 119:     }
+ 120: }
+ 121: 
+ 122: fn record_adaptive_from_fs(data_dir: &Path, db: &Database, plan: &FullSessionPlan) {
+ 123:     let mut st = load_adaptive(data_dir);
+ 124:     if st.fs_created_at <= 0 || st.fs_created_date != plan.created_date {
+ 125:         return;
+ 126:     }
+ 127:     let min_ts = st.fs_created_at.saturating_sub(300);
+ 128:     let scores = db.list_player_scores().unwrap_or_default();
+ 129:     let mut changed = false;
+ 130:     for m in &plan.items {
+ 131:         if m.role != "focus" && m.role != "push" {
+ 132:             continue;
+ 133:         }
+ 134:         let Some(best_acc) = scores
+ 135:             .iter()
+ 136:             .filter(|s| {
+ 137:                 s.beatmap_id == m.beatmap_id
+ 138:                     && s.passed
+ 139:                     && s.acc_305 > 0.0
+ 140:                     && s.rate_pct >= m.target_rate_pct
+ 141:                     && s.played_at >= min_ts
+ 142:                     && !crate::player_profiler::has_disqualifying_mod(&s.mods_json)
+ 143:             })
+ 144:             .map(|s| s.acc_305)
+ 145:             .reduce(f64::max)
+ 146:         else {
+ 147:             continue;
+ 148:         };
+ 149:         let key = format!("fs:{}:{}:{}", plan.created_date, m.beatmap_id, m.target_rate_pct);
+ 150:         if apply_adaptive_result(&mut st, key, &m.skill, best_acc - m.target_acc, &m.role) {
+ 151:             changed = true;
+ 152:         }
+ 153:     }
+ 154:     if changed {
+ 155:         st.last_updated_at = chrono::Utc::now().timestamp();
+ 156:         save_adaptive(data_dir, &st);
+ 157:     }
+ 158: }
+ 159: 
+ 160: #[derive(Debug, Clone, Serialize, Deserialize)]
+ 161: pub struct SkillDiagnosis {
+ 162:     pub skill: String, pub label: String, pub comfort_sr: f64, pub comfort_dan: f64,
+ 163:     pub dan_label: String, pub avg_acc: f64, pub total_plays: usize,
+ 164:     pub recent_30_plays: usize, pub priority_score: f64, pub reason: String,
+ 165: }
+ 166: 
+ 167: #[derive(Debug, Clone, Serialize, Deserialize)]
+ 168: pub struct PracticeMapItem {
+ 169:     pub beatmap_id: i64, pub beatmapset_id: i64, pub role: String, pub target_acc: f64,
+ 170:     pub skill: String, pub dan_label: Option<String>, pub status: String, pub rosu_sr: f64,
+ 171:     pub bpm: f64, pub ln_percent: f64, pub total_length: i64,
+ 172:     pub in_lazer_library: bool, pub played: bool, pub manual_done: bool, pub meta: BeatmapCacheMeta,
+ 173: }
+ 174: 
+ 175: #[derive(Debug, Clone, Serialize, Deserialize)]
+ 176: pub struct PracticeSession {
+ 177:     pub session_num: usize, pub focus_skill: String, pub focus_label: String, pub maps: Vec<PracticeMapItem>,
+ 178: }
+ 179: 
+ 180: #[derive(Debug, Clone, Serialize, Deserialize)]
+ 181: pub struct PracticePlan {
+ 182:     #[serde(default)]
+ 183:     pub plan_version: u32,
+ 184:     pub created_at: i64, pub global_comfort_sr: f64, pub rc_dan: f64, pub rc_dan_label: String,
+ 185:     pub ln_dan: f64, pub ln_dan_label: String, pub global_avg_acc: f64,
+ 186:     pub focus_override: Option<String>, pub priorities: Vec<SkillDiagnosis>,
+ 187:     pub sessions: Vec<PracticeSession>, pub manual_done_ids: Vec<i64>,
+ 188:     pub completed_count: usize, pub total_count: usize,
+ 189: }
+ 190: 
+ 191: fn skill_pretty_label(sk: &str) -> &'static str {
+ 192:     match sk {
+ 193:         "stream" => "Stream / Speed", "js" => "Jumpstream (JS)", "hs" => "Handstream (HS)",
+ 194:         "cj" => "Chordjack (CJ)", "speedjack" => "Speedjack", "tech" => "Tech",
+ 195:         "ln" => "LN (Holdy)", _ => "Hybrid",
+ 196:     }
+ 197: }
+ 198: 
+ 199: fn dan_label_from_num(lvl: f64, is_ln: bool) -> String {
+ 200:     let tier = lvl.round().clamp(1.0, if is_ln { 16.0 } else { 20.0 }) as i32;
+ 201:     let base = if is_ln {
+ 202:         match tier {
+ 203:             1 => "1st", 2 => "2nd", 3 => "3rd", 4 => "4th", 5 => "5th", 6 => "6th", 7 => "7th",
+ 204:             8 => "8th", 9 => "9th", 10 => "10th", 11 => "Yoake", 12 => "Yuugure",
+ 205:             13 => "Yoru", 14 => "Yami", 15 => "Yume", _ => "Yokaze",
+ 206:         }
+ 207:     } else {
+ 208:         match tier {
+ 209:             1 => "1st", 2 => "2nd", 3 => "3rd", 4 => "4th", 5 => "5th", 6 => "6th", 7 => "7th",
+ 210:             8 => "8th", 9 => "9th", 10 => "10th", 11 => "Alpha", 12 => "Beta", 13 => "Gamma",
+ 211:             14 => "Delta", 15 => "Epsilon", 16 => "Zeta", 17 => "Eta", 18 => "Theta", 19 => "Iota", _ => "Kappa",
+ 212:         }
+ 213:     };
+ 214:     format!("{} {}", if is_ln { "LN" } else { "RC" }, base)
+ 215: }
+ 216: 
+ 217: fn map_style_token(raw: &str, ln_pct: f64) -> Option<&'static str> {
+ 218:     let s = raw.trim().to_ascii_lowercase();
+ 219:     if s == "ln" || s.contains("long") { return Some("ln"); }
+ 220:     if s == "hybrid" { return if ln_pct >= 45.0 { Some("ln") } else { Some("hybrid") }; }
+ 221:     if s == "sv" || s == "dump" { return Some("sv"); }
+ 222:     if s.contains("speedjack") || s == "sj" { return Some("speedjack"); }
+ 223:     if s.contains("chordjack") || s == "cj" { return Some("cj"); }
+ 224:     if s.contains("handstream") || s == "hs" { return Some("hs"); }
+ 225:     if s.contains("jumpstream") || s == "js" { return Some("js"); }
+ 226:     if s.contains("tech") { return Some("tech"); }
+ 227:     if s.contains("stream") || s.contains("speed") || s.contains("stamina") { return Some("stream"); }
+ 228:     None
+ 229: }
+ 230: 
+ 231: fn classify_skill(c: &CachedMapAnalysis, db_style: Option<&str>) -> String {
+ 232:     if c.ln_percent >= 45.0 { return "ln".to_string(); }
+ 233:     if let Some(tok) = db_style.and_then(|s| map_style_token(s, c.ln_percent)) {
+ 234:         if tok != "ln" || c.ln_percent >= 35.0 {
+ 235:             return tok.to_string();
+ 236:         }
+ 237:     }
+ 238:     if let Some(tok) = map_style_token(&c.style_label, c.ln_percent) {
+ 239:         return tok.to_string();
+ 240:     }
+ 241:     "hybrid".to_string()
+ 242: }
+ 243: 
+ 244: fn resolve_dan_entry(d: &DanEstimateRecord, ln_pct: f64) -> (f64, bool, String) {
+ 245:     let is_ln = d.family == "ln" || (ln_pct >= 45.0 && d.ln_raw_dan.is_some());
+ 246:     let (raw, disp) = if is_ln && d.family != "ln" {
+ 247:         (d.ln_raw_dan.unwrap_or(d.raw_dan), d.ln_display_name.as_deref().unwrap_or(&d.display_name))
+ 248:     } else { (d.raw_dan, d.display_name.as_str()) };
+ 249:     (raw, is_ln, pretty_dan_name(disp, is_ln))
+ 250: }
+ 251: 
+ 252: fn percentile(vals: &mut [f64], p: f64) -> f64 {
+ 253:     if vals.is_empty() { return 0.0; }
+ 254:     vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+ 255:     vals[((((vals.len() - 1) as f64) * p).round() as usize).min(vals.len() - 1)]
+ 256: }
+ 257: 
+ 258: fn cache_to_meta(c: &CachedMapAnalysis) -> BeatmapCacheMeta {
+ 259:     BeatmapCacheMeta {
+ 260:         title: c.title.clone(), artist: c.artist.clone(), version: c.version.clone(), creator: c.creator.clone(),
+ 261:         genre_name: c.genre_name.clone(), language_name: c.language_name.clone(), tags: c.tags.clone(),
+ 262:         favourite_count: c.favourite_count, play_count: c.play_count,
+ 263:         chordjack_score: c.chordjack_score, speedjack_score: c.speedjack_score, density_profile: c.density_profile.clone(),
+ 264:     }
+ 265: }
+ 266: 
+ 267: #[allow(clippy::too_many_arguments)]
+ 268: pub fn build_practice_plan_from_data(
+ 269:     scores: &[PlayerScoreRecord], metrics_map: &HashMap<(i64, i32), BeatmapRateMetricsRecord>,
+ 270:     dan_map: &HashMap<(i64, i32), DanEstimateRecord>, all_meta: &[CachedMapAnalysis],
+ 271:     style_by_id: &HashMap<i64, String>, lazer_ids: &HashSet<i64>,
+ 272:     vibro_or_gimmick_ids: &HashSet<i64>, focus_override: Option<String>, now_utc: i64,
+ 273: ) -> PracticePlan {
+ 274:     build_practice_plan_with_adaptive(
+ 275:         scores, metrics_map, dan_map, all_meta, style_by_id, lazer_ids,
+ 276:         vibro_or_gimmick_ids, focus_override, now_utc, None,
+ 277:     )
+ 278: }
+ 279: 
+ 280: #[allow(clippy::too_many_arguments)]
+ 281: fn build_practice_plan_with_adaptive(
+ 282:     scores: &[PlayerScoreRecord], metrics_map: &HashMap<(i64, i32), BeatmapRateMetricsRecord>,
+ 283:     dan_map: &HashMap<(i64, i32), DanEstimateRecord>, all_meta: &[CachedMapAnalysis],
+ 284:     style_by_id: &HashMap<i64, String>, lazer_ids: &HashSet<i64>,
+ 285:     vibro_or_gimmick_ids: &HashSet<i64>, focus_override: Option<String>, now_utc: i64,
+ 286:     adaptive_opt: Option<&AdaptiveState>,
+ 287: ) -> PracticePlan {
+ 288:     let mut meta_by_id: HashMap<i64, &CachedMapAnalysis> = HashMap::with_capacity(all_meta.len());
+ 289:     let mut sr100_by_id: HashMap<i64, f64> = HashMap::with_capacity(all_meta.len());
+ 290:     for c in all_meta { meta_by_id.insert(c.beatmap_id, c); }
+ 291:     for ((bmid, rate), m) in metrics_map { if *rate == 100 && m.rosu_sr > 0.0 { sr100_by_id.insert(*bmid, m.rosu_sr); } }
+ 292:     let top100: Vec<PlayerScoreRecord> = scores.iter().filter(|s| s.is_top100).cloned().collect();
+ 293:     let global_raw = compute_global_comfort(&top100, metrics_map);
+ 294:     let mut passed_sorted: Vec<&PlayerScoreRecord> = scores.iter().filter(|s| s.passed).collect();
+ 295:     passed_sorted.sort_by(|a, b| b.played_at.cmp(&a.played_at).then(b.score_id.cmp(&a.score_id)));
+ 296: 
+ 297:     let mut raw_all_srs: Vec<f64> = passed_sorted
+ 298:         .iter()
+ 299:         .filter_map(|s| {
+ 300:             let c = meta_by_id.get(&s.beatmap_id)?;
+ 301:             let sr = metrics_map.get(&(s.beatmap_id, s.rate_pct)).or_else(|| metrics_map.get(&(s.beatmap_id, 100))).map(|m| m.rosu_sr).filter(|v| *v > 0.0).unwrap_or(c.star_rating);
+ 302:             if sr > 0.0 { Some(sr) } else { None }
+ 303:         })
+ 304:         .collect();
+ 305:     let global_comfort_sr = if global_raw > 0.0 { global_raw } else if !raw_all_srs.is_empty() { percentile(&mut raw_all_srs, 0.55) } else { 2.5 };
+ 306:     let warmup_floor_sr = if global_raw > 0.0 { global_raw * 0.74 } else { 0.0 };
+ 307:     let cutoff_30d = now_utc.saturating_sub(30 * 86_400);
+ 308: 
+ 309:     let (mut rc_dans, mut ln_dans) = (Vec::new(), Vec::new());
+ 310:     let (mut recent_rc_dans, mut recent_ln_dans) = (Vec::new(), Vec::new());
+ 311:     let (mut acc_sum, mut acc_cnt) = (0.0, 0usize);
+ 312:     let (mut sk_srs, mut sk_dans): (HashMap<String, Vec<f64>>, HashMap<String, Vec<f64>>) = (HashMap::new(), HashMap::new());
+ 313:     let mut sk_acc: HashMap<String, (f64, usize)> = HashMap::new();
+ 314:     let mut sk_recent_acc: HashMap<String, (f64, usize)> = HashMap::new();
+ 315:     let (mut sk_recent30, mut sk_top100): (HashMap<String, usize>, HashMap<String, usize>) = (HashMap::new(), HashMap::new());
+ 316:     let played_ids: HashSet<i64> = scores.iter().map(|s| s.beatmap_id).collect();
+ 317: 
+ 318:     for (idx, s) in passed_sorted.iter().enumerate() {
+ 319:         let Some(c) = meta_by_id.get(&s.beatmap_id) else { continue };
+ 320:         let sr = metrics_map.get(&(s.beatmap_id, s.rate_pct)).or_else(|| metrics_map.get(&(s.beatmap_id, 100))).map(|m| m.rosu_sr).filter(|v| *v > 0.0).unwrap_or(c.star_rating);
+ 321:         if sr <= 0.0 { continue; }
+ 322:         if !s.is_top100 && crate::player_profiler::has_disqualifying_mod(&s.mods_json) { continue; }
+ 323:         if !s.is_top100 && warmup_floor_sr > 0.0 && sr < warmup_floor_sr { continue; }
+ 324:         if s.acc_305 > 0.0 { acc_sum += s.acc_305; acc_cnt += 1; }
+ 325:         let sk = classify_skill(c, style_by_id.get(&s.beatmap_id).map(|x| x.as_str()));
+ 326:         sk_srs.entry(sk.clone()).or_default().push(sr);
+
+=== src-tauri\src\practice_plan.rs (538..1125 z 1125) ===
+ 538:         for m in &maps { total_count += 1; if m.played || m.manual_done { completed_count += 1; } }
+ 539:         sessions.push(PracticeSession { session_num: i + 1, focus_skill: focus_sk.clone(), focus_label: skill_pretty_label(focus_sk).to_string(), maps });
+ 540:     }
+ 541:     PracticePlan {
+ 542:         plan_version: CURRENT_PLAN_VERSION, created_at: now_utc, global_comfort_sr,
+ 543:         rc_dan, rc_dan_label: dan_label_from_num(rc_dan, false), ln_dan, ln_dan_label: dan_label_from_num(ln_dan, true),
+ 544:         global_avg_acc, focus_override: clean_override, priorities: ranked_diags.into_iter().take(4).collect(),
+ 545:         sessions, manual_done_ids: Vec::new(), completed_count, total_count,
+ 546:     }
+ 547: }
+ 548: 
+ 549: fn load_saved_plan(path: &Path) -> Option<PracticePlan> { serde_json::from_str(&fs::read_to_string(path).ok()?).ok() }
+ 550: fn save_plan(path: &Path, plan: &PracticePlan) { if let Ok(j) = serde_json::to_string(plan) { let _ = fs::write(path, j); } }
+ 551: 
+ 552: fn refresh_plan_progress(db: &Database, plan: &mut PracticePlan) {
+ 553:     let best_acc_map = db.get_best_acc_at_or_above_100().unwrap_or_default();
+ 554:     let manual_set: HashSet<i64> = plan.manual_done_ids.iter().copied().collect();
+ 555:     let (mut done, mut total) = (0usize, 0usize);
+ 556:     for sess in &mut plan.sessions {
+ 557:         for m in &mut sess.maps {
+ 558:             m.played = best_acc_map
+ 559:                 .get(&m.beatmap_id)
+ 560:                 .is_some_and(|&acc| acc >= m.target_acc);
+ 561:             m.manual_done = manual_set.contains(&m.beatmap_id);
+ 562:             if let Ok(Some(bm)) = db.get_beatmap(m.beatmap_id) { m.in_lazer_library = bm.in_lazer_library; }
+ 563:             total += 1;
+ 564:             if m.played || m.manual_done { done += 1; }
+ 565:         }
+ 566:     }
+ 567:     plan.completed_count = done;
+ 568:     plan.total_count = total;
+ 569: }
+ 570: 
+ 571: pub fn get_or_build_practice_plan(state: &AppState, focus_override: Option<String>, force_new: bool) -> Result<PracticePlan, String> {
+ 572:     let path = state.data_dir.join("practice_plan.json");
+ 573:     let now_utc = chrono::Utc::now().timestamp();
+ 574:     let clean_ov = focus_override.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| TRAINABLE_SKILLS.contains(&s.as_str()));
+ 575:     if let Some(saved_prev) = load_saved_plan(&path) {
+ 576:         record_adaptive_from_plan(&state.data_dir, &state.db, &saved_prev);
+ 577:     }
+ 578:     if !force_new {
+ 579:         if let Some(mut saved) = load_saved_plan(&path) {
+ 580:             if saved.plan_version >= CURRENT_PLAN_VERSION && saved.focus_override == clean_ov && !saved.sessions.is_empty() {
+ 581:                 refresh_plan_progress(&state.db, &mut saved);
+ 582:                 return Ok(saved);
+ 583:             }
+ 584:         }
+ 585:     }
+ 586:     let scores = state.db.list_player_scores().unwrap_or_default();
+ 587:     let mut metrics_map = HashMap::new();
+ 588:     for m in state.db.list_all_beatmap_rate_metrics().unwrap_or_default() { metrics_map.insert((m.beatmap_id, m.rate_pct), m); }
+ 589:     let mut dan_map = HashMap::new();
+ 590:     if let Ok(all_d) = state.db.list_all_dan_estimates() { for r in all_d { dan_map.insert((r.beatmap_id, r.rate_pct), r); } }
+ 591:     let all_meta = state.db.list_all_cached_meta().map_err(|e| format!("Blad katalogu: {e}"))?;
+ 592:     let (mut style_by_id, mut lazer_ids, mut vibro_or_gimmick_ids) = (HashMap::new(), HashSet::new(), HashSet::new());
+ 593:     if let Ok(bms) = state.db.list_beatmaps() {
+ 594:         for bm in bms {
+ 595:             style_by_id.insert(bm.beatmap_id, bm.dominant_style.clone());
+ 596:             if bm.in_lazer_library { lazer_ids.insert(bm.beatmap_id); }
+ 597:             if bm.is_vibro_base || bm.has_bpm_gimmick || bm.dominant_style.eq_ignore_ascii_case("sv") { vibro_or_gimmick_ids.insert(bm.beatmap_id); }
+ 598:         }
+ 599:     }
+ 600:     let adaptive = load_adaptive(&state.data_dir);
+ 601:     let mut plan = build_practice_plan_with_adaptive(&scores, &metrics_map, &dan_map, &all_meta, &style_by_id, &lazer_ids, &vibro_or_gimmick_ids, clean_ov, now_utc, Some(&adaptive));
+ 602:     refresh_plan_progress(&state.db, &mut plan);
+ 603:     save_plan(&path, &plan);
+ 604:     Ok(plan)
+ 605: }
+ 606: 
+ 607: pub fn toggle_practice_done(state: &AppState, beatmap_id: i64) -> Result<PracticePlan, String> {
+ 608:     let path = state.data_dir.join("practice_plan.json");
+ 609:     let mut plan = load_saved_plan(&path).ok_or_else(|| "Brak zapisanego planu treningowego.".to_string())?;
+ 610:     if let Some(pos) = plan.manual_done_ids.iter().position(|&id| id == beatmap_id) { plan.manual_done_ids.remove(pos); } else { plan.manual_done_ids.push(beatmap_id); }
+ 611:     refresh_plan_progress(&state.db, &mut plan);
+ 612:     save_plan(&path, &plan);
+ 613:     Ok(plan)
+ 614: }
+ 615: 
+ 616: pub fn reroll_practice_map(state: &AppState, session_num: usize, beatmap_id: i64) -> Result<PracticePlan, String> {
+ 617:     let path = state.data_dir.join("practice_plan.json");
+ 618:     let mut plan = load_saved_plan(&path).ok_or_else(|| "Brak zapisanego planu treningowego.".to_string())?;
+ 619: 
+ 620:     let mut used_sets: HashSet<i64> = HashSet::new();
+ 621:     let mut target_loc: Option<(usize, usize)> = None;
+ 622:     for (si, s) in plan.sessions.iter().enumerate() {
+ 623:         for (mi, m) in s.maps.iter().enumerate() {
+ 624:             if m.beatmapset_id > 0 {
+ 625:                 used_sets.insert(m.beatmapset_id);
+ 626:             }
+ 627:             if s.session_num == session_num && m.beatmap_id == beatmap_id {
+ 628:                 target_loc = Some((si, mi));
+ 629:             }
+ 630:         }
+ 631:     }
+ 632:     let (si, mi) = target_loc.ok_or_else(|| "Nie znaleziono tej mapy w planie treningowym.".to_string())?;
+ 633:     let focus_sk = plan.sessions[si].focus_skill.clone();
+ 634:     let old_item = plan.sessions[si].maps[mi].clone();
+ 635:     let want_ln = focus_sk == "ln";
+ 636:     let req_skill = if old_item.role == "warmup" { None } else { Some(focus_sk.as_str()) };
+ 637: 
+ 638:     let all_meta = state.db.list_all_cached_meta().map_err(|e| format!("Blad katalogu: {e}"))?;
+ 639:     let dismissed = state.db.get_dismissed_beatmap_ids().unwrap_or_default();
+ 640:     let played_valid: HashSet<i64> = state.db.get_best_acc_at_or_above_100().unwrap_or_default().into_keys().collect();
+ 641:     let mut sr100_by_id: HashMap<i64, f64> = HashMap::new();
+ 642:     for m in state.db.list_all_beatmap_rate_metrics().unwrap_or_default() {
+ 643:         if m.rate_pct == 100 && m.rosu_sr > 0.0 {
+ 644:             sr100_by_id.insert(m.beatmap_id, m.rosu_sr);
+ 645:         }
+ 646:     }
+ 647:     let mut dan_map: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
+ 648:     if let Ok(all_d) = state.db.list_all_dan_estimates() {
+ 649:         for r in all_d {
+ 650:             dan_map.insert((r.beatmap_id, r.rate_pct), r);
+ 651:         }
+ 652:     }
+ 653:     let (mut style_by_id, mut lazer_ids, mut blocked_ids) = (HashMap::new(), HashSet::new(), HashSet::new());
+ 654:     if let Ok(bms) = state.db.list_beatmaps() {
+ 655:         for bm in bms {
+ 656:             style_by_id.insert(bm.beatmap_id, bm.dominant_style.clone());
+ 657:             if bm.in_lazer_library { lazer_ids.insert(bm.beatmap_id); }
+ 658:             if bm.is_vibro_base || bm.has_bpm_gimmick || bm.dominant_style.eq_ignore_ascii_case("sv") {
+ 659:                 blocked_ids.insert(bm.beatmap_id);
+ 660:             }
+ 661:         }
+ 662:     }
+ 663: 
+ 664:     let old_dan: Option<f64> = dan_map
+ 665:         .get(&(old_item.beatmap_id, 100))
+ 666:         .map(|d| resolve_dan_entry(d, old_item.ln_percent).0);
+ 667:     let target_dan = old_dan.unwrap_or_else(|| {
+ 668:         if old_item.role == "warmup" {
+ 669:             (plan.rc_dan - 1.25).max(1.5)
+ 670:         } else if old_item.role == "challenge" {
+ 671:             (if want_ln { plan.ln_dan } else { plan.rc_dan }) + 0.65
+ 672:         } else if want_ln {
+ 673:             plan.ln_dan
+ 674:         } else {
+ 675:             plan.rc_dan
+ 676:         }
+ 677:     });
+ 678:     let fallback_sr = if old_item.rosu_sr > 0.5 { old_item.rosu_sr } else { plan.global_comfort_sr.max(1.5) };
+ 679: 
+ 680:     let mut chosen: Option<PracticeMapItem> = None;
+ 681:     let seed = std::time::SystemTime::now()
+ 682:         .duration_since(std::time::UNIX_EPOCH)
+ 683:         .map(|d| d.as_nanos() as usize)
+ 684:         .unwrap_or(0);
+ 685: 
+ 686:     for widen in [0.0_f64, 0.50, 1.05, 1.75] {
+ 687:         let mut pool: Vec<(f64, PracticeMapItem)> = Vec::new();
+ 688:         for c in &all_meta {
+ 689:             if c.beatmap_id == beatmap_id || c.title.trim().is_empty() { continue; }
+ 690:             if c.beatmapset_id > 0 && used_sets.contains(&c.beatmapset_id) { continue; }
+ 691:             if dismissed.contains(&c.beatmap_id) || blocked_ids.contains(&c.beatmap_id) { continue; }
+ 692:             if c.title.to_ascii_lowercase().contains("vibro") || c.version.to_ascii_lowercase().contains("vibro") { continue; }
+ 693:             let st = c.status.to_ascii_lowercase();
+ 694:             if !matches!(st.as_str(), "ranked" | "approved" | "loved" | "1" | "2" | "4") { continue; }
+ 695:             if c.total_length < 65 || c.total_length > 290 || c.bpm > 275.0 { continue; }
+ 696: 
+ 697:             let sk = classify_skill(c, style_by_id.get(&c.beatmap_id).map(|x| x.as_str()));
+ 698:             if sk == "sv" { continue; }
+ 699:             if let Some(req) = req_skill {
+ 700:                 if sk != req { continue; }
+ 701:                 if !want_ln && c.ln_percent > (if widen < 0.8 { 28.0 } else { 36.0 }) { continue; }
+ 702:             } else if !want_ln && c.ln_percent > 28.0 {
+ 703:                 continue;
+ 704:             }
+ 705:             let sr = sr100_by_id.get(&c.beatmap_id).copied().unwrap_or(c.star_rating);
+ 706:             if sr <= 0.5 { continue; }
+ 707: 
+ 708:             let dan_info = dan_map.get(&(c.beatmap_id, 100)).map(|d| resolve_dan_entry(d, c.ln_percent));
+ 709:             let (dan_raw, is_ln_dan, dan_label) = match dan_info {
+ 710:                 Some((v, lnf, lbl)) => (Some(v), lnf, Some(lbl)),
+ 711:                 None => (None, sk == "ln", None),
+ 712:             };
+ 713:             let dist_pen = if let Some(dv) = dan_raw {
+ 714:                 if want_ln && !is_ln_dan && c.ln_percent < 45.0 { continue; }
+ 715:                 if !want_ln && is_ln_dan && c.ln_percent >= 45.0 { continue; }
+ 716:                 if (dv - target_dan).abs() > 0.65 + widen { continue; }
+ 717:                 (dv - target_dan).abs() * 22.0
+ 718:             } else {
+ 719:                 if (sr - fallback_sr).abs() > 0.65 + widen { continue; }
+ 720:                 (sr - fallback_sr).abs() * 20.0 + 8.0
+ 721:             };
+ 722:             let is_played = played_valid.contains(&c.beatmap_id);
+ 723:             let in_lazer = lazer_ids.contains(&c.beatmap_id);
+ 724:             let quality = ((c.play_count.max(1) as f64).log10() * 4.0).min(24.0)
+ 725:                 + if is_played { -28.0 } else { 14.0 }
+ 726:                 + if in_lazer { 6.0 } else { 0.0 }
+ 727:                 + if dan_raw.is_some() { 8.0 } else { 0.0 };
+ 728:             pool.push((
+ 729:                 quality - dist_pen,
+ 730:                 PracticeMapItem {
+ 731:                     beatmap_id: c.beatmap_id,
+ 732:                     beatmapset_id: c.beatmapset_id,
+ 733:                     role: old_item.role.clone(),
+ 734:                     target_acc: old_item.target_acc,
+ 735:                     skill: sk,
+ 736:                     dan_label,
+ 737:                     status: c.status.clone(),
+ 738:                     rosu_sr: sr,
+ 739:                     bpm: c.bpm,
+ 740:                     ln_percent: c.ln_percent,
+ 741:                     total_length: c.total_length,
+ 742:                     in_lazer_library: in_lazer,
+ 743:                     played: is_played,
+ 744:                     manual_done: false,
+ 745:                     meta: cache_to_meta(c),
+ 746:                 },
+ 747:             ));
+ 748:         }
+ 749:         if !pool.is_empty() {
+ 750:             pool.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+ 751:             let top_n = pool.len().min(8);
+ 752:             chosen = Some(pool.into_iter().nth(seed % top_n).unwrap().1);
+ 753:             break;
+ 754:         }
+ 755:     }
+ 756: 
+ 757:     let replacement = chosen.ok_or_else(|| "Brak innej pasuj\u{0105}cej mapy do wymiany dla tego slotu.".to_string())?;
+ 758:     plan.manual_done_ids.retain(|&id| id != beatmap_id);
+ 759:     plan.sessions[si].maps[mi] = replacement;
+ 760:     refresh_plan_progress(&state.db, &mut plan);
+ 761:     save_plan(&path, &plan);
+ 762:     Ok(plan)
+ 763: }
+ 764: 
+ 765: 
+ 766: #[derive(Debug, Clone, Serialize, Deserialize)]
+ 767: pub struct FullSessionItem {
+ 768:     pub block: String, pub beatmap_id: i64, pub beatmapset_id: i64, pub role: String,
+ 769:     pub target_acc: f64, pub target_rate_pct: i32, pub skill: String, pub dan_label: Option<String>,
+ 770:     pub status: String, pub rosu_sr: f64, pub bpm: f64, pub ln_percent: f64, pub total_length: i64,
+ 771:     pub in_lazer_library: bool, pub played: bool, pub manual_done: bool, pub meta: BeatmapCacheMeta,
+ 772: }
+ 773: #[derive(Debug, Clone, Serialize, Deserialize)]
+ 774: pub struct FullSessionPlan {
+ 775:     pub created_date: String, pub length_mode: String, pub focus_override: Option<String>,
+ 776:     pub focus_skill: String, pub focus_label: String, pub rc_dan: f64, pub rc_dan_label: String,
+ 777:     pub ln_dan: f64, pub ln_dan_label: String, pub est_minutes: usize, pub items: Vec<FullSessionItem>,
+ 778:     pub manual_done_ids: Vec<i64>, pub completed_count: usize, pub total_count: usize,
+ 779: }
+ 780: fn load_saved_fs(p: &Path) -> Option<FullSessionPlan> { serde_json::from_str(&fs::read_to_string(p).ok()?).ok() }
+ 781: fn save_fs(p: &Path, pl: &FullSessionPlan) { if let Ok(j) = serde_json::to_string(pl) { let _ = fs::write(p, j); } }
+ 782: fn norm_len(r: Option<&str>) -> &'static str { match r.map(|s| s.trim().to_ascii_lowercase()).as_deref() { Some("short") => "short", Some("long") => "long", _ => "normal" } }
+ 783: const FS_OVERHEAD_MULT: f64 = 1.35;
+ 784: fn fs_est_secs(total_length: i64, rate_pct: i32) -> f64 {
+ 785:     (total_length.max(30) as f64) / ((rate_pct.max(50) as f64) / 100.0) * FS_OVERHEAD_MULT
+ 786: }
+ 787: fn fs_target_secs(m: &str) -> f64 {
+ 788:     match m { "short" => 20.0 * 60.0, "long" => 60.0 * 60.0, _ => 40.0 * 60.0 }
+ 789: }
+ 790: fn fs_block_limits(m: &str) -> ((usize, usize), (usize, usize), (usize, usize)) {
+ 791:     match m { "short" => ((2, 5), (1, 4), (1, 3)), "long" => ((5, 12), (4, 10), (2, 6)), _ => ((4, 9), (3, 7), (2, 5)) }
+ 792: }
+ 793: 
+ 794: fn refresh_fs(db: &Database, plan: &mut FullSessionPlan) {
+ 795:     let rows = db.get_passed_scores_rate_acc().unwrap_or_default();
+ 796:     let man: HashSet<i64> = plan.manual_done_ids.iter().copied().collect();
+ 797:     let (mut done, mut tot, mut sec) = (0usize, 0usize, 0.0_f64);
+ 798:     for m in &mut plan.items {
+ 799:         m.played = rows.iter().any(|&(id, r, a)| id == m.beatmap_id && r >= m.target_rate_pct && a >= m.target_acc);
+ 800:         m.manual_done = man.contains(&m.beatmap_id);
+ 801:         if let Ok(Some(bm)) = db.get_beatmap(m.beatmap_id) { m.in_lazer_library = bm.in_lazer_library; }
+ 802:         sec += (m.total_length.max(30) as f64) / ((m.target_rate_pct.max(50) as f64) / 100.0);
+ 803:         tot += 1; if m.played || m.manual_done { done += 1; }
+ 804:     }
+ 805:     plan.completed_count = done; plan.total_count = tot;
+ 806:     plan.est_minutes = ((sec * FS_OVERHEAD_MULT) / 60.0).round().max(5.0) as usize;
+ 807: }
+ 808: 
+ 809: #[allow(clippy::too_many_arguments)]
+ 810: fn pick_fs_budget(
+ 811:     blk: &str, role: &str, tacc: f64, rp: i32, req_sk: Option<&str>, want_ln: bool, tdan: f64, fb_sr: f64,
+ 812:     excl: Option<i64>, used: &HashSet<i64>, dism: &HashSet<i64>, blocked: &HashSet<i64>,
+ 813:     meta: &[CachedMapAnalysis], styles: &HashMap<i64, String>, sr100: &HashMap<i64, f64>,
+ 814:     dans: &HashMap<(i64, i32), DanEstimateRecord>, lazer: &HashSet<i64>, rows: &[(i64, i32, f64)], seed: usize,
+ 815:     min_len: i64, max_len: i64, max_est_secs: Option<f64>, ideal_est_secs: Option<f64>,
+ 816: ) -> Option<FullSessionItem> {
+ 817:     let mut pool: Vec<(f64, FullSessionItem)> = Vec::new();
+ 818:     for w in [0.0_f64, 0.50, 1.05, 1.75] {
+ 819:         for c in meta {
+ 820:             if Some(c.beatmap_id) == excl || c.title.trim().is_empty() { continue; }
+ 821:             if c.beatmapset_id > 0 && used.contains(&c.beatmapset_id) { continue; }
+ 822:             if dism.contains(&c.beatmap_id) || blocked.contains(&c.beatmap_id) { continue; }
+ 823:             if c.title.to_ascii_lowercase().contains("vibro") || c.version.to_ascii_lowercase().contains("vibro") { continue; }
+ 824:             if !matches!(c.status.to_ascii_lowercase().as_str(), "ranked" | "approved" | "loved" | "1" | "2" | "4") { continue; }
+ 825:             if c.total_length < min_len || c.total_length > max_len { continue; }
+ 826:             let est = fs_est_secs(c.total_length, rp);
+ 827:             if let Some(max_e) = max_est_secs {
+ 828:                 if est > max_e { continue; }
+ 829:             }
+ 830:             if c.bpm * ((rp as f64) / 100.0) > 275.0 { continue; }
+ 831:             let sk = classify_skill(c, styles.get(&c.beatmap_id).map(|x| x.as_str()));
+ 832:             if sk == "sv" { continue; }
+ 833:             if let Some(req) = req_sk {
+ 834:                 if sk != req || (!want_ln && c.ln_percent > (if w < 0.8 { 28.0 } else { 36.0 })) { continue; }
+ 835:             } else if !want_ln && c.ln_percent > 28.0 { continue; }
+ 836:             let sr = sr100.get(&c.beatmap_id).copied().unwrap_or(c.star_rating);
+ 837:             if sr <= 0.5 { continue; }
+ 838:             let rsh = if rp > 100 { ((rp - 100) as f64) * 0.055 } else { 0.0 };
+ 839:             let di = dans.get(&(c.beatmap_id, 100)).map(|d| resolve_dan_entry(d, c.ln_percent));
+ 840:             let (dv_o, is_ln, dlbl) = match di { Some((v, l, n)) => (Some(v + rsh), l, Some(n)), None => (None, sk == "ln", None) };
+ 841:             let pen = if let Some(dv) = dv_o {
+ 842:                 if (want_ln && !is_ln && c.ln_percent < 45.0) || (!want_ln && is_ln && c.ln_percent >= 45.0) || (dv - tdan).abs() > 0.45 + w { continue; }
+ 843:                 (dv - tdan).abs() * 22.0
+ 844:             } else {
+ 845:                 let adj = sr * ((rp as f64) / 100.0).powf(0.85);
+ 846:                 if (adj - fb_sr).abs() > 0.65 + w { continue; }
+ 847:                 (adj - fb_sr).abs() * 20.0 + 8.0
+ 848:             };
+ 849:             let len_pen = match ideal_est_secs {
+ 850:                 Some(ideal) => ((est - ideal).abs() / 60.0) * 3.5,
+ 851:                 None => 0.0,
+ 852:             };
+ 853:             let ok = rows.iter().any(|&(id, r, _)| id == c.beatmap_id && r >= rp);
+ 854:             let in_l = lazer.contains(&c.beatmap_id);
+ 855:             let q = ((c.play_count.max(1) as f64).log10() * 2.2).min(14.0) + if ok { -28.0 } else { 14.0 } + if in_l { 6.0 } else { 0.0 } + if dv_o.is_some() { 8.0 } else { 0.0 };
+ 856:             pool.push((q - pen - len_pen, FullSessionItem {
+ 857:                 block: blk.to_string(), beatmap_id: c.beatmap_id, beatmapset_id: c.beatmapset_id,
+ 858:                 role: role.to_string(), target_acc: tacc, target_rate_pct: rp, skill: sk, dan_label: dlbl,
+ 859:                 status: c.status.clone(), rosu_sr: sr, bpm: c.bpm, ln_percent: c.ln_percent,
+ 860:                 total_length: c.total_length, in_lazer_library: in_l, played: false, manual_done: false,
+ 861:                 meta: cache_to_meta(c),
+ 862:             }));
+ 863:         }
+ 864:         if !pool.is_empty() {
+ 865:             pool.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+ 866:             let n = pool.len().min(if ideal_est_secs.is_some() { 4 } else { 8 });
+ 867:             return Some(pool.into_iter().nth(seed % n).unwrap().1);
+ 868:         }
+ 869:     }
+ 870:     None
+ 871: }
+ 872: 
+ 873: #[allow(clippy::too_many_arguments)]
+ 874: fn pick_fs(
+ 875:     blk: &str, role: &str, tacc: f64, rp: i32, req_sk: Option<&str>, want_ln: bool, tdan: f64, fb_sr: f64,
+ 876:     excl: Option<i64>, used: &HashSet<i64>, dism: &HashSet<i64>, blocked: &HashSet<i64>,
+ 877:     meta: &[CachedMapAnalysis], styles: &HashMap<i64, String>, sr100: &HashMap<i64, f64>,
+ 878:     dans: &HashMap<(i64, i32), DanEstimateRecord>, lazer: &HashSet<i64>, rows: &[(i64, i32, f64)], seed: usize,
+ 879: ) -> Option<FullSessionItem> {
+ 880:     let max_len = if blk == "finisher" { 210 } else { 290 };
+ 881:     pick_fs_budget(
+ 882:         blk, role, tacc, rp, req_sk, want_ln, tdan, fb_sr, excl, used, dism, blocked,
+ 883:         meta, styles, sr100, dans, lazer, rows, seed, 65, max_len, None, None,
+ 884:     )
+ 885: }
+ 886: fn load_fs_ctx(state: &AppState) -> Result<(Vec<CachedMapAnalysis>, HashSet<i64>, Vec<(i64, i32, f64)>, HashMap<i64, f64>, HashMap<(i64, i32), DanEstimateRecord>, HashMap<i64, String>, HashSet<i64>, HashSet<i64>), String> {
+ 887:     let meta = state.db.list_all_cached_meta().map_err(|e| format!("Blad katalogu: {e}"))?;
+ 888:     let dism = state.db.get_dismissed_beatmap_ids().unwrap_or_default();
+ 889:     let rows = state.db.get_passed_scores_rate_acc().unwrap_or_default();
+ 890:     let mut sr100 = HashMap::new();
+ 891:     for m in state.db.list_all_beatmap_rate_metrics().unwrap_or_default() { if m.rate_pct == 100 && m.rosu_sr > 0.0 { sr100.insert(m.beatmap_id, m.rosu_sr); } }
+ 892:     let mut dans = HashMap::new();
+ 893:     if let Ok(ad) = state.db.list_all_dan_estimates() { for r in ad { dans.insert((r.beatmap_id, r.rate_pct), r); } }
+ 894:     let (mut styles, mut lazer, mut blocked) = (HashMap::new(), HashSet::new(), HashSet::new());
+ 895:     if let Ok(bms) = state.db.list_beatmaps() {
+ 896:         for bm in bms {
+ 897:             styles.insert(bm.beatmap_id, bm.dominant_style.clone());
+ 898:             if bm.in_lazer_library { lazer.insert(bm.beatmap_id); }
+ 899:             if bm.is_vibro_base || bm.has_bpm_gimmick || bm.dominant_style.eq_ignore_ascii_case("sv") { blocked.insert(bm.beatmap_id); }
+ 900:         }
+ 901:     }
+ 902:     Ok((meta, dism, rows, sr100, dans, styles, lazer, blocked))
+ 903: }
+ 904: 
+ 905: pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: Option<String>, force: bool) -> Result<FullSessionPlan, String> {
+ 906:     let path = state.data_dir.join("full_session.json");
+ 907:     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+ 908:     let mode = norm_len(len.as_deref());
+ 909:     let ov = ov_in.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| TRAINABLE_SKILLS.contains(&s.as_str()));
+ 910:     if let Some(prev_fs) = load_saved_fs(&path) {
+ 911:         record_adaptive_from_fs(&state.data_dir, &state.db, &prev_fs);
+ 912:     }
+ 913:     if !force {
+ 914:         if let Some(mut s) = load_saved_fs(&path) {
+ 915:             if s.created_date == today && s.length_mode == mode && s.focus_override == ov && !s.items.is_empty() {
+ 916:                 refresh_fs(&state.db, &mut s); return Ok(s);
+ 917:             }
+ 918:         }
+ 919:     }
+ 920:     let now = chrono::Utc::now().timestamp();
+ 921:     let mut adaptive = load_adaptive(&state.data_dir);
+ 922:     let scores = state.db.list_player_scores().unwrap_or_default();
+ 923:     let mut mmap = HashMap::new();
+ 924:     for m in state.db.list_all_beatmap_rate_metrics().unwrap_or_default() { mmap.insert((m.beatmap_id, m.rate_pct), m); }
+ 925:     let (meta, dism, rows, sr100, dans, styles, lazer, blocked) = load_fs_ctx(state)?;
+ 926:     let dp = build_practice_plan_with_adaptive(&scores, &mmap, &dans, &meta, &styles, &lazer, &blocked, ov.clone(), now, Some(&adaptive));
+ 927:     let fsk = ov.clone().or_else(|| dp.priorities.first().map(|p| p.skill.clone())).unwrap_or_else(|| "stream".to_string());
+ 928:     let wln = fsk == "ln";
+ 929:     let bdan = if wln { dp.ln_dan } else { dp.rc_dan };
+ 930:     let fs_adapt = adaptive.skill_dan_offset.get(&fsk).copied().unwrap_or(0.0).clamp(-0.60, 1.20);
+ 931:     let sk_d = dp.priorities.iter().find(|p| p.skill == fsk).map(|p| p.comfort_dan).unwrap_or(bdan + fs_adapt);
+ 932:     let sk_sr = dp.priorities.iter().find(|p| p.skill == fsk).map(|p| p.comfort_sr).unwrap_or((dp.global_comfort_sr + fs_adapt * 0.42).max(1.2));
+ 933:     let w_tacc = ((96.0 + fs_adapt * 0.8).clamp(95.2, 97.2) * 2.0).round() / 2.0;
+ 934:     let p_tacc = ((94.0 + fs_adapt * 1.0).clamp(93.0, 95.5) * 2.0).round() / 2.0;
+ 935:     let p_dan = bdan + (0.85 + fs_adapt * 0.30).clamp(0.50, 1.35);
+ 936:     let p_sr = dp.global_comfort_sr + (0.55 + fs_adapt * 0.20).clamp(0.30, 0.90);
+ 937:     let target_total = fs_target_secs(mode);
+ 938:     let ((min_w, max_w), (min_p, max_p), (min_f, max_f)) = fs_block_limits(mode);
+ 939:     let target_w = target_total * 0.45;
+ 940:     let target_p = target_total * 0.35;
+ 941:     let base_max_len: i64 = if mode == "short" { 240 } else if mode == "long" { 360 } else { 290 };
+ 942:     let base_min_len: i64 = if mode == "short" { 65 } else { 95 };
+ 943:     let (mut used, mut items): (HashSet<i64>, Vec<FullSessionItem>) = (HashSet::new(), Vec::new());
+ 944:     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as usize).unwrap_or(now as usize);
+ 945:     let wt = if wln { sk_d } else { sk_d.max((dp.rc_dan - 0.35).max(1.5)) };
+ 946: 
+ 947:     let (mut sec_w, mut cnt_w) = (0.0_f64, 0usize);
+ 948:     while cnt_w < max_w && (cnt_w < min_w || sec_w + 75.0 < target_w) {
+ 949:         let rem = target_w - sec_w;
+ 950:         let must = cnt_w < min_w;
+ 951:         let max_e = if must { None } else { Some((rem + 150.0).max(90.0)) };
+ 952:         let ideal = if must {
+ 953:             Some((rem / ((min_w - cnt_w) as f64)).clamp(90.0, 270.0))
+ 954:         } else if rem <= 300.0 {
+ 955:             Some(rem.max(90.0))
+ 956:         } else {
+ 957:             None
+ 958:         };
+ 959:         let min_len = if must { base_min_len } else { 65 };
+ 960:         let sd = seed.wrapping_add(cnt_w * 13);
+ 961:         let picked = pick_fs_budget("weakness", "focus", w_tacc, 100, Some(&fsk), wln, wt, sk_sr, None, &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, base_max_len, max_e, ideal)
+ 962:             .or_else(|| if min_len > 65 {
+ 963:                 pick_fs_budget("weakness", "focus", w_tacc, 100, Some(&fsk), wln, wt, sk_sr, None, &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, base_max_len, max_e, ideal)
+ 964:             } else { None });
+ 965:         if let Some(it) = picked {
+ 966:             sec_w += fs_est_secs(it.total_length, it.target_rate_pct);
+ 967:             if it.beatmapset_id > 0 { used.insert(it.beatmapset_id); }
+ 968:             items.push(it);
+ 969:             cnt_w += 1;
+ 970:         } else {
+ 971:             break;
+ 972:         }
+ 973:     }
+ 974: 
+ 975:     let (mut sec_p, mut cnt_p, mut has_rate_push) = (0.0_f64, 0usize, false);
+ 976:     while cnt_p < max_p && (cnt_p < min_p || sec_p + 75.0 < target_p) {
+ 977:         let rem = target_p - sec_p;
+ 978:         let must = cnt_p < min_p;
+ 979:         let want_rate = !has_rate_push && (cnt_p + 1 == max_p || (cnt_p + 1 >= min_p && rem <= 280.0));
+ 980:         let rp = if want_rate { if mode == "long" { 110 } else { 105 } } else { 100 };
+ 981:         let ps = if cnt_p == 0 || wln { Some(fsk.as_str()) } else { None };
+ 982:         let max_e = if must { None } else { Some((rem + 150.0).max(90.0)) };
+ 983:         let ideal = if must {
+ 984:             Some((rem / ((min_p - cnt_p) as f64)).clamp(90.0, 270.0))
+ 985:         } else if rem <= 300.0 {
+ 986:             Some(rem.max(90.0))
+ 987:         } else {
+ 988:             None
+ 989:         };
+ 990:         let min_len = if must { base_min_len } else { 65 };
+ 991:         let sd1 = seed.wrapping_add(100 + cnt_p * 17);
+ 992:         let sd2 = seed.wrapping_add(200 + cnt_p * 19);
+ 993:         let picked = pick_fs_budget("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, min_len, base_max_len, max_e, ideal)
+ 994:             .or_else(|| if min_len > 65 {
+ 995:                 pick_fs_budget("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, 65, base_max_len, max_e, ideal)
+ 996:             } else { None })
+ 997:             .or_else(|| pick_fs_budget("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, 65, base_max_len, max_e, ideal));
+ 998:         if let Some(it) = picked {
+ 999:             if it.target_rate_pct > 100 { has_rate_push = true; }
+1000:             sec_p += fs_est_secs(it.total_length, it.target_rate_pct);
+1001:             if it.beatmapset_id > 0 { used.insert(it.beatmapset_id); }
+1002:             items.push(it);
+1003:             cnt_p += 1;
+1004:         } else {
+1005:             break;
+1006:         }
+1007:     }
+1008: 
+1009:     let target_f = (target_total - (sec_w + sec_p)).max(target_total * 0.15).min(target_total * 0.30);
+1010:     let (mut sec_f, mut cnt_f) = (0.0_f64, 0usize);
+1011:     let fin_max_len: i64 = 210;
+1012:     while cnt_f < max_f && (cnt_f < min_f || sec_f + 75.0 < target_f) {
+1013:         let rem = target_f - sec_f;
+1014:         let must = cnt_f < min_f;
+1015:         let max_e = if must { None } else { Some((rem + 150.0).max(90.0)) };
+1016:         let ideal = if must {
+1017:             Some((rem / ((min_f - cnt_f) as f64)).clamp(90.0, 200.0))
+1018:         } else if rem <= 260.0 {
+1019:             Some(rem.max(90.0))
+1020:         } else {
+1021:             None
+1022:         };
+1023:         let min_len = if mode == "short" || !must { 65 } else { 90 };
+1024:         let sd = seed.wrapping_add(300 + cnt_f * 23);
+1025:         let picked = pick_fs_budget("finisher", "finisher", 97.0, 100, None, wln, (dp.rc_dan - 0.35).max(1.5), (dp.global_comfort_sr - 0.25).max(1.2), None, &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, fin_max_len, max_e, ideal)
+1026:             .or_else(|| if min_len > 65 {
+1027:                 pick_fs_budget("finisher", "finisher", 97.0, 100, None, wln, (dp.rc_dan - 0.35).max(1.5), (dp.global_comfort_sr - 0.25).max(1.2), None, &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal)
+1028:             } else { None });
+1029:         if let Some(it) = picked {
+1030:             sec_f += fs_est_secs(it.total_length, it.target_rate_pct);
+1031:             if it.beatmapset_id > 0 { used.insert(it.beatmapset_id); }
+1032:             items.push(it);
+1033:             cnt_f += 1;
+1034:         } else {
+1035:             break;
+1036:         }
+1037:     }
+1038: 
+1039:     let mut total_est = sec_w + sec_p + sec_f;
+1040:     let mut bf = 0usize;
+1041:     while bf < 4 && total_est + 150.0 < target_total {
+1042:         let rem = target_total - total_est;
+1043:         let max_e = Some((rem + 120.0).max(90.0));
+1044:         let ideal = Some(rem.max(90.0));
+1045:         let sd = seed.wrapping_add(400 + bf * 29);
+1046:         let extra = pick_fs_budget("weakness", "focus", w_tacc, 100, Some(&fsk), wln, wt, sk_sr, None, &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, base_max_len, max_e, ideal)
+1047:             .or_else(|| pick_fs_budget("finisher", "finisher", 97.0, 100, None, wln, (dp.rc_dan - 0.35).max(1.5), (dp.global_comfort_sr - 0.25).max(1.2), None, &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(7), 65, fin_max_len, max_e, ideal));
+1048:         if let Some(it) = extra {
+1049:             total_est += fs_est_secs(it.total_length, it.target_rate_pct);
+1050:             if it.beatmapset_id > 0 { used.insert(it.beatmapset_id); }
+1051:             if it.block == "weakness" {
+1052:                 let pos = items.iter().rposition(|x| x.block == "weakness").map(|p| p + 1).unwrap_or(0);
+1053:                 items.insert(pos, it);
+1054:             } else {
+1055:                 items.push(it);
+1056:             }
+1057:             bf += 1;
+1058:         } else {
+1059:             break;
+1060:         }
+1061:     }
+1062:     adaptive.fs_created_at = now;
+1063:     adaptive.fs_created_date = today.clone();
+1064:     save_adaptive(&state.data_dir, &adaptive);
+1065:     let mut pl = FullSessionPlan { created_date: today, length_mode: mode.to_string(), focus_override: ov, focus_label: skill_pretty_label(&fsk).to_string(), focus_skill: fsk, rc_dan: dp.rc_dan, rc_dan_label: dp.rc_dan_label, ln_dan: dp.ln_dan, ln_dan_label: dp.ln_dan_label, est_minutes: 0, items, manual_done_ids: Vec::new(), completed_count: 0, total_count: 0 };
+1066:     refresh_fs(&state.db, &mut pl); save_fs(&path, &pl); Ok(pl)
+1067: }
+1068: 
+1069: pub fn toggle_full_session_done(state: &AppState, beatmap_id: i64) -> Result<FullSessionPlan, String> {
+1070:     let path = state.data_dir.join("full_session.json");
+1071:     let mut pl = load_saved_fs(&path).ok_or_else(|| "Brak zapisanej pelnej sesji.".to_string())?;
+1072:     if let Some(pos) = pl.manual_done_ids.iter().position(|&id| id == beatmap_id) { pl.manual_done_ids.remove(pos); } else { pl.manual_done_ids.push(beatmap_id); }
+1073:     refresh_fs(&state.db, &mut pl); save_fs(&path, &pl); Ok(pl)
+1074: }
+1075: 
+1076: pub fn reroll_full_session_map(state: &AppState, beatmap_id: i64) -> Result<FullSessionPlan, String> {
+1077:     let path = state.data_dir.join("full_session.json");
+1078:     let mut pl = load_saved_fs(&path).ok_or_else(|| "Brak zapisanej pelnej sesji.".to_string())?;
+1079:     let (mut used, mut tidx) = (HashSet::new(), None);
+1080:     for (i, m) in pl.items.iter().enumerate() { if m.beatmapset_id > 0 { used.insert(m.beatmapset_id); } if m.beatmap_id == beatmap_id { tidx = Some(i); } }
+1081:     let idx = tidx.ok_or_else(|| "Nie znaleziono mapy.".to_string())?;
+1082:     let old = pl.items[idx].clone();
+1083:     let wln = pl.focus_skill == "ln";
+1084:     let rsk = if old.block == "weakness" { Some(pl.focus_skill.as_str()) } else { None };
+1085:     let (meta, dism, rows, sr100, dans, styles, lazer, blocked) = load_fs_ctx(state)?;
+1086:     let bdan = if wln { pl.ln_dan } else { pl.rc_dan };
+1087:     let td = dans.get(&(old.beatmap_id, 100)).map(|d| resolve_dan_entry(d, old.ln_percent).0 + if old.target_rate_pct > 100 { ((old.target_rate_pct - 100) as f64) * 0.055 } else { 0.0 }).unwrap_or_else(|| if old.block == "push" { bdan + 0.85 } else if old.block == "finisher" { (bdan - 0.35).max(1.5) } else { bdan });
+1088:     let fb_sr = old.rosu_sr * ((old.target_rate_pct as f64) / 100.0).powf(0.85);
+1089:     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as usize).unwrap_or(0);
+1090:     let rep = pick_fs(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed).ok_or_else(|| "Brak innej pasuj\u{0105}cej mapy.".to_string())?;
+1091:     pl.manual_done_ids.retain(|&id| id != beatmap_id);
+1092:     pl.items[idx] = rep;
+1093:     refresh_fs(&state.db, &mut pl); save_fs(&path, &pl); Ok(pl)
+1094: }
+1095: #[cfg(test)]
+1096: mod tests {
+1097:     use super::*;
+1098:     #[test]
+1099:     fn builds_5_unique_sessions_using_dan_and_no_vibro() {
+1100:         let (mut all_meta, mut style_by_id) = (Vec::new(), HashMap::new());
+1101:         let mut id = 1_i64;
+1102:         for style in ["stream", "js", "cj", "speedjack", "tech", "ln"] {
+1103:             let ln = if style == "ln" { 65.0 } else { 8.0 };
+1104:             for step in 0..8 {
+1105:                 all_meta.push(CachedMapAnalysis { beatmap_id: id, beatmapset_id: 1000 + id, title: format!("S {id}"), artist: "A".to_string(), version: "4K".to_string(), creator: "M".to_string(), status: "ranked".to_string(), star_rating: 4.0 + step as f64 * 0.25, bpm: 185.0, total_length: 120, hit_length: 110, genre_id: 0, genre_name: String::new(), language_id: 0, language_name: String::new(), tags: String::new(), favourite_count: 100, play_count: 50_000, avg_nps: 10.0, peak_nps: 15.0, ln_percent: ln, chordjack_score: 20.0, speedjack_score: 20.0, stream_score: 20.0, tech_score: 20.0, style_label: "Tech".to_string(), density_profile: Vec::new() });
+1106:                 style_by_id.insert(id, style.to_string());
+1107:                 id += 1;
+1108:             }
+1109:         }
+1110:         let scores = vec![PlayerScoreRecord { score_id: 1, beatmap_id: 1, is_lazer: true, passed: true, mods_json: "[]".to_string(), rate_pct: 100, n320: 700, n300: 250, n200: 10, n100: 0, n50: 0, n_miss: 2, acc_305: 96.5, acc_320: 96.5, pp_official: Some(200.0), played_at: 1_797_000_000, is_top100: true }];
+1111:         let plan = build_practice_plan_from_data(&scores, &HashMap::new(), &HashMap::new(), &all_meta, &style_by_id, &HashSet::new(), &HashSet::new(), None, 1_797_500_000);
+1112:         assert_eq!(plan.sessions.len(), 5);
+1113:         assert_eq!(plan.plan_version, CURRENT_PLAN_VERSION);
+1114:         let mut seen = HashSet::new();
+1115:         for s in &plan.sessions {
+1116:             assert!(!s.maps.is_empty());
+1117:             for m in &s.maps {
+1118:                 assert!(seen.insert(m.beatmapset_id));
+1119:                 if m.role == "focus" || m.role == "challenge" {
+1120:                     assert_eq!(m.skill, s.focus_skill);
+1121:                 }
+1122:             }
+1123:         }
+1124:     }
+1125: }
+
+=== src-tauri\src\dan_engine.rs (1..127 z 127) ===
+   1: use crate::db::{DanEstimateRecord, Database};
+   2: use dan_calc::{estimate, Family, Options, PlayedOd};
+   3: use serde_json::Value;
+   4: use std::collections::HashMap;
+   5: use std::path::Path;
+   6: 
+   7: pub fn parse_played_od_from_mods(mods_json: &str) -> Option<PlayedOd> {
+   8:     let Ok(val) = serde_json::from_str::<Value>(mods_json) else {
+   9:         return None;
+  10:     };
+  11:     let arr = val.as_array()?;
+  12:     for m in arr {
+  13:         if let Some(s) = m.as_str() {
+  14:             if s.eq_ignore_ascii_case("HR") {
+  15:                 return Some(PlayedOd::Hr);
+  16:             }
+  17:             if s.eq_ignore_ascii_case("EZ") {
+  18:                 return Some(PlayedOd::Ez);
+  19:             }
+  20:         } else if let Some(obj) = m.as_object() {
+  21:             let acr = obj.get("acronym").and_then(|x| x.as_str()).unwrap_or("");
+  22:             if acr.eq_ignore_ascii_case("HR") {
+  23:                 return Some(PlayedOd::Hr);
+  24:             }
+  25:             if acr.eq_ignore_ascii_case("EZ") {
+  26:                 return Some(PlayedOd::Ez);
+  27:             }
+  28:             if acr.eq_ignore_ascii_case("DA") {
+  29:                 if let Some(od) = obj
+  30:                     .get("settings")
+  31:                     .and_then(|s| s.get("overall_difficulty"))
+  32:                     .and_then(|v| v.as_f64())
+  33:                 {
+  34:                     if od.is_finite() {
+  35:                         return Some(PlayedOd::Value(od.clamp(0.0, 11.0)));
+  36:                     }
+  37:                 }
+  38:             }
+  39:         }
+  40:     }
+  41:     None
+  42: }
+  43: 
+  44: fn estimate_to_record(
+  45:     beatmap_id: i64,
+  46:     rate_pct: i32,
+  47:     est: &dan_calc::Estimate,
+  48: ) -> Option<DanEstimateRecord> {
+  49:     if !est.supported || est.key_count != 4 {
+  50:         return None;
+  51:     }
+  52:     let primary = est.primary.as_ref()?;
+  53:     if !primary.raw_dan.is_finite() || primary.raw_dan <= 0.0 {
+  54:         return None;
+  55:     }
+  56:     let family = match primary.family {
+  57:         Family::Ln => "ln",
+  58:         Family::Rice => "rice",
+  59:     }
+  60:     .to_string();
+  61:     let primary_tile = est.tiles.first().cloned().unwrap_or_default();
+  62:     let tiles_json = serde_json::to_string(&est.tiles).unwrap_or_else(|_| "[]".to_string());
+  63:     let msd_json = serde_json::to_string(est.msd.as_deref().unwrap_or(&[]))
+  64:         .unwrap_or_else(|_| "[]".to_string());
+  65: 
+  66:     Some(DanEstimateRecord {
+  67:         beatmap_id,
+  68:         rate_pct,
+  69:         family,
+  70:         display_name: primary.display_name.clone(),
+  71:         raw_dan: primary.raw_dan,
+  72:         confidence: primary.confidence,
+  73:         rice_raw_dan: est.rice.as_ref().map(|d| d.raw_dan),
+  74:         rice_display_name: est.rice.as_ref().map(|d| d.display_name.clone()),
+  75:         ln_raw_dan: est.ln.as_ref().map(|d| d.raw_dan),
+  76:         ln_display_name: est.ln.as_ref().map(|d| d.display_name.clone()),
+  77:         is_hybrid: est.hybrid,
+  78:         primary_tile,
+  79:         tiles_json,
+  80:         msd_json,
+  81:         ln_ratio: est.ln_ratio,
+  82:     })
+  83: }
+  84: 
+  85: #[allow(clippy::too_many_arguments)]
+  86: pub fn get_or_compute_dan(
+  87:     db: &Database,
+  88:     beatmap_id: i64,
+  89:     osu_file_path: &str,
+  90:     osu_cache_dir: Option<&Path>,
+  91:     rate_pct: i32,
+  92:     od_override: Option<PlayedOd>,
+  93:     cache_map: &mut HashMap<(i64, i32), DanEstimateRecord>,
+  94:     budget: &mut usize,
+  95: ) -> Option<DanEstimateRecord> {
+  96:     if od_override.is_none() {
+  97:         if let Some(rec) = cache_map.get(&(beatmap_id, rate_pct)) {
+  98:             return Some(rec.clone());
+  99:         }
+ 100:         if let Ok(Some(rec)) = db.get_dan_estimate(beatmap_id, rate_pct) {
+ 101:             cache_map.insert((beatmap_id, rate_pct), rec.clone());
+ 102:             return Some(rec);
+ 103:         }
+ 104:     }
+ 105:     if *budget == 0 {
+ 106:         return None;
+ 107:     }
+ 108:     let resolved =
+ 109:         crate::osu_parser::resolve_osu_file_path(beatmap_id, osu_file_path, osu_cache_dir)?;
+ 110:     let bytes = std::fs::read(&resolved).ok()?;
+ 111:     let osu_text = String::from_utf8_lossy(&bytes);
+ 112:     *budget -= 1;
+ 113: 
+ 114:     let opts = Options {
+ 115:         rate: (rate_pct.max(25) as f64) / 100.0,
+ 116:         od: od_override,
+ 117:         vibro_adjusted: false,
+ 118:         star_rating: None,
+ 119:     };
+ 120:     let est = estimate(&osu_text, &opts).ok()?;
+ 121:     let rec = estimate_to_record(beatmap_id, rate_pct, &est)?;
+ 122:     if od_override.is_none() {
+ 123:         let _ = db.upsert_dan_estimate(&rec);
+ 124:         cache_map.insert((beatmap_id, rate_pct), rec.clone());
+ 125:     }
+ 126:     Some(rec)
+ 127: }
+
+=== src-tauri\src\pp_push.rs (1..35 z 3727) ===
+   1: use crate::db::{
+   2:     BeatmapCacheMeta, BeatmapRateMetricsRecord, BeatmapRecord, BeatmapWithMetrics, Database,
+   3:     PlayerScoreRecord, SkillProfileRecord,
+   4: };
+   5: use crate::player_profiler::{
+   6:     compute_top100_pp_summary, ensure_rate_metrics_from_osu_path, estimate_pp_from_cache_or_file,
+   7:     estimate_pp_from_cache_or_file_with_gap, TOP100_WEIGHT_DECAY,
+   8: };
+   9: use serde::{Deserialize, Serialize};
+  10: use std::collections::{HashMap, HashSet};
+  11: 
+  12: // --- B1: PP Farm thresholds ---
+  13: pub const PP_FARM_ALLOWED_RATES: [i32; 3] = [75, 100, 150];
+  14: pub const PP_FARM_MIN_RATIO: f64 = 0.82;
+  15: pub const PP_FARM_MAX_RATIO: f64 = 1.12;
+  16: pub const PP_FARM_COMFORT_SR_BELOW: f64 = 0.60;
+  17: pub const PP_FARM_COMFORT_SR_ABOVE: f64 = 0.25;
+  18: pub const PP_FARM_MIN_EXPECTED_ACC: f64 = 95.0;
+  19: pub const PP_FARM_MAX_DELTA_SR: f64 = 0.35;
+  20: pub const PP_FARM_MAX_EFFECTIVE_BPM: f64 = 260.0;
+  21: pub const PP_FARM_MAX_BPM_RATIO: f64 = 1.15;
+  22: pub const PP_FARM_DT_MAX_LN_RATIO: f64 = 0.12;
+  23: pub const DEFAULT_MAX_DURATION_SEC: i32 = 195;
+  24: pub const PP_FARM_DEFAULT_TOP1_PP: f64 = 200.0;
+  25: pub const PP_FARM_DEFAULT_ACC_320: f64 = 96.0;
+  26: pub const PP_FARM_DEFAULT_NOTES_HINT: f64 = 1000.0;
+  27: 
+  28: pub const DT_SEARCH_SR_MIN_FACTOR: f64 = 0.65;
+  29: pub const DT_SEARCH_SR_MAX_FACTOR: f64 = 0.74;
+  30: pub const HT_SEARCH_SR_MIN_FACTOR: f64 = 1.15;
+  31: pub const HT_SEARCH_SR_MAX_FACTOR: f64 = 1.45;
+  32: 
+  33: pub const EXPECTED_ACC_MIN: f64 = 75.0;
+  34: pub const EXPECTED_ACC_MAX: f64 = 99.8;
+  35: pub const EXPECTED_ACC_FALLBACK: f64 = 96.0;
+
+=== src-tauri\src\pp_push.rs (573..620 z 3727) ===
+ 573: }
+ 574: 
+ 575: pub fn pretty_dan_name(raw_name: &str, is_ln: bool) -> String {
+ 576:     let mut trimmed = raw_name.trim();
+ 577:     if let Some(rest) = trimmed.strip_prefix("RC ") {
+ 578:         trimmed = rest.trim();
+ 579:     } else if let Some(rest) = trimmed.strip_prefix("LN ") {
+ 580:         trimmed = rest.trim();
+ 581:     }
+ 582:     let mapped = if is_ln {
+ 583:         let prefixes = [
+ 584:             ("11", "Yoake"),
+ 585:             ("12", "Yuugure"),
+ 586:             ("13", "Yoru"),
+ 587:             ("14", "Yami"),
+ 588:             ("15", "Yume"),
+ 589:             ("16", "Yokaze"),
+ 590:         ];
+ 591:         let mut out = None;
+ 592:         for (num, name) in prefixes {
+ 593:             if let Some(suf) = trimmed.strip_prefix(num) {
+ 594:                 if suf.is_empty() || suf.starts_with(['+', '-']) {
+ 595:                     out = Some(format!("{name}{suf}"));
+ 596:                     break;
+ 597:                 }
+ 598:             }
+ 599:         }
+ 600:         out.unwrap_or_else(|| capitalize_first(trimmed))
+ 601:     } else {
+ 602:         capitalize_first(trimmed)
+ 603:     };
+ 604:     if is_ln {
+ 605:         format!("LN {mapped}")
+ 606:     } else {
+ 607:         format!("RC {mapped}")
+ 608:     }
+ 609: }
+ 610: 
+ 611: fn nearest_dan_label(
+ 612:     lvl: f64,
+ 613:     is_ln: bool,
+ 614:     samples: &[(f64, String)],
+ 615: ) -> String {
+ 616:     let best = samples
+ 617:         .iter()
+ 618:         .min_by(|a, b| (a.0 - lvl).abs().total_cmp(&(b.0 - lvl).abs()));
+ 619:     if let Some((ref_lvl, name)) = best {
+ 620:         if (ref_lvl - lvl).abs() <= 0.75 {
+
+=== src-tauri\src\pp_push.rs (625..782 z 3727) ===
+ 625: }
+ 626: 
+ 627: fn compute_real_dan_profile(
+ 628:     db: &Database,
+ 629:     all_scores: &[PlayerScoreRecord],
+ 630:     beatmaps_by_id: &HashMap<i64, BeatmapRecord>,
+ 631:     osu_cache_dir: Option<&std::path::Path>,
+ 632:     dan_cache: &mut HashMap<(i64, i32), crate::db::DanEstimateRecord>,
+ 633: ) -> RealDanProfile {
+ 634:     let mut best_rc_by_map: HashMap<i64, (f64, String)> = HashMap::new();
+ 635:     let mut best_ln_by_map: HashMap<i64, f64> = HashMap::new();
+ 636:     let mut rc_samples: Vec<(f64, String)> = Vec::new();
+ 637:     let mut ln_samples: Vec<(f64, String)> = Vec::new();
+ 638:     let mut recent_rc_vals: Vec<(i64, f64)> = Vec::new();
+ 639:     let mut recent_ln_vals: Vec<(i64, f64)> = Vec::new();
+ 640:     let mut real_count = 0usize;
+ 641:     let mut score_budget = 140usize;
+ 642: 
+ 643:     let now_ts = chrono::Utc::now().timestamp();
+ 644:     let cutoff_21d = now_ts - 21 * 86_400;
+ 645: 
+ 646:     // Prioritize Top 100 first, then most recent passed scores
+ 647:     let mut ordered: Vec<&PlayerScoreRecord> = all_scores
+ 648:         .iter()
+ 649:         .filter(|s| s.passed && !crate::player_profiler::has_disqualifying_mod(&s.mods_json))
+ 650:         .collect();
+ 651:     ordered.sort_by(|a, b| {
+ 652:         b.is_top100
+ 653:             .cmp(&a.is_top100)
+ 654:             .then_with(|| b.played_at.cmp(&a.played_at))
+ 655:     });
+ 656:     ordered.truncate(160);
+ 657: 
+ 658:     for s in ordered {
+ 659:         let Some(bm) = beatmaps_by_id.get(&s.beatmap_id) else {
+ 660:             continue;
+ 661:         };
+ 662:         let od = crate::dan_engine::parse_played_od_from_mods(&s.mods_json);
+ 663:         let Some(d) = crate::dan_engine::get_or_compute_dan(
+ 664:             db,
+ 665:             s.beatmap_id,
+ 666:             &bm.osu_file_path,
+ 667:             osu_cache_dir,
+ 668:             s.rate_pct,
+ 669:             od,
+ 670:             dan_cache,
+ 671:             &mut score_budget,
+ 672:         ) else {
+ 673:             continue;
+ 674:         };
+ 675:         real_count += 1;
+ 676:         let is_ln = d.family == "ln";
+ 677:         if is_ln {
+ 678:             ln_samples.push((d.raw_dan, d.display_name.clone()));
+ 679:         } else {
+ 680:             rc_samples.push((d.raw_dan, d.display_name.clone()));
+ 681:         }
+ 682:         let acc_for_dan = if is_ln {
+ 683:             s.acc_305
+ 684:         } else {
+ 685:             let total_hits = s.n320 + s.n300 + s.n200 + s.n100 + s.n50 + s.n_miss;
+ 686:             if total_hits > 0 {
+ 687:                 crate::player_profiler::compute_classic_acc_from_counts(
+ 688:                     s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss,
+ 689:                 )
+ 690:             } else {
+ 691:                 s.acc_305
+ 692:             }
+ 693:         };
+ 694:         let Some(credited) = credit_dan_pass(d.raw_dan, acc_for_dan, is_ln) else {
+ 695:             continue;
+ 696:         };
+ 697:         if s.is_top100 {
+ 698:             if is_ln {
+ 699:                 best_ln_by_map
+ 700:                     .entry(s.beatmap_id)
+ 701:                     .and_modify(|v| *v = v.max(credited))
+ 702:                     .or_insert(credited);
+ 703:             } else {
+ 704:                 let tile = if d.primary_tile.is_empty() {
+ 705:                     dan_skill_bucket(&bm.dominant_style).to_string()
+ 706:                 } else {
+ 707:                     d.primary_tile.to_ascii_lowercase()
+ 708:                 };
+ 709:                 best_rc_by_map
+ 710:                     .entry(s.beatmap_id)
+ 711:                     .and_modify(|v| {
+ 712:                         if credited > v.0 {
+ 713:                             *v = (credited, tile.clone());
+ 714:                         }
+ 715:                     })
+ 716:                     .or_insert((credited, tile));
+ 717:             }
+ 718:         }
+ 719:         if is_ln {
+ 720:             recent_ln_vals.push((s.played_at, credited));
+ 721:         } else {
+ 722:             recent_rc_vals.push((s.played_at, credited));
+ 723:         }
+ 724:     }
+ 725: 
+ 726:     if real_count < 4 {
+ 727:         return RealDanProfile {
+ 728:             rc_label: None,
+ 729:             ln_label: None,
+ 730:             rc_top100: None,
+ 731:             ln_top100: None,
+ 732:             rc_recent: None,
+ 733:             ln_recent: None,
+ 734:             rc_by_tile: HashMap::new(),
+ 735:             using_real_engine: false,
+ 736:         };
+ 737:     }
+ 738: 
+ 739:     let ln_top100 = aggregate_top20_dan(best_ln_by_map.into_values().collect());
+ 740:     let mut by_tile: HashMap<String, Vec<f64>> = HashMap::new();
+ 741:     let mut all_rc: Vec<f64> = Vec::new();
+ 742:     for (lvl, tile) in best_rc_by_map.into_values() {
+ 743:         all_rc.push(lvl);
+ 744:         by_tile.entry(tile).or_default().push(lvl);
+ 745:     }
+ 746:     let mut rc_by_tile: HashMap<String, f64> = HashMap::new();
+ 747:     let mut tile_dans: Vec<f64> = Vec::new();
+ 748:     for (tile, vals) in by_tile {
+ 749:         if let Some(d) = aggregate_top20_dan(vals) {
+ 750:             rc_by_tile.insert(tile, d);
+ 751:             tile_dans.push(d);
+ 752:         }
+ 753:     }
+ 754:     let rc_top100 = if tile_dans.len() >= 2 {
+ 755:         Some(tile_dans.iter().sum::<f64>() / tile_dans.len() as f64)
+ 756:     } else {
+ 757:         aggregate_top20_dan(all_rc)
+ 758:     };
+ 759: 
+ 760:     let recent_median = |vals: &[(i64, f64)]| -> Option<f64> {
+ 761:         let mut r21: Vec<f64> = vals
+ 762:             .iter()
+ 763:             .filter(|(ts, _)| *ts >= cutoff_21d)
+ 764:             .map(|(_, v)| *v)
+ 765:             .collect();
+ 766:         if r21.len() >= 4 {
+ 767:             return Some(median_sorted(&mut r21));
+ 768:         }
+ 769:         let mut fallback: Vec<f64> = vals.iter().take(25).map(|(_, v)| *v).collect();
+ 770:         if fallback.len() >= 4 {
+ 771:             Some(median_sorted(&mut fallback))
+ 772:         } else {
+ 773:             None
+ 774:         }
+ 775:     };
+ 776: 
+ 777:     let rc_recent = recent_median(&recent_rc_vals);
+ 778:     let ln_recent = recent_median(&recent_ln_vals);
+ 779: 
+ 780:     let rc_label = rc_top100.map(|lvl| nearest_dan_label(lvl, false, &rc_samples));
+ 781:     let ln_label = ln_top100.map(|lvl| nearest_dan_label(lvl, true, &ln_samples));
+ 782: 
+
+=== src-tauri\src\pp_push.rs (1440..1695 z 3727) ===
+1440:     }
+1441:     for (k, mut v) in top100_style_accs {
+1442:         if v.len() >= 3 {
+1443:             top100_style_acc.insert(k, percentile_sorted(&mut v, 0.50));
+1444:         }
+1445:     }
+1446:     for (k, mut v) in top100_style_bpms {
+1447:         if v.len() >= 3 {
+1448:             top100_style_bpm.insert(k, percentile_sorted(&mut v, 0.65));
+1449:         }
+1450:     }
+1451: 
+1452:     // Fetch a generous SQL batch within the player's SR window where `only_new_unplayed` is applied BEFORE LIMIT.
+1453:     let sql_limit = (limit.max(1) * 50).max(10_000);
+1454:     let has_custom_pp = min_pp.is_some() || max_pp.is_some();
+1455:     let sql_sr_min = if has_custom_pp {
+1456:         None
+1457:     } else {
+1458:         comfort_sr.map(|_| (windows.eff_sr_min - 0.5).max(0.5))
+1459:     };
+1460:     let sql_sr_max = if has_custom_pp {
+1461:         None
+1462:     } else {
+1463:         comfort_sr.map(|_| windows.eff_sr_max + 0.85)
+1464:     };
+1465:     let rows = db
+1466:         .query_pp_farm_candidates_in_window(
+1467:             only_new_unplayed,
+1468:             include_stamina_traps,
+1469:             max_ln_percent,
+1470:             sql_sr_min,
+1471:             sql_sr_max,
+1472:             sql_limit,
+1473:         )
+1474:         .map_err(|e| format!("Błąd zapytania PP Farm: {e}"))?;
+1475: 
+1476:     let style_req = style_filter
+1477:         .map(|s| s.trim().to_ascii_lowercase())
+1478:         .filter(|s| !s.is_empty() && s != "all");
+1479: 
+1480:     let mut items: Vec<PpFarmItem> = Vec::new();
+1481:     let mut pre_pp_filter_count = 0usize;
+1482:     for row in rows {
+1483:         let bm = &row.beatmap;
+1484:         let m = &row.metrics;
+1485: 
+1486:         // Hard safety & separation checks
+1487:         if bm.key_count != 4
+1488:             || !is_ranked_or_approved_status(&bm.ranked_status)
+1489:             || !PP_FARM_ALLOWED_RATES.contains(&m.rate_pct)
+1490:             || bm.is_vibro_base
+1491:             || m.is_vibro_at_rate
+1492:             || bm.has_bpm_gimmick
+1493:             || (!include_stamina_traps && bm.is_stamina_trap)
+1494:         {
+1495:             continue;
+1496:         }
+1497:         if only_new_unplayed && (bm.in_lazer_library || played_bmids.contains(&bm.beatmap_id)) {
+1498:             continue;
+1499:         }
+1500:         // rosu-pp 4.0 severely underestimates SR on LN + DT (e.g. 6.80* vs 7.94* in osu!lazer).
+1501:         if m.rate_pct == 150 && bm.ln_ratio >= PP_FARM_DT_MAX_LN_RATIO {
+1502:             continue;
+1503:         }
+1504:         if let Some(ref st) = style_req {
+1505:             if !bm.dominant_style.eq_ignore_ascii_case(st) {
+1506:                 continue;
+1507:             }
+1508:         }
+1509: 
+1510:         let (mut style_comfort, mut base_acc) = resolve_style_comfort_and_base_acc(
+1511:             &bm.dominant_style,
+1512:             &profiles,
+1513:             global_comfort,
+1514:             top100_acc_305,
+1515:         );
+1516:         let mut style_comfort_bpm =
+1517:             resolve_style_comfort_bpm(&bm.dominant_style, &profiles, fallback_comfort_bpm);
+1518:         let st_key = bm.dominant_style.to_ascii_lowercase();
+1519:         let mut acc_style_comfort = style_comfort;
+1520:         let cand_key = (st_key.clone(), ln_bucket_simple(bm.ln_ratio), m.rate_pct < 100);
+1521:         if let Some(&t_sr) = top100_style_comfort.get(&cand_key) {
+1522:             acc_style_comfort = match form_comfort_sr {
+1523:                 Some(fc) if fc > 0.0 => t_sr.min(fc + if is_records_mode { 0.95 } else { 0.35 }),
+1524:                 _ => t_sr,
+1525:             };
+1526:             style_comfort = match comfort_sr {
+1527:                 Some(c) if c > 0.0 => t_sr.min(c + if is_records_mode { 0.95 } else { 0.35 }),
+1528:                 _ => t_sr,
+1529:             };
+1530:         } else if st_key == "sv" && m.rate_pct == 150 {
+1531:             if let Some(fc) = form_comfort_sr {
+1532:                 acc_style_comfort = acc_style_comfort.min(fc);
+1533:             }
+1534:             if let Some(c) = comfort_sr {
+1535:                 style_comfort = style_comfort.min(c);
+1536:             }
+1537:         }
+1538:         if let Some(&t_acc) = top100_style_acc.get(&cand_key) {
+1539:             base_acc = t_acc;
+1540:         }
+1541:         if let Some(&t_bpm) = top100_style_bpm.get(&cand_key) {
+1542:             style_comfort_bpm = t_bpm;
+1543:         }
+1544:         acc_style_comfort = (acc_style_comfort + base_style_form_shift).max(0.5);
+1545:         style_comfort = (style_comfort + style_form_shift).max(0.5);
+1546:         let rate_mult = m.rate_pct as f64 / 100.0;
+1547:         let eff_drain = bm.drain_sec / rate_mult;
+1548:         let eff_max_d = if is_records_mode && max_duration_sec == Some(DEFAULT_MAX_DURATION_SEC) {
+1549:             Some(300)
+1550:         } else {
+1551:             max_duration_sec
+1552:         };
+1553:         if let Some(max_d) = eff_max_d {
+1554:             if max_d > 0 && eff_drain > max_d as f64 {
+1555:                 continue;
+1556:             }
+1557:         }
+1558:         let effective_bpm = bm.bpm_mode * rate_mult;
+1559: 
+1560:         if !has_custom_pp
+1561:             && (effective_bpm > style_comfort_bpm * effective_bpm_cap_mult
+1562:                 || (effective_bpm > PP_FARM_MAX_EFFECTIVE_BPM && style_comfort_bpm < 0.85 * effective_bpm))
+1563:         {
+1564:             continue;
+1565:         }
+1566:         let eff_osu_path =
+1567:             crate::osu_parser::resolve_osu_file_path(bm.beatmap_id, &bm.osu_file_path, osu_cache_dir)
+1568:                 .unwrap_or_default();
+1569:         let deep_feat = crate::osu_parser::get_deep_mania_features(
+1570:             bm.beatmap_id,
+1571:             &bm.osu_file_path,
+1572:             osu_cache_dir,
+1573:             m.rate_pct,
+1574:         );
+1575: 
+1576:         let eff_p90_nps = deep_feat.map(|f| f.p90_nps).unwrap_or(bm.p90_nps * rate_mult);
+1577:         let eff_max_nps = deep_feat.map(|f| f.max_nps).unwrap_or(bm.max_nps * rate_mult);
+1578:         let eff_active_drain = deep_feat
+1579:             .map(|f| f.active_drain_s)
+1580:             .filter(|&v| v > 0.0)
+1581:             .unwrap_or_else(|| {
+1582:                 if bm.active_drain_sec > 0.0 {
+1583:                     bm.active_drain_sec / rate_mult
+1584:                 } else {
+1585:                     eff_drain
+1586:                 }
+1587:             });
+1588:         let eff_max_cont_s = deep_feat
+1589:             .map(|f| f.max_cont_s)
+1590:             .unwrap_or(bm.max_cont_sec / rate_mult);
+1591:         let peak_ratio = deep_feat.map(|f| f.peak_ratio).unwrap_or_else(|| {
+1592:             if eff_p90_nps > 0.0 {
+1593:                 eff_max_nps / eff_p90_nps.max(1.0)
+1594:             } else {
+1595:                 1.0
+1596:             }
+1597:         });
+1598:         let sv_changes_per_min = deep_feat.map(|f| f.sv_changes_per_min).unwrap_or_else(|| {
+1599:             if eff_drain > 1.0 {
+1600:                 (bm.sv_change_count as f64) / (eff_drain / 60.0)
+1601:             } else {
+1602:                 0.0
+1603:             }
+1604:         });
+1605: 
+1606:         let b_idx = deep_feat
+1607:             .map(|f| ln_bucket_deep(&f) as usize)
+1608:             .unwrap_or_else(|| ln_bucket_simple(bm.ln_ratio) as usize);
+1609: 
+1610:         let mut acc_physics_penalty = 0.0_f64;
+1611:         let mut sigma_mult = 1.0_f64;
+1612:         let mut physics_risk_mult = 1.0_f64;
+1613: 
+1614:         let has_enough_phys = !has_custom_pp && phys.physics_samples >= 8;
+1615:         let (ref_p90_nps, hard_p90_mult) =
+1616:             if phys.bucket_count[b_idx] >= 5 && phys.bucket_p90_nps[b_idx] > 0.0 {
+1617:                 (phys.bucket_p90_nps[b_idx], 1.45)
+1618:             } else {
+1619:                 (phys.global_p90_nps, 1.55)
+1620:             };
+1621:         if has_enough_phys && ref_p90_nps > 0.0 && eff_p90_nps > 0.0 {
+1622:             let density_ratio = eff_p90_nps / ref_p90_nps;
+1623:             if density_ratio > hard_p90_mult {
+1624:                 continue;
+1625:             }
+1626:             if density_ratio > 1.18 {
+1627:                 let over = density_ratio - 1.18;
+1628:                 acc_physics_penalty += (over * 2.5).min(1.2);
+1629:                 sigma_mult += (over * 0.14).min(0.06);
+1630:             }
+1631:         }
+1632:         if has_enough_phys && phys.global_max_nps > 0.0 && eff_max_nps > phys.global_max_nps * 1.55 {
+1633:             continue;
+1634:         }
+1635: 
+1636:         if has_enough_phys && phys.global_max_cont_s > 0.0 && eff_max_cont_s > 0.0 {
+1637:             let cont_ratio = eff_max_cont_s / phys.global_max_cont_s;
+1638:             if cont_ratio > 2.20 {
+1639:                 continue;
+1640:             }
+1641:             if cont_ratio > 1.45 {
+1642:                 let over = cont_ratio - 1.45;
+1643:                 acc_physics_penalty += (over * 0.8).min(1.0);
+1644:                 sigma_mult += (over * 0.06).min(0.05);
+1645:             }
+1646:         }
+1647: 
+1648:         if let Some(f) = deep_feat {
+1649:             if !has_custom_pp && phys.jack_samples >= 10 && phys.fastest_p10_jack_ms > 0.0 && f.p10_dt_col_ms > 0.0 {
+1650:                 if f.p10_dt_col_ms < 0.68 * phys.fastest_p10_jack_ms {
+1651:                     continue;
+1652:                 }
+1653:                 if f.p10_dt_col_ms < 0.82 * phys.fastest_p10_jack_ms
+1654:                     || (phys.jack_samples >= 15 && f.p10_dt_col_ms < 75.0 && phys.cnt_faster_83ms < 3)
+1655:                 {
+1656:                     sigma_mult += 0.06;
+1657:                     physics_risk_mult *= 0.78;
+1658:                     acc_physics_penalty += 0.8;
+1659:                 }
+1660:             }
+1661:             if f.ln_count >= 10 && (f.short_ln_ratio_100ms > 0.25 || f.ln_dur_p10_ms < 2.0 * f.w_300) {
+1662:                 sigma_mult += 0.04;
+1663:                 physics_risk_mult *= 0.85;
+1664:                 acc_physics_penalty += 0.5;
+1665:             }
+1666:             if b_idx == 1 && phys.hybrid_count < 3 {
+1667:                 physics_risk_mult *= 0.90;
+1668:             }
+1669:             if f.overlap_idx >= 1.0 {
+1670:                 physics_risk_mult *= 0.94;
+1671:             }
+1672:             if f.stop_sv_share > 0.15 || ((sv_fast_top100_count < 5 || m.rate_pct == 150) && (f.stop_sv_share > 0.05 || f.sv_ratio > 3.5)) {
+1673:                 sigma_mult += 0.04;
+1674:                 physics_risk_mult *= 0.80;
+1675:                 acc_physics_penalty += 0.5;
+1676:             }
+1677:         }
+1678: 
+1679:         if peak_ratio > 1.65 {
+1680:             acc_physics_penalty += 0.3;
+1681:             sigma_mult += 0.03;
+1682:             physics_risk_mult *= 0.82;
+1683:         }
+1684:         if (sv_fast_top100_count < 5 || m.rate_pct == 150) && (sv_changes_per_min > 30.0 || bm.sv_multiplier_std > 0.60) {
+1685:             acc_physics_penalty += 0.4;
+1686:             sigma_mult += 0.04;
+1687:             physics_risk_mult *= 0.80;
+1688:         }
+1689:         let ln_inflated = deep_feat
+1690:             .map(|f| f.ln_time_ratio >= 0.25)
+1691:             .unwrap_or(bm.ln_ratio >= 0.25);
+1692:         if m.rate_pct == 75 && ln_inflated && ht_ln_top100_count < 3 {
+1693:             acc_physics_penalty += 0.3;
+1694:             sigma_mult += 0.03;
+1695:             physics_risk_mult *= 0.88;
+
+=== src-tauri\src\pp_push.rs (1785..1905 z 3727) ===
+1785: 
+1786:         let raw_sr_exp = if is_records_mode {
+1787:             let d = m.rosu_sr - acc_style_comfort;
+1788:             (base_acc - d.max(0.0) * 2.4 + (-d).max(0.0) * 1.0)
+1789:                 .clamp(EXPECTED_ACC_MIN, EXPECTED_ACC_MAX)
+1790:         } else {
+1791:             compute_expected_acc(base_acc, m.rosu_sr, acc_style_comfort)
+1792:         };
+1793:         let sr_expected_acc = match cand_dan_acc_override {
+1794:             Some(da) => 0.65 * da + 0.35 * raw_sr_exp,
+1795:             None => raw_sr_exp,
+1796:         };
+1797:         let sigma_ref = if phys.bucket_sigma_count[b_idx] >= 3 && phys.bucket_sigma_ms[b_idx] > 0.0 {
+1798:             Some(phys.bucket_sigma_ms[b_idx])
+1799:         } else {
+1800:             None
+1801:         };
+1802:         let (expected_acc, direct_acc320) = match (deep_feat, sigma_ref) {
+1803:             (Some(f), Some(sig_base)) => {
+1804:                 let sr_diff = m.rosu_sr - acc_style_comfort;
+1805:                 let sr_sig_mult = (1.0 + sr_diff.max(0.0) * 0.14 - (-sr_diff).max(0.0) * 0.03)
+1806:                     .clamp(0.75, 1.85);
+1807:                 let sigma_hat = (sig_base * sr_sig_mult * sigma_mult).clamp(5.0, 120.0);
+1808:                 let (g305, g320) = crate::player_profiler::acc_gauss_from_sigma(sigma_hat, f.od, true);
+1809:                 let blended_305 = (0.60 * g305 + 0.40 * sr_expected_acc)
+1810:                     .clamp(EXPECTED_ACC_MIN, EXPECTED_ACC_MAX);
+1811:                 let shifted_320 = (g320 + (blended_305 - g305)).clamp(75.0, blended_305);
+1812:                 (blended_305, Some(shifted_320))
+1813:             }
+1814:             _ => (
+1815:                 (sr_expected_acc - acc_physics_penalty).clamp(EXPECTED_ACC_MIN, EXPECTED_ACC_MAX),
+1816:                 None,
+1817:             ),
+1818:         };
+1819:         if !has_custom_pp && expected_acc < (if is_records_mode { 92.0 } else { PP_FARM_MIN_EXPECTED_ACC }) {
+1820:             continue;
+1821:         }
+1822:         let use_ref_95 = has_custom_pp && expected_acc < 95.0;
+1823:         let pp_calc_acc = if use_ref_95 { 95.0 } else { expected_acc };
+1824:         let potential_pp = match direct_acc320 {
+1825:             Some(acc320) if !use_ref_95 => crate::player_profiler::estimate_pp_from_acc_320(
+1826:                 m,
+1827:                 acc320,
+1828:                 true,
+1829:                 Some(&eff_osu_path),
+1830:             ),
+1831:             _ => estimate_pp_from_cache_or_file_with_gap(
+1832:                 m,
+1833:                 pp_calc_acc,
+1834:                 true,
+1835:                 Some(&eff_osu_path),
+1836:                 player_acc_gap,
+1837:             ),
+1838:         };
+1839:         pre_pp_filter_count += 1;
+1840:         if let Some(min_p) = min_pp {
+1841:             if min_p.is_finite() && potential_pp < min_p {
+1842:                 continue;
+1843:             }
+1844:         }
+1845:         if let Some(max_p) = max_pp {
+1846:             if max_p.is_finite() && potential_pp > max_p {
+1847:                 continue;
+1848:             }
+1849:         } else if min_pp.is_none()
+1850:             && top1_pp.is_finite()
+1851:             && top1_pp > 0.0
+1852:             && potential_pp > top1_pp * (if is_records_mode { 1.20 } else { PP_FARM_MAX_RATIO })
+1853:         {
+1854:             continue;
+1855:         }
+1856:         let delta_pp = compute_delta_pp(&top100_scores, bm.beatmap_id, potential_pp);
+1857:         let risk_mult = (compute_risk_mult(expected_acc, m.rosu_sr, style_comfort)
+1858:             * physics_risk_mult)
+1859:             .max(RISK_MULT_FLOOR);
+1860:         let rate_pref = match m.rate_pct {
+1861:             100 => 1.0,
+1862:             150 => if rate_top100_count.get(&150).copied().unwrap_or(0) >= 8 { 0.94 } else { 0.85 },
+1863:             75 => if rate_top100_count.get(&75).copied().unwrap_or(0) >= 5 { 0.98 } else { 0.88 },
+1864:             _ => 0.88,
+1865:         };
+1866:         let ev_mult = (120.0 / eff_active_drain.max(45.0))
+1867:             .powf(0.08)
+1868:             .clamp(0.92, 1.08);
+1869:         let peer_count = farm_peers.get(&(bm.beatmap_id, m.rate_pct)).copied().unwrap_or(0);
+1870:         let peer_mult = if peer_count >= 2 {
+1871:             1.0 + (peer_count.min(10) as f64) * 0.03
+1872:         } else {
+1873:             1.0
+1874:         };
+1875:         let peer_flat = if peer_count >= 2 {
+1876:             (peer_count.min(10) as f64) * 0.05
+1877:         } else {
+1878:             0.0
+1879:         };
+1880:         let rank_score =
+1881:             compute_pp_farm_rank_score(delta_pp, potential_pp, expected_acc, risk_mult)
+1882:                 * rate_pref
+1883:                 * ev_mult
+1884:                 * peer_mult
+1885:                 + peer_flat;
+1886:         let is_new_unplayed = !bm.in_lazer_library && !played_bmids.contains(&bm.beatmap_id);
+1887: 
+1888:         items.push(PpFarmItem {
+1889:             beatmap_id: bm.beatmap_id,
+1890:             beatmapset_id: bm.beatmapset_id,
+1891:             ranked_status: bm.ranked_status.clone(),
+1892:             dominant_style: cand_display_style,
+1893:             rate_pct: m.rate_pct,
+1894:             rosu_sr: m.rosu_sr,
+1895:             expected_acc,
+1896:             potential_pp,
+1897:             delta_pp,
+1898:             risk_mult,
+1899:             rank_score,
+1900:             drain_sec: eff_drain,
+1901:             effective_bpm,
+1902:             ln_ratio: bm.ln_ratio,
+1903:             is_stamina_trap: bm.is_stamina_trap,
+1904:             in_lazer_library: bm.in_lazer_library,
+1905:             is_new_unplayed,
+
+=== src-tauri\src\pp_push.rs (2119..2196 z 3727) ===
+2119: }
+2120: 
+2121: pub fn pick_weakest_style(profiles: &[SkillProfileRecord]) -> String {
+2122:     let played: Vec<&SkillProfileRecord> = profiles
+2123:         .iter()
+2124:         .filter(|p| {
+2125:             let lower = p.skill_name.to_ascii_lowercase();
+2126:             lower != "sv" && lower != "dump" && !p.is_estimated && p.sample_count > 0 && p.comfort_level > 0.0
+2127:         })
+2128:         .collect();
+2129:     let pool: Vec<&SkillProfileRecord> = if !played.is_empty() {
+2130:         played
+2131:     } else {
+2132:         profiles
+2133:             .iter()
+2134:             .filter(|p| {
+2135:                 let lower = p.skill_name.to_ascii_lowercase();
+2136:                 lower != "sv" && lower != "dump"
+2137:             })
+2138:             .collect()
+2139:     };
+2140:     let mut best: Option<&SkillProfileRecord> = None;
+2141:     for p in pool {
+2142:         match best {
+2143:             None => best = Some(p),
+2144:             Some(cur) if p.comfort_level < cur.comfort_level => best = Some(p),
+2145:             _ => {}
+2146:         }
+2147:     }
+2148:     best.map(|p| p.skill_name.clone())
+2149:         .unwrap_or_else(|| "stream".to_string())
+2150: }
+2151: 
+2152: fn push_allowed_rates(min_rate: i32, max_rate: i32) -> Vec<i32> {
+2153:     let mut out = Vec::new();
+2154:     let mut r = PUSH_RATE_MIN;
+2155:     while r <= PUSH_RATE_MAX {
+2156:         if r >= min_rate && r <= max_rate {
+2157:             out.push(r);
+2158:         }
+2159:         r += PUSH_RATE_STEP;
+2160:     }
+2161:     out
+2162: }
+2163: 
+2164: #[allow(dead_code)]
+2165: pub fn recommend_push_and_rate_adjust(
+2166:     db: &Database,
+2167:     target_style: Option<&str>,
+2168:     only_new_unplayed: bool,
+2169:     limit: usize,
+2170: ) -> Result<PushResult, String> {
+2171:     recommend_push_with_options(db, target_style, only_new_unplayed, None, limit)
+2172: }
+2173: 
+2174: pub fn recommend_push_with_options(
+2175:     db: &Database,
+2176:     target_style: Option<&str>,
+2177:     only_new_unplayed: bool,
+2178:     max_duration_sec: Option<i32>,
+2179:     limit: usize,
+2180: ) -> Result<PushResult, String> {
+2181:     recommend_push_with_mode(db, target_style, only_new_unplayed, max_duration_sec, limit, None)
+2182: }
+2183: 
+2184: pub fn recommend_push_with_mode(
+2185:     db: &Database,
+2186:     target_style: Option<&str>,
+2187:     only_new_unplayed: bool,
+2188:     max_duration_sec: Option<i32>,
+2189:     limit: usize,
+2190:     nomod_only: Option<bool>,
+2191: ) -> Result<PushResult, String> {
+2192:     let total_4k = db.count_beatmaps().unwrap_or(0);
+2193:     let profiles = db
+2194:         .list_skill_profiles()
+2195:         .map_err(|e| format!("Błąd odczytu skill_profile: {e}"))?;
+2196:     let chosen_style = target_style
+
+=== src-tauri\src\pp_push.rs (2106..2166 z 3727) ===
+2106:         only_new_unplayed,
+2107:         status_filter,
+2108:         style_filter,
+2109:         sr_min,
+2110:         sr_max,
+2111:         bpm_min,
+2112:         bpm_max,
+2113:         length_min,
+2114:         eff_len_max,
+2115:         max_ln_percent,
+2116:         limit,
+2117:     )
+2118:     .map_err(|e| format!("Błąd zapytania Odkrywaj: {e}"))
+2119: }
+2120: 
+2121: pub fn pick_weakest_style(profiles: &[SkillProfileRecord]) -> String {
+2122:     let played: Vec<&SkillProfileRecord> = profiles
+2123:         .iter()
+2124:         .filter(|p| {
+2125:             let lower = p.skill_name.to_ascii_lowercase();
+2126:             lower != "sv" && lower != "dump" && !p.is_estimated && p.sample_count > 0 && p.comfort_level > 0.0
+2127:         })
+2128:         .collect();
+2129:     let pool: Vec<&SkillProfileRecord> = if !played.is_empty() {
+2130:         played
+2131:     } else {
+2132:         profiles
+2133:             .iter()
+2134:             .filter(|p| {
+2135:                 let lower = p.skill_name.to_ascii_lowercase();
+2136:                 lower != "sv" && lower != "dump"
+2137:             })
+2138:             .collect()
+2139:     };
+2140:     let mut best: Option<&SkillProfileRecord> = None;
+2141:     for p in pool {
+2142:         match best {
+2143:             None => best = Some(p),
+2144:             Some(cur) if p.comfort_level < cur.comfort_level => best = Some(p),
+2145:             _ => {}
+2146:         }
+2147:     }
+2148:     best.map(|p| p.skill_name.clone())
+2149:         .unwrap_or_else(|| "stream".to_string())
+2150: }
+2151: 
+2152: fn push_allowed_rates(min_rate: i32, max_rate: i32) -> Vec<i32> {
+2153:     let mut out = Vec::new();
+2154:     let mut r = PUSH_RATE_MIN;
+2155:     while r <= PUSH_RATE_MAX {
+2156:         if r >= min_rate && r <= max_rate {
+2157:             out.push(r);
+2158:         }
+2159:         r += PUSH_RATE_STEP;
+2160:     }
+2161:     out
+2162: }
+2163: 
+2164: #[allow(dead_code)]
+2165: pub fn recommend_push_and_rate_adjust(
+2166:     db: &Database,
+
+=== src-tauri\src\pp_push.rs (2184..2244 z 3727) ===
+2184: pub fn recommend_push_with_mode(
+2185:     db: &Database,
+2186:     target_style: Option<&str>,
+2187:     only_new_unplayed: bool,
+2188:     max_duration_sec: Option<i32>,
+2189:     limit: usize,
+2190:     nomod_only: Option<bool>,
+2191: ) -> Result<PushResult, String> {
+2192:     let total_4k = db.count_beatmaps().unwrap_or(0);
+2193:     let profiles = db
+2194:         .list_skill_profiles()
+2195:         .map_err(|e| format!("Błąd odczytu skill_profile: {e}"))?;
+2196:     let chosen_style = target_style
+2197:         .map(|s| s.trim().to_ascii_lowercase())
+2198:         .filter(|s| !s.is_empty() && s != "all")
+2199:         .unwrap_or_else(|| pick_weakest_style(&profiles));
+2200: 
+2201:     if total_4k == 0 {
+2202:         return Ok(PushResult {
+2203:             target_style: chosen_style,
+2204:             items: Vec::new(),
+2205:             needs_scan: true,
+2206:         });
+2207:     }
+2208: 
+2209:     let scores = db
+2210:         .list_player_scores()
+2211:         .map_err(|e| format!("Błąd odczytu player_scores: {e}"))?;
+2212:     let beatmaps = db
+2213:         .list_beatmaps()
+2214:         .map_err(|e| format!("Błąd odczytu beatmaps: {e}"))?;
+2215:     let all_metrics = db
+2216:         .list_all_beatmap_rate_metrics()
+2217:         .map_err(|e| format!("Błąd odczytu beatmap_metrics_by_rate: {e}"))?;
+2218: 
+2219:     let mut metrics_by_map: HashMap<i64, HashMap<i32, BeatmapRateMetricsRecord>> = HashMap::new();
+2220:     let mut flat_metrics: HashMap<(i64, i32), BeatmapRateMetricsRecord> = HashMap::new();
+2221:     for m in all_metrics {
+2222:         flat_metrics.insert((m.beatmap_id, m.rate_pct), m.clone());
+2223:         metrics_by_map
+2224:             .entry(m.beatmap_id)
+2225:             .or_default()
+2226:             .insert(m.rate_pct, m);
+2227:     }
+2228: 
+2229:     let top100_scores: Vec<PlayerScoreRecord> =
+2230:         scores.iter().filter(|s| s.is_top100).cloned().collect();
+2231:     let global_comfort = compute_global_comfort(&top100_scores, &flat_metrics);
+2232:     let top100_acc_305 = compute_top100_median_acc_305(&top100_scores);
+2233:     let mut push_profile_bpms: Vec<f64> = profiles
+2234:         .iter()
+2235:         .filter(|p| !p.is_estimated && p.comfort_bpm > 0.0)
+2236:         .map(|p| p.comfort_bpm)
+2237:         .collect();
+2238:     let push_fallback_bpm = if push_profile_bpms.is_empty() {
+2239:         160.0
+2240:     } else {
+2241:         median_sorted(&mut push_profile_bpms)
+2242:     };
+2243: 
+2244:     let mut scores_by_bmid: HashMap<i64, Vec<&PlayerScoreRecord>> = HashMap::new();
+
+=== PP_FARM_MAX_DELTA_SR ===
+pp_push.rs:19: pub const PP_FARM_MAX_DELTA_SR: f64 = 0.35;
+pp_push.rs:1765: if !has_custom_pp && m.rosu_sr > style_comfort + (if is_records_mode { 1.15 } else { PP_FARM_MAX_DELTA_SR }) {
+
+=== src\App.tsx (3065..3195 z 4139) ===
+3065:             ) : (
+3066:               <div className="cards-grid">
+3067:                 {sortedPpFarmItems.map((item: PpFarmItem) => (
+3068:                   <div key={`${item.beatmap_id}-${item.rate_pct}`} className="map-card">
+3069:                     {item.beatmapset_id > 0 && (
+3070:                       <div className="card-bg">
+3071:                         <img
+3072:                           src={`https://assets.ppy.sh/beatmaps/${item.beatmapset_id}/covers/card@2x.jpg`}
+3073:                           alt=""
+3074:                           loading="lazy"
+3075:                         />
+3076:                         <div className="card-bg-gradient" />
+3077:                       </div>
+3078:                     )}
+3079:                     <div className="card-content">
+3080:                       <div className="card-top-badges">
+3081:                         <div className="badge-row" style={{ gap: 4 }}>
+3082:                           <span className="badge pp" title={lang === "en" ? "Estimated PP at expected accuracy" : "Szacowane PP przy przewidywanym wyniku"}>{item.potential_pp.toFixed(0)} PP</span>
+3083:                           <span className={item.delta_pp >= 0.05 ? "badge done" : "badge"} style={item.delta_pp >= 0.05 ? undefined : { color: "var(--text-dim)" }} title={lang === "en" ? "Estimated gain to your total profile PP" : "Ile realnie doda Ci do łącznego PP na profilu"}>+{item.delta_pp.toFixed(1)} ΔPP</span>
+3084:                           {item.rate_pct !== 100 && (
+3085:                             <span className="badge rate">{item.rate_pct === 150 ? "DT 1.50x" : "HT 0.75x"}</span>
+3086:                           )}
+3087:                           {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}</span> : (playedIdsLoaded ? !hasPassedAtRate(item.beatmap_id, item.rate_pct) : item.is_new_unplayed) && <span className="badge new">{t("newBadge")}</span>}
+3088:                           <span className="badge ln" title={lang === "en" ? "Share of hold (long) notes" : "Udział nut typu hold (przytrzymywanych)"}>LN {Math.round(item.ln_ratio * 100)}%</span>
+3089:                           {(() => {
+3090:                             const dl = (item as PpFarmItem & { dan_label?: string | null }).dan_label;
+3091:                             return dl ? <span className="badge" title={lang === "en" ? "Dan estimate from mania-tracker dan-calc" : "Poziom Dan policzony prawdziwym silnikiem mania-tracker"}>{dl}</span> : null;
+3092:                           })()}
+3093:                           {(item.peer_count ?? 0) >= 2 && (
+3094:                             <span className="badge peers" title={t("peerBadgeTitle")}>
+3095:                               🔥 {item.peer_count} {t("peerBadgePlural")}
+3096:                             </span>
+3097:                           )}
+3098:                         </div>
+3099:                         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+3100:                           <button
+3101:                             type="button"
+3102:                             className="card-dismiss-btn"
+3103:                             style={queueIds.has(item.beatmap_id) ? { color: "var(--accent)" } : undefined}
+3104:                             onClick={() =>
+3105:                               void handleToggleQueue(
+3106:                                 buildQueueCard({
+3107:                                   beatmap_id: item.beatmap_id,
+3108:                                   beatmapset_id: item.beatmapset_id,
+3109:                                   status: item.ranked_status,
+3110:                                   sr: item.rosu_sr,
+3111:                                   bpm: item.effective_bpm,
+3112:                                   drain_sec: item.drain_sec,
+3113:                                   ln_ratio: item.ln_ratio,
+3114:                                   style: item.dominant_style,
+3115:                                   rate_pct: item.rate_pct,
+3116:                                   in_lazer_library: item.in_lazer_library,
+3117:                                   peer_count: item.peer_count ?? 0,
+3118:                                   meta: item.meta,
+3119:                                 })
+3120:                               )
+3121:                             }
+3122:                             title={queueIds.has(item.beatmap_id) ? (lang === "en" ? "Remove from queue" : "Usuń z kolejki") : (lang === "en" ? "Add to queue" : "Dodaj do kolejki")}
+3123:                           >
+3124:                             <Bookmark size={13} fill={queueIds.has(item.beatmap_id) ? "currentColor" : "none"} />
+3125:                           </button>
+3126:                           <button
+3127:                             type="button"
+3128:                             className="card-dismiss-btn"
+3129:                             onClick={() => void handleDismissBeatmap(item.beatmap_id)}
+3130:                             title={t("hideMapBtn")}
+3131:                             aria-label={t("hideMapBtn")}
+3132:                           >
+3133:                             ✕
+3134:                           </button>
+3135:                         </div>
+3136:                       </div>
+3137:                       <div>
+3138:                         <div className="card-title">{item.meta?.title || `Beatmap #${item.beatmap_id}`}</div>
+3139:                         <div className="card-subtitle">
+3140:                           {item.meta?.artist || "Ranked PP"} · [{item.meta?.version || "4K"}]
+3141:                         </div>
+3142:                       </div>
+3143:                       <div className="card-stats-line">
+3144:                         <span>★ {item.rosu_sr.toFixed(2)}</span>
+3145:                         <span className="stat-dot">•</span>
+3146:                         <span>{Math.round(item.effective_bpm)} BPM</span>
+3147:                         <span className="stat-dot">•</span>
+3148:                         <span>Exp. {item.expected_acc.toFixed(1)}%</span>
+3149:                         <span className="stat-dot">•</span>
+3150:                         <span style={{ color: "var(--accent)" }}>
+3151:                           {item.dominant_style.toUpperCase()}
+3152:                           {item.is_stamina_trap && (
+3153:                             <span className="badge push" style={{ marginLeft: 6 }}>Stamina</span>
+3154:                           )}
+3155:                         </span>
+3156:                       </div>
+3157:                       <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
+3158:                       <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
+3159:                       <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
+3160:                         <button type="button" className="btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setSimilarTargetId(item.beatmap_id)}>{lang === "en" ? "Similar" : "Podobne"}</button>
+3161:                         {retriedIds.has(item.beatmap_id) && <button type="button" className="btn-secondary" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setCompareTargetId(item.beatmap_id)}>{lang === "en" ? "Before \u2192 Now" : "Przed \u2192 Teraz"}</button>}
+3162:                       </div>
+3163:                       <div className="card-actions">
+3164:                         <button
+3165:                           type="button"
+3166:                           className="btn-primary"
+3167:                           disabled={Boolean(openingMapIds[item.beatmap_id])}
+3168:                           onClick={() => void handleOpenBeatmap(item.beatmap_id, item.meta?.title)}
+3169:                         >
+3170:                           {openingMapIds[item.beatmap_id] ? (
+3171:                             <Loader2 size={15} style={{ animation: "spin 1s linear infinite" }} />
+3172:                           ) : (
+3173:                             <ExternalLink size={15} />
+3174:                           )}
+3175:                           {openingMapIds[item.beatmap_id] ? t("downloadingBtn") : t("openInOsuBtn")}
+3176:                         </button>
+3177:                       </div>
+3178:                     </div>
+3179:                   </div>
+3180:                 ))}
+3181:               </div>
+3182:             )
+3183:           ) : pushVisibleItems.length === 0 ? (
+3184:             <div className="empty-state">
+3185:               <p>{t("pushEmptyText")}</p>
+3186:               <button type="button" className="btn-secondary" onClick={() => void handleDeepSearch()}>
+3187:                 <Search size={14} />
+3188:                 {t("deepSearchBtn")}
+3189:               </button>
+3190:             </div>
+3191:           ) : (
+3192:             <div className="cards-grid">
+3193:               {pushVisibleItems.map((item) => (
+3194:                 <div key={`${item.beatmap_id}-${item.rate_pct}`} className="map-card">
+3195:                   {item.beatmapset_id > 0 && (
+
+=== HITY pushSubTab === push w App.tsx ===
+App.tsx:716: nomodOnlyArg: boolean = pushSubTab === "push"
+
+=== NIE ZNALEZIONO 'pushSubTab === "push"' w src\App.tsx ===
+=== src-tauri\src\lib.rs (855..977 z 1679) ===
+ 855: 
+ 856: #[tauri::command]
+ 857: async fn get_session_and_streak_stats(
+ 858:     state: State<'_, AppState>,
+ 859: ) -> Result<SessionAndStreakStats, String> {
+ 860:     let mut scores = state
+ 861:         .db
+ 862:         .list_player_scores()
+ 863:         .map_err(|e| format!("Blad odczytu player_scores: {e}"))?;
+ 864:     scores.sort_by(|a, b| b.played_at.cmp(&a.played_at).then(b.score_id.cmp(&a.score_id)));
+ 865: 
+ 866:     let today = chrono::Local::now().date_naive();
+ 867:     let today_date = today.format("%Y-%m-%d").to_string();
+ 868:     let mut week_start = today;
+ 869:     for _ in 0..7 {
+ 870:         if let Some(prev) = week_start.pred_opt() { week_start = prev; }
+ 871:     }
+ 872: 
+ 873:     let mut day_map: std::collections::HashMap<String, (usize, usize, f64)> = std::collections::HashMap::new();
+ 874:     let mut active_date_set: std::collections::HashSet<chrono::NaiveDate> = std::collections::HashSet::new();
+ 875: 
+ 876:     let mut today_scores = Vec::new();
+ 877:     let mut week_acc_sum = 0.0_f64;
+ 878:     let mut week_acc_cnt = 0usize;
+ 879: 
+ 880:     for s in &scores {
+ 881:         if s.played_at <= 0 { continue; }
+ 882:         let Some(dt) = chrono::TimeZone::timestamp_opt(&chrono::Local, s.played_at, 0).single() else {
+ 883:             continue;
+ 884:         };
+ 885:         let d = dt.date_naive();
+ 886:         let key = d.format("%Y-%m-%d").to_string();
+ 887:         let entry = day_map.entry(key).or_insert((0, 0, 0.0));
+ 888:         entry.1 += 1;
+ 889:         if s.passed {
+ 890:             entry.0 += 1;
+ 891:             if s.acc_305 > 0.0 {
+ 892:                 entry.2 += s.acc_305;
+ 893:             }
+ 894:             active_date_set.insert(d);
+ 895:         }
+ 896:         if d == today {
+ 897:             today_scores.push(s);
+ 898:         } else if d >= week_start && d < today && s.passed && s.acc_305 > 0.0 {
+ 899:             week_acc_sum += s.acc_305;
+ 900:             week_acc_cnt += 1;
+ 901:         }
+ 902:     }
+ 903: 
+ 904:     let today_total_plays = today_scores.len();
+ 905:     let today_passed_vec: Vec<_> = today_scores.iter().filter(|s| s.passed).copied().collect();
+ 906:     let today_passed_plays = today_passed_vec.len();
+ 907:     let today_fails = today_total_plays.saturating_sub(today_passed_plays);
+ 908: 
+ 909:     let mut t_acc_sum = 0.0_f64;
+ 910:     let mut t_acc_cnt = 0usize;
+ 911:     let mut t_320 = 0_i64;
+ 912:     let mut t_300 = 0_i64;
+ 913:     for s in &today_passed_vec {
+ 914:         if s.acc_305 > 0.0 {
+ 915:             t_acc_sum += s.acc_305;
+ 916:             t_acc_cnt += 1;
+ 917:         }
+ 918:         t_320 += s.n320;
+ 919:         t_300 += s.n300;
+ 920:     }
+ 921:     let today_avg_acc = if t_acc_cnt > 0 { t_acc_sum / t_acc_cnt as f64 } else { 0.0 };
+ 922:     let today_ma_ratio = if t_300 > 0 { t_320 as f64 / t_300 as f64 } else { 0.0 };
+ 923:     let week_avg_acc = if week_acc_cnt > 0 { week_acc_sum / week_acc_cnt as f64 } else { 0.0 };
+ 924:     let acc_delta_vs_week = if t_acc_cnt > 0 && week_avg_acc > 0.0 {
+ 925:         today_avg_acc - week_avg_acc
+ 926:     } else {
+ 927:         0.0
+ 928:     };
+ 929: 
+ 930:     let mut fatigue_warning = false;
+ 931:     let mut fatigue_reason = String::new();
+ 932:     if today_total_plays >= 5 {
+ 933:         let last4_fails = today_scores.iter().take(4).filter(|s| !s.passed).count();
+ 934:         if last4_fails >= 3 {
+ 935:             fatigue_warning = true;
+ 936:             fatigue_reason = "fails".to_string();
+ 937:         } else if today_passed_vec.len() >= 3 {
+ 938:             let valid_passed: Vec<f64> = today_passed_vec
+ 939:                 .iter()
+ 940:                 .filter(|s| s.acc_305 > 0.0)
+ 941:                 .map(|s| s.acc_305)
+ 942:                 .collect();
+ 943:             if valid_passed.len() >= 3 {
+ 944:                 let recent3 = (valid_passed[0] + valid_passed[1] + valid_passed[2]) / 3.0;
+ 945:                 if valid_passed.len() >= 5 {
+ 946:                     let earlier = &valid_passed[3..];
+ 947:                     let earlier_avg = earlier.iter().sum::<f64>() / earlier.len() as f64;
+ 948:                     if recent3 + 1.8 <= earlier_avg {
+ 949:                         fatigue_warning = true;
+ 950:                         fatigue_reason = "drop_today".to_string();
+ 951:                     }
+ 952:                 }
+ 953:                 if !fatigue_warning && week_avg_acc > 0.0 && recent3 + 2.2 <= week_avg_acc {
+ 954:                     fatigue_warning = true;
+ 955:                     fatigue_reason = "drop_week".to_string();
+ 956:                 }
+ 957:             }
+ 958:         }
+ 959:     }
+ 960: 
+ 961:     let mut active_dates: Vec<chrono::NaiveDate> = active_date_set.iter().copied().collect();
+ 962:     active_dates.sort();
+ 963:     let total_active_days = active_dates.len();
+ 964:     let mut best_streak_days = 0usize;
+ 965:     let mut run_len = 0usize;
+ 966:     let mut prev_d: Option<chrono::NaiveDate> = None;
+ 967:     for d in &active_dates {
+ 968:         if prev_d.is_some_and(|p| p.succ_opt() == Some(*d)) {
+ 969:             run_len += 1;
+ 970:         } else {
+ 971:             run_len = 1;
+ 972:         }
+ 973:         if run_len > best_streak_days {
+ 974:             best_streak_days = run_len;
+ 975:         }
+ 976:         prev_d = Some(*d);
+ 977:     }
+
+=== HITY today_passed_plays ===
+src-tauri\src\lib.rs:73: pub today_passed_plays: usize,
+src-tauri\src\lib.rs:906: let today_passed_plays = today_passed_vec.len();
+src-tauri\src\lib.rs:907: let today_fails = today_total_plays.saturating_sub(today_passed_plays);
+src-tauri\src\lib.rs:1015: today_passed_plays,
+
+=== src-tauri\src\lib.rs (876..951 z 1679) ===
+ 876:     let mut today_scores = Vec::new();
+ 877:     let mut week_acc_sum = 0.0_f64;
+ 878:     let mut week_acc_cnt = 0usize;
+ 879: 
+ 880:     for s in &scores {
+ 881:         if s.played_at <= 0 { continue; }
+ 882:         let Some(dt) = chrono::TimeZone::timestamp_opt(&chrono::Local, s.played_at, 0).single() else {
+ 883:             continue;
+ 884:         };
+ 885:         let d = dt.date_naive();
+ 886:         let key = d.format("%Y-%m-%d").to_string();
+ 887:         let entry = day_map.entry(key).or_insert((0, 0, 0.0));
+ 888:         entry.1 += 1;
+ 889:         if s.passed {
+ 890:             entry.0 += 1;
+ 891:             if s.acc_305 > 0.0 {
+ 892:                 entry.2 += s.acc_305;
+ 893:             }
+ 894:             active_date_set.insert(d);
+ 895:         }
+ 896:         if d == today {
+ 897:             today_scores.push(s);
+ 898:         } else if d >= week_start && d < today && s.passed && s.acc_305 > 0.0 {
+ 899:             week_acc_sum += s.acc_305;
+ 900:             week_acc_cnt += 1;
+ 901:         }
+ 902:     }
+ 903: 
+ 904:     let today_total_plays = today_scores.len();
+ 905:     let today_passed_vec: Vec<_> = today_scores.iter().filter(|s| s.passed).copied().collect();
+ 906:     let today_passed_plays = today_passed_vec.len();
+ 907:     let today_fails = today_total_plays.saturating_sub(today_passed_plays);
+ 908: 
+ 909:     let mut t_acc_sum = 0.0_f64;
+ 910:     let mut t_acc_cnt = 0usize;
+ 911:     let mut t_320 = 0_i64;
+ 912:     let mut t_300 = 0_i64;
+ 913:     for s in &today_passed_vec {
+ 914:         if s.acc_305 > 0.0 {
+ 915:             t_acc_sum += s.acc_305;
+ 916:             t_acc_cnt += 1;
+ 917:         }
+ 918:         t_320 += s.n320;
+ 919:         t_300 += s.n300;
+ 920:     }
+ 921:     let today_avg_acc = if t_acc_cnt > 0 { t_acc_sum / t_acc_cnt as f64 } else { 0.0 };
+ 922:     let today_ma_ratio = if t_300 > 0 { t_320 as f64 / t_300 as f64 } else { 0.0 };
+ 923:     let week_avg_acc = if week_acc_cnt > 0 { week_acc_sum / week_acc_cnt as f64 } else { 0.0 };
+ 924:     let acc_delta_vs_week = if t_acc_cnt > 0 && week_avg_acc > 0.0 {
+ 925:         today_avg_acc - week_avg_acc
+ 926:     } else {
+ 927:         0.0
+ 928:     };
+ 929: 
+ 930:     let mut fatigue_warning = false;
+ 931:     let mut fatigue_reason = String::new();
+ 932:     if today_total_plays >= 5 {
+ 933:         let last4_fails = today_scores.iter().take(4).filter(|s| !s.passed).count();
+ 934:         if last4_fails >= 3 {
+ 935:             fatigue_warning = true;
+ 936:             fatigue_reason = "fails".to_string();
+ 937:         } else if today_passed_vec.len() >= 3 {
+ 938:             let valid_passed: Vec<f64> = today_passed_vec
+ 939:                 .iter()
+ 940:                 .filter(|s| s.acc_305 > 0.0)
+ 941:                 .map(|s| s.acc_305)
+ 942:                 .collect();
+ 943:             if valid_passed.len() >= 3 {
+ 944:                 let recent3 = (valid_passed[0] + valid_passed[1] + valid_passed[2]) / 3.0;
+ 945:                 if valid_passed.len() >= 5 {
+ 946:                     let earlier = &valid_passed[3..];
+ 947:                     let earlier_avg = earlier.iter().sum::<f64>() / earlier.len() as f64;
+ 948:                     if recent3 + 1.8 <= earlier_avg {
+ 949:                         fatigue_warning = true;
+ 950:                         fatigue_reason = "drop_today".to_string();
+ 951:                     }
+
+=== src-tauri\src\lib.rs (877..952 z 1679) ===
+ 877:     let mut week_acc_sum = 0.0_f64;
+ 878:     let mut week_acc_cnt = 0usize;
+ 879: 
+ 880:     for s in &scores {
+ 881:         if s.played_at <= 0 { continue; }
+ 882:         let Some(dt) = chrono::TimeZone::timestamp_opt(&chrono::Local, s.played_at, 0).single() else {
+ 883:             continue;
+ 884:         };
+ 885:         let d = dt.date_naive();
+ 886:         let key = d.format("%Y-%m-%d").to_string();
+ 887:         let entry = day_map.entry(key).or_insert((0, 0, 0.0));
+ 888:         entry.1 += 1;
+ 889:         if s.passed {
+ 890:             entry.0 += 1;
+ 891:             if s.acc_305 > 0.0 {
+ 892:                 entry.2 += s.acc_305;
+ 893:             }
+ 894:             active_date_set.insert(d);
+ 895:         }
+ 896:         if d == today {
+ 897:             today_scores.push(s);
+ 898:         } else if d >= week_start && d < today && s.passed && s.acc_305 > 0.0 {
+ 899:             week_acc_sum += s.acc_305;
+ 900:             week_acc_cnt += 1;
+ 901:         }
+ 902:     }
+ 903: 
+ 904:     let today_total_plays = today_scores.len();
+ 905:     let today_passed_vec: Vec<_> = today_scores.iter().filter(|s| s.passed).copied().collect();
+ 906:     let today_passed_plays = today_passed_vec.len();
+ 907:     let today_fails = today_total_plays.saturating_sub(today_passed_plays);
+ 908: 
+ 909:     let mut t_acc_sum = 0.0_f64;
+ 910:     let mut t_acc_cnt = 0usize;
+ 911:     let mut t_320 = 0_i64;
+ 912:     let mut t_300 = 0_i64;
+ 913:     for s in &today_passed_vec {
+ 914:         if s.acc_305 > 0.0 {
+ 915:             t_acc_sum += s.acc_305;
+ 916:             t_acc_cnt += 1;
+ 917:         }
+ 918:         t_320 += s.n320;
+ 919:         t_300 += s.n300;
+ 920:     }
+ 921:     let today_avg_acc = if t_acc_cnt > 0 { t_acc_sum / t_acc_cnt as f64 } else { 0.0 };
+ 922:     let today_ma_ratio = if t_300 > 0 { t_320 as f64 / t_300 as f64 } else { 0.0 };
+ 923:     let week_avg_acc = if week_acc_cnt > 0 { week_acc_sum / week_acc_cnt as f64 } else { 0.0 };
+ 924:     let acc_delta_vs_week = if t_acc_cnt > 0 && week_avg_acc > 0.0 {
+ 925:         today_avg_acc - week_avg_acc
+ 926:     } else {
+ 927:         0.0
+ 928:     };
+ 929: 
+ 930:     let mut fatigue_warning = false;
+ 931:     let mut fatigue_reason = String::new();
+ 932:     if today_total_plays >= 5 {
+ 933:         let last4_fails = today_scores.iter().take(4).filter(|s| !s.passed).count();
+ 934:         if last4_fails >= 3 {
+ 935:             fatigue_warning = true;
+ 936:             fatigue_reason = "fails".to_string();
+ 937:         } else if today_passed_vec.len() >= 3 {
+ 938:             let valid_passed: Vec<f64> = today_passed_vec
+ 939:                 .iter()
+ 940:                 .filter(|s| s.acc_305 > 0.0)
+ 941:                 .map(|s| s.acc_305)
+ 942:                 .collect();
+ 943:             if valid_passed.len() >= 3 {
+ 944:                 let recent3 = (valid_passed[0] + valid_passed[1] + valid_passed[2]) / 3.0;
+ 945:                 if valid_passed.len() >= 5 {
+ 946:                     let earlier = &valid_passed[3..];
+ 947:                     let earlier_avg = earlier.iter().sum::<f64>() / earlier.len() as f64;
+ 948:                     if recent3 + 1.8 <= earlier_avg {
+ 949:                         fatigue_warning = true;
+ 950:                         fatigue_reason = "drop_today".to_string();
+ 951:                     }
+ 952:                 }
+

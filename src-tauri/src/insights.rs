@@ -40,6 +40,8 @@ pub struct WeeklyProgressPoint {
     pub skills: HashMap<String, WeeklySkillMetric>,
 }
 
+fn default_rate_pct_100() -> i32 { 100 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapRetrySummary {
     pub beatmap_id: i64,
@@ -53,6 +55,10 @@ pub struct MapRetrySummary {
     pub first_acc: f64,
     pub best_acc: f64,
     pub latest_acc: f64,
+    #[serde(default = "default_rate_pct_100")]
+    pub first_rate_pct: i32,
+    #[serde(default = "default_rate_pct_100")]
+    pub latest_rate_pct: i32,
     pub acc_delta: f64,
     pub first_misses: i64,
     pub latest_misses: i64,
@@ -303,7 +309,7 @@ pub fn build_progress_report_from_data(
         let (set_id, title, artist, version) = meta_map.get(&bmid).cloned().unwrap_or_else(|| (0, format!("Beatmap #{bmid}"), String::new(), "4K".to_string()));
         let rosu_sr = metrics_map.get(&(bmid, latest.rate_pct)).or_else(|| metrics_map.get(&(bmid, 100))).map(|m| m.rosu_sr).unwrap_or(0.0);
         let style = style_map.get(&bmid).cloned().unwrap_or_else(|| "hybrid".to_string());
-        retry_summaries.push(MapRetrySummary { beatmap_id: bmid, beatmapset_id: set_id, title, artist, version, style, rosu_sr, attempts_count: list.len(), first_acc: first.acc_305, best_acc, latest_acc: latest.acc_305, acc_delta: latest.acc_305 - first.acc_305, first_misses: first.n_miss, latest_misses: latest.n_miss, best_pp, latest_played_at: latest.played_at });
+        retry_summaries.push(MapRetrySummary { beatmap_id: bmid, beatmapset_id: set_id, title, artist, version, style, rosu_sr, attempts_count: list.len(), first_acc: first.acc_305, best_acc, latest_acc: latest.acc_305, first_rate_pct: first.rate_pct, latest_rate_pct: latest.rate_pct, acc_delta: latest.acc_305 - first.acc_305, first_misses: first.n_miss, latest_misses: latest.n_miss, best_pp, latest_played_at: latest.played_at });
     }
     retry_summaries.sort_by(|a, b| b.latest_played_at.cmp(&a.latest_played_at));
     let total_maps_with_retries = retry_summaries.len();
@@ -404,6 +410,7 @@ pub fn find_similar_maps(db: &Database, beatmap_id: i64, limit: usize) -> Result
     let mut dan100_map: HashMap<i64, DanEstimateRecord> = HashMap::new();
     if let Ok(all_d) = db.list_all_dan_estimates() { for r in all_d { if r.rate_pct == 100 { dan100_map.insert(r.beatmap_id, r); } } }
     let played_ids: HashSet<i64> = db.list_player_scores().unwrap_or_default().into_iter().map(|s| s.beatmap_id).collect();
+    let bm_by_id: HashMap<i64, _> = db.list_beatmaps().unwrap_or_default().into_iter().map(|b| (b.beatmap_id, b)).collect();
     let Some(target) = all_meta.iter().find(|m| m.beatmap_id == beatmap_id) else {
         return Err("Ta mapa nie ma jeszcze metadanych do porownania.".to_string());
     };
@@ -412,6 +419,7 @@ pub fn find_similar_maps(db: &Database, beatmap_id: i64, limit: usize) -> Result
     let mut scored: Vec<(f64, &CachedMapAnalysis, f64, Option<String>)> = Vec::new();
     for cand in &all_meta {
         if cand.beatmap_id == beatmap_id || cand.beatmapset_id == target.beatmapset_id || cand.title.trim().is_empty() || cand.title.to_ascii_lowercase().contains("vibro") { continue; }
+        if bm_by_id.get(&cand.beatmap_id).is_some_and(|b| b.is_vibro_base || b.key_count != 4) { continue; }
         let c_sr = sr100_map.get(&cand.beatmap_id).copied().unwrap_or(cand.star_rating);
         let c_dan_full = dan100_map.get(&cand.beatmap_id).map(|d| resolve_dan_val(d, cand.ln_percent / 100.0));
         let c_dan = c_dan_full.as_ref().map(|(v, l, _)| (*v, *l));
@@ -428,7 +436,7 @@ pub fn find_similar_maps(db: &Database, beatmap_id: i64, limit: usize) -> Result
         rosu_sr: c_sr, dan_label, bpm: c.bpm, ln_percent: c.ln_percent, style_label: c.style_label.clone(),
         status: c.status.clone(), title: c.title.clone(), artist: c.artist.clone(), version: c.version.clone(),
         creator: c.creator.clone(), total_length: c.total_length, already_played: played_ids.contains(&c.beatmap_id),
-        in_lazer_library: db.get_beatmap(c.beatmap_id).ok().flatten().map(|b| b.in_lazer_library).unwrap_or(false),
+        in_lazer_library: bm_by_id.get(&c.beatmap_id).map(|b| b.in_lazer_library).unwrap_or(false),
     }).collect())
 }
 fn load_weekly_cache(path: &Path) -> Option<WeeklyNewResponse> {
@@ -488,7 +496,7 @@ pub async fn sync_weekly_new_maps(
         metrics_map.insert((m.beatmap_id, m.rate_pct), m);
     }
     let comfort = compute_global_comfort(&top100_scores, &metrics_map);
-    let comfort_sr = if comfort > 0.0 { comfort } else { 4.5 };
+    let comfort_sr = if comfort > 0.0 { comfort } else { 2.8 };
     let sr_min = (comfort_sr - 1.25).max(1.5);
     let sr_max = (comfort_sr + 1.15).min(10.0);
 
@@ -536,7 +544,7 @@ pub async fn sync_weekly_new_maps(
         .iter()
         .filter(|(_, ts)| *ts >= cutoff_ts)
         .collect();
-    if matching_sets.len() < 4 && cutoff_days < 14 {
+    if matching_sets.is_empty() && cutoff_days < 14 {
         cutoff_days = 14;
         cutoff_ts = now_utc - cutoff_days * 86_400;
         matching_sets = fetched_sets

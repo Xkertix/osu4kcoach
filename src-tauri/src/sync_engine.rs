@@ -364,6 +364,18 @@ pub fn scan_lazer_library_cancellable(
     let mut indexed_4k = 0usize;
     let mut skipped_cached = 0usize;
     let now_utc = chrono::Utc::now().timestamp();
+    let mut known_lazer_ids: HashSet<i64> = HashSet::new();
+    let mut known_lazer_paths: HashSet<String> = HashSet::new();
+    if let Ok(all_bms) = db.list_beatmaps() {
+        for bm in all_bms {
+            if bm.in_lazer_library {
+                known_lazer_ids.insert(bm.beatmap_id);
+                if !bm.osu_file_path.is_empty() {
+                    known_lazer_paths.insert(bm.osu_file_path);
+                }
+            }
+        }
+    }
 
     while let Some((dir, depth)) = stack.pop() {
         if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
@@ -415,6 +427,12 @@ pub fn scan_lazer_library_cancellable(
 
             osu_files_seen += 1;
 
+            let path_str = path.to_string_lossy().to_string();
+            if known_lazer_paths.contains(&path_str) {
+                skipped_cached += 1;
+                continue;
+            }
+
             // Fast-path check if filename is a 64-char sha256 already cached in library
             if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
                 if fname.len() == 64 && fname.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -423,6 +441,7 @@ pub fn scan_lazer_library_cancellable(
                             && !existing.osu_file_path.is_empty()
                             && db.has_beatmap_with_metrics(existing.beatmap_id, 100).unwrap_or(false)
                         {
+                            known_lazer_paths.insert(path_str);
                             skipped_cached += 1;
                             continue;
                         }
@@ -433,10 +452,22 @@ pub fn scan_lazer_library_cancellable(
             let Ok(bytes) = fs::read(&path) else {
                 continue;
             };
+            let file_sha = sha256_hex(&bytes);
+            if let Ok(Some(existing)) = db.get_beatmap_by_sha256(&file_sha) {
+                if existing.in_lazer_library && !existing.osu_file_path.is_empty() {
+                    known_lazer_paths.insert(path_str);
+                    skipped_cached += 1;
+                    continue;
+                }
+            }
             let content = String::from_utf8_lossy(&bytes);
-            let path_str = path.to_string_lossy().to_string();
-            if index_local_osu_content(db, &content, &path_str, "", true, now_utc).is_ok() {
-                indexed_4k += 1;
+            if let Ok((bm_rec, _)) = index_local_osu_content(db, &content, &path_str, "", true, now_utc) {
+                if known_lazer_ids.insert(bm_rec.beatmap_id) {
+                    indexed_4k += 1;
+                } else {
+                    skipped_cached += 1;
+                }
+                known_lazer_paths.insert(path_str);
             }
         }
     }
@@ -1529,7 +1560,10 @@ pub async fn open_beatmap_in_lazer(
     }
 
     if let Some(ref bm) = bm_opt {
-        if !bm.in_lazer_library && bm.beatmapset_id > 0 {
+        let already_in_lazer = bm.in_lazer_library
+            || (bm.beatmapset_id > 0
+                && db.has_beatmapset_in_lazer(bm.beatmapset_id).unwrap_or(false));
+        if !already_in_lazer && bm.beatmapset_id > 0 {
             for cache_dir in [osz_cache_dir, lucky_cache_dir] {
                 let osz_candidate = cache_dir.join(format!("{}.osz", bm.beatmapset_id));
                 if osz_candidate.is_file() {
@@ -1540,6 +1574,7 @@ pub async fn open_beatmap_in_lazer(
                         if canon_osz.starts_with(&canon_dir) && canon_osz.is_file() {
                             if is_valid_zip_file(&canon_osz) {
                                 if open_local_path_windows(app, &canon_osz, false).is_ok() {
+                                    let _ = db.mark_beatmapset_in_lazer(bm.beatmapset_id, beatmap_id);
                                     spawn_delayed_diff_jump(app, beatmap_id);
                                     return Ok(());
                                 }
@@ -1551,23 +1586,36 @@ pub async fn open_beatmap_in_lazer(
                 }
             }
 
-            if let Ok(osz_bytes) = api.download_osz_cascade(bm.beatmapset_id).await {
-                if fs::create_dir_all(osz_cache_dir).is_ok() {
-                    let dest_osz = osz_cache_dir.join(format!("{}.osz", bm.beatmapset_id));
-                    if fs::write(&dest_osz, &osz_bytes).is_ok() {
-                        if let (Ok(canon_dir), Ok(canon_osz)) = (
-                            fs::canonicalize(osz_cache_dir),
-                            fs::canonicalize(&dest_osz),
-                        ) {
-                            if canon_osz.starts_with(&canon_dir)
-                                && canon_osz.is_file()
-                                && is_valid_zip_file(&canon_osz)
-                                && open_local_path_windows(app, &canon_osz, false).is_ok()
-                            {
-                                spawn_delayed_diff_jump(app, beatmap_id);
-                                return Ok(());
+            let _ = db.clear_failed_download(bm.beatmapset_id);
+            match api.download_osz_cascade(bm.beatmapset_id).await {
+                Ok(osz_bytes) => {
+                    let _ = fs::remove_file(osz_cache_dir.join("last_download_error.txt"));
+                    if fs::create_dir_all(osz_cache_dir).is_ok() {
+                        let dest_osz = osz_cache_dir.join(format!("{}.osz", bm.beatmapset_id));
+                        if fs::write(&dest_osz, &osz_bytes).is_ok() {
+                            if let (Ok(canon_dir), Ok(canon_osz)) = (
+                                fs::canonicalize(osz_cache_dir),
+                                fs::canonicalize(&dest_osz),
+                            ) {
+                                if canon_osz.starts_with(&canon_dir)
+                                    && canon_osz.is_file()
+                                    && is_valid_zip_file(&canon_osz)
+                                    && open_local_path_windows(app, &canon_osz, false).is_ok()
+                                {
+                                    let _ = db.mark_beatmapset_in_lazer(bm.beatmapset_id, beatmap_id);
+                                    spawn_delayed_diff_jump(app, beatmap_id);
+                                    return Ok(());
+                                }
                             }
                         }
+                    }
+                }
+                Err(err) => {
+                    if fs::create_dir_all(osz_cache_dir).is_ok() {
+                        let _ = fs::write(
+                            osz_cache_dir.join("last_download_error.txt"),
+                            format!("beatmapset_id={} beatmap_id={}\n{}\n", bm.beatmapset_id, beatmap_id, err),
+                        );
                     }
                 }
             }

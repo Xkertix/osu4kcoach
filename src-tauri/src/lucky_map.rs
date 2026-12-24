@@ -286,6 +286,9 @@ pub fn draw_lucky_run(
                 if m.rosu_sr < lo || m.rosu_sr > hi {
                     return false;
                 }
+            } else if m.rosu_sr < 1.0 || m.rosu_sr > 3.2 {
+                // Safe beginner ceiling when player has no calibrated Top 100 comfort yet
+                return false;
             }
             true
         })
@@ -494,6 +497,7 @@ pub async fn check_lucky_run_live(
     let recent_scores = api
         .fetch_user_recent_scores(user_id, LUCKY_RECENT_FETCH_LIMIT)
         .await?;
+    let _ = crate::persist_recent_scores(db, &recent_scores);
     let outcome = evaluate_lucky_attempts(&mut run, &recent_scores, now_utc);
 
     {
@@ -798,7 +802,7 @@ mod tests {
             beatmap_id: 501,
             rate_pct: 100,
             is_ranked_rate: true,
-            rosu_sr: 4.5,
+            rosu_sr: 2.8,
             rosu_pp_92: 180.0,
             rosu_pp_94: 200.0,
             rosu_pp_95: 220.0,

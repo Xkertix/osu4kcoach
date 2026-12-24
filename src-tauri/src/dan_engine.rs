@@ -125,3 +125,279 @@ pub fn get_or_compute_dan(
     }
     Some(rec)
 }
+#[derive(Debug, Clone, Copy, Default)]
+struct MsdScores {
+    stream: f64,
+    js: f64,
+    hs: f64,
+    sj: f64,
+    cj: f64,
+    tech: f64,
+}
+
+impl MsdScores {
+    fn best_non_jack(&self) -> f64 {
+        self.stream.max(self.js).max(self.hs).max(self.tech)
+    }
+
+    fn is_clear_hs(&self) -> bool {
+        self.hs >= 12.0
+            && self.hs > self.sj + 2.0
+            && self.hs > self.cj + 1.0
+            && self.hs >= self.js - 0.15
+            && self.hs >= self.stream + 0.5
+            && self.hs >= self.tech - 0.5
+    }
+
+    fn top_non_jack(&self) -> &'static str {
+        if self.is_clear_hs() {
+            "hs"
+        } else if self.js >= self.tech && self.js >= self.stream {
+            "js"
+        } else if self.tech >= self.stream {
+            "tech"
+        } else {
+            "stream"
+        }
+    }
+}
+
+fn parse_msd_scores(msd_json: &str) -> Option<MsdScores> {
+    if msd_json.trim().is_empty() || msd_json.trim() == "[]" {
+        return None;
+    }
+    let pairs: Vec<(String, f64)> = serde_json::from_str(msd_json).ok()?;
+    let mut m = MsdScores::default();
+    let mut any = false;
+    for (k, v) in pairs {
+        if !v.is_finite() || v <= 0.0 {
+            continue;
+        }
+        match k.as_str() {
+            "Stream" => { m.stream = v; any = true; }
+            "Jumpstream" => { m.js = v; any = true; }
+            "Handstream" => { m.hs = v; any = true; }
+            "JackSpeed" => { m.sj = v; any = true; }
+            "Chordjack" => { m.cj = v; any = true; }
+            "Technical" => { m.tech = v; any = true; }
+            _ => {}
+        }
+    }
+    if any { Some(m) } else { None }
+}
+
+pub fn resolve_display_style(
+    bm_style: &str,
+    ln_ratio: f64,
+    dan_opt: Option<&DanEstimateRecord>,
+    preserve_ln_tile: bool,
+) -> String {
+    let raw_bm = bm_style.trim().to_ascii_lowercase();
+    let fallback_bm = || -> String {
+        if raw_bm.is_empty() {
+            "stream".to_string()
+        } else {
+            raw_bm.clone()
+        }
+    };
+    if ln_ratio >= 0.45 {
+        if preserve_ln_tile {
+            if let Some(d) = dan_opt {
+                let t = d.primary_tile.trim().to_ascii_lowercase();
+                if t.starts_with("ln") {
+                    return t;
+                }
+            }
+        }
+        return "ln".to_string();
+    }
+    let Some(d) = dan_opt else {
+        return fallback_bm();
+    };
+    let tile = d.primary_tile.trim().to_ascii_lowercase();
+    if d.family == "ln" {
+        if preserve_ln_tile && tile.starts_with("ln") {
+            return tile;
+        }
+        return "ln".to_string();
+    }
+    if raw_bm == "sv" {
+        return "sv".to_string();
+    }
+    let msd = parse_msd_scores(&d.msd_json);
+
+    // Fix false-positive "speedjack" (caused by legacy unscaled 140ms threshold in osu_parser)
+    if raw_bm == "speedjack" {
+        if let Some(m) = msd {
+            let best_nj = m.best_non_jack();
+            if m.sj >= m.cj - 0.3 && m.sj >= best_nj - 2.0 {
+                return "speedjack".to_string();
+            } else if m.cj >= best_nj - 1.5 && m.cj >= m.sj {
+                return "cj".to_string();
+            } else {
+                return m.top_non_jack().to_string();
+            }
+        }
+        return "speedjack".to_string();
+    }
+
+    // Replace generic dan-calc "jack" tile with specific "cj" / "speedjack" (or true non-jack style)
+    if tile == "jack" {
+        if let Some(m) = msd {
+            let best_nj = m.best_non_jack();
+            if raw_bm == "hs" && m.hs >= m.cj.max(m.sj) {
+                return "hs".to_string();
+            } else if m.cj.max(m.sj) < best_nj - 4.5 {
+                if !raw_bm.is_empty() && raw_bm != "jack" && raw_bm != "speedjack" {
+                    return raw_bm;
+                }
+                return m.top_non_jack().to_string();
+            } else if m.sj > m.cj + 0.3 {
+                return "speedjack".to_string();
+            } else {
+                return "cj".to_string();
+            }
+        }
+        return if raw_bm == "speedjack" || raw_bm == "cj" {
+            raw_bm
+        } else {
+            "cj".to_string()
+        };
+    }
+
+    // Unlock real Handstream charts that legacy osu_parser hid under speed/stream/js
+    if raw_bm == "hs" {
+        return "hs".to_string();
+    }
+    if let Some(m) = msd {
+        if m.is_clear_hs() {
+            return "hs".to_string();
+        }
+    }
+
+    if !tile.is_empty() {
+        tile
+    } else {
+        fallback_bm()
+    }
+}
+
+pub fn resolve_practice_style_override(
+    bm_style: &str,
+    ln_pct: f64,
+    dan_opt: Option<&DanEstimateRecord>,
+) -> Option<&'static str> {
+    if ln_pct >= 45.0 {
+        return None;
+    }
+    let raw_bm = bm_style.trim().to_ascii_lowercase();
+    if raw_bm == "sv" {
+        return Some("sv");
+    }
+    let d = dan_opt?;
+    if d.family == "ln" {
+        return Some("ln");
+    }
+    let m = parse_msd_scores(&d.msd_json)?;
+    if raw_bm == "speedjack" {
+        let best_nj = m.best_non_jack();
+        if m.sj >= m.cj - 0.3 && m.sj >= best_nj - 2.0 {
+            return Some("speedjack");
+        } else if m.cj >= best_nj - 1.5 && m.cj >= m.sj {
+            return Some("cj");
+        } else {
+            return Some(m.top_non_jack());
+        }
+    }
+    if raw_bm != "cj" && raw_bm != "hs" && m.is_clear_hs() {
+        return Some("hs");
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_dan(primary_tile: &str, family: &str, msd_json: &str) -> DanEstimateRecord {
+        DanEstimateRecord {
+            beatmap_id: 1,
+            rate_pct: 100,
+            family: family.to_string(),
+            display_name: "10".to_string(),
+            raw_dan: 10.0,
+            confidence: 0.72,
+            rice_raw_dan: Some(10.0),
+            rice_display_name: Some("10".to_string()),
+            ln_raw_dan: None,
+            ln_display_name: None,
+            is_hybrid: false,
+            primary_tile: primary_tile.to_string(),
+            tiles_json: "[]".to_string(),
+            msd_json: msd_json.to_string(),
+            ln_ratio: 0.0,
+        }
+    }
+
+    #[test]
+    fn resolves_jack_and_false_speedjack_and_hs() {
+        let xmas_cj = mk_dan(
+            "jack",
+            "rice",
+            r#"[["Stream",15.0],["Jumpstream",17.0],["Handstream",13.1],["JackSpeed",18.0],["Chordjack",21.9],["Technical",16.8]]"#,
+        );
+        assert_eq!(resolve_display_style("speedjack", 0.04, Some(&xmas_cj), false), "cj");
+        assert_eq!(resolve_practice_style_override("speedjack", 4.4, Some(&xmas_cj)), Some("cj"));
+
+        let fd_4d = mk_dan(
+            "stamina",
+            "rice",
+            r#"[["Stream",21.2],["Jumpstream",27.6],["Handstream",27.5],["JackSpeed",15.9],["Chordjack",18.4],["Technical",25.2]]"#,
+        );
+        assert_eq!(resolve_display_style("speedjack", 0.02, Some(&fd_4d), false), "hs");
+        assert_eq!(resolve_practice_style_override("speedjack", 2.1, Some(&fd_4d)), Some("hs"));
+
+        let tml_12 = mk_dan(
+            "stamina",
+            "rice",
+            r#"[["Stream",20.3],["Jumpstream",26.1],["Handstream",15.3],["JackSpeed",14.9],["Chordjack",16.0],["Technical",20.8]]"#,
+        );
+        assert_eq!(resolve_display_style("speedjack", 0.005, Some(&tml_12), false), "js");
+
+        let lone_digger = mk_dan(
+            "jack",
+            "rice",
+            r#"[["Stream",13.9],["Jumpstream",17.4],["Handstream",16.3],["JackSpeed",12.3],["Chordjack",17.5],["Technical",20.9]]"#,
+        );
+        assert_eq!(resolve_display_style("js", 0.014, Some(&lone_digger), false), "cj");
+
+        let true_sj = mk_dan(
+            "jack",
+            "rice",
+            r#"[["Stream",18.0],["Jumpstream",23.0],["Handstream",20.9],["JackSpeed",30.9],["Chordjack",30.0],["Technical",21.0]]"#,
+        );
+        assert_eq!(resolve_display_style("speedjack", 0.0, Some(&true_sj), false), "speedjack");
+
+        let lacrima = mk_dan(
+            "jack",
+            "rice",
+            r#"[["Stream",14.0],["Jumpstream",17.4],["Handstream",11.3],["JackSpeed",9.7],["Chordjack",10.4],["Technical",16.6]]"#,
+        );
+        assert_eq!(resolve_display_style("js", 0.02, Some(&lacrima), false), "js");
+
+        let bosom = mk_dan(
+            "jack",
+            "rice",
+            r#"[["Stream",17.1],["Jumpstream",23.9],["Handstream",24.7],["JackSpeed",13.1],["Chordjack",21.8],["Technical",25.0]]"#,
+        );
+        assert_eq!(resolve_display_style("hs", 0.0, Some(&bosom), false), "hs");
+
+        let xmas_js_hs = mk_dan(
+            "stamina",
+            "rice",
+            r#"[["Stream",19.8],["Jumpstream",21.1],["Handstream",24.4],["JackSpeed",15.3],["Chordjack",17.4],["Technical",22.9]]"#,
+        );
+        assert_eq!(resolve_practice_style_override("speed", 3.1, Some(&xmas_js_hs)), Some("hs"));
+        assert_eq!(resolve_display_style("speed", 0.03, Some(&xmas_js_hs), false), "hs");
+    }
+}

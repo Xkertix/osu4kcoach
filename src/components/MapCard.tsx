@@ -7,9 +7,8 @@ import {
   Loader2,
   Pause,
   Play,
-  ThumbsDown,
-  ThumbsUp,
   Volume2,
+  Sparkles,
 } from "lucide-react";
 import { MapCardData } from "../types";
 import { useAudioPlayer } from "./AudioContext";
@@ -23,6 +22,9 @@ interface MapCardProps {
   onVoteMusic: (card: MapCardData, vote: 1 | -1) => void;
   showDismiss?: boolean;
   isOpening?: boolean;
+  isPassed?: boolean;
+  bestAcc?: number;
+  onOpenSimilar?: (card: MapCardData) => void;
 }
 
 function formatLength(seconds: number): string {
@@ -37,9 +39,12 @@ export const MapCard: React.FC<MapCardProps> = ({
   onOpenInOsu,
   onToggleQueue,
   onDismiss,
-  onVoteMusic,
+  onVoteMusic: _onVoteMusic,
   showDismiss = true,
   isOpening = false,
+  isPassed = false,
+  bestAcc,
+  onOpenSimilar,
 }) => {
   const { lang, t } = useI18n();
   const { playingId, progress, volume, setVolume, togglePlay } = useAudioPlayer();
@@ -74,10 +79,11 @@ export const MapCard: React.FC<MapCardProps> = ({
     }));
   }, [card.density_profile]);
 
+  const statusNormalized = (card.status || "").trim().toLowerCase();
   const statusText =
-    card.status === "ranked" || card.status === "approved"
+    statusNormalized === "ranked" || statusNormalized === "approved" || statusNormalized === "1" || statusNormalized === "2"
       ? "Ranked"
-      : card.status === "loved"
+      : statusNormalized === "loved" || statusNormalized === "4"
         ? "Loved"
         : "Unranked";
 
@@ -87,7 +93,7 @@ export const MapCard: React.FC<MapCardProps> = ({
       : `Gęstość nut: śr. ${card.avg_nps.toFixed(1)} NPS · szczyt ${card.peak_nps.toFixed(1)} NPS · LN ${Math.round(card.ln_percent)}%`;
 
   return (
-    <div className={`map-card ${card.warmup_done ? "done" : ""}`}>
+    <div className={`map-card ${card.warmup_done || isPassed ? "done" : ""}`}>
       <div className="card-bg">
         {!coverFailed && (
           <img src={coverSrc} alt="" loading="lazy" onError={handleImgError} />
@@ -117,12 +123,17 @@ export const MapCard: React.FC<MapCardProps> = ({
             {card.recommended_rate && (
               <span className="badge rate">Rate {card.recommended_rate.toFixed(2)}x</span>
             )}
-            {card.warmup_done && (
+            {card.warmup_done ? (
               <span className="badge done">
                 <Check size={11} style={{ display: "inline", marginRight: 3 }} />
                 {t("stageDoneBadge")}
               </span>
-            )}
+            ) : isPassed ? (
+              <span className="badge done">
+                <Check size={11} style={{ display: "inline", marginRight: 3 }} />
+                {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAcc !== undefined ? ` (${bestAcc.toFixed(1)}%)` : ""}
+              </span>
+            ) : null}
             {(card.peer_count ?? 0) >= 2 && (
               <span className="badge peers" title={t("peerBadgeTitle")}>
                 🔥 {card.peer_count} {t("peerBadgePlural")}
@@ -214,24 +225,7 @@ export const MapCard: React.FC<MapCardProps> = ({
 
         <div className="card-music-row">
           <div className="vote-group">
-            <button
-              type="button"
-              className={`vote-btn ${card.music_vote === 1 ? "liked" : ""}`}
-              onClick={() => onVoteMusic(card, 1)}
-              title={t("likeMusicTitle")}
-            >
-              <ThumbsUp size={12} />
-              {t("likeMusicBtn")}
-            </button>
-            <button
-              type="button"
-              className={`vote-btn ${card.music_vote === -1 ? "disliked" : ""}`}
-              onClick={() => onVoteMusic(card, -1)}
-              title={t("dislikeMusicTitle")}
-            >
-              <ThumbsDown size={12} />
-              {t("dislikeMusicBtn")}
-            </button>
+            {null}
           </div>
         </div>
 
@@ -247,9 +241,19 @@ export const MapCard: React.FC<MapCardProps> = ({
             ) : (
               <ExternalLink size={15} />
             )}
-            {isOpening ? t("downloadingBtn") : t("openInOsuLazerBtn")}
+            {isOpening ? t("downloadingBtn") : (lang === "en" ? "Open in osu!" : "Otw\u00f3rz w osu!")}
           </button>
 
+          {onOpenSimilar && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => onOpenSimilar(card)}
+              title={lang === "en" ? "Similar maps" : "Podobne mapy"}
+            >
+              <Sparkles size={15} />
+            </button>
+          )}
           <button
             type="button"
             className={`icon-btn ${card.in_queue ? "active" : ""}`}
