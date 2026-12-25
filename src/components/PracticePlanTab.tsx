@@ -162,6 +162,14 @@ export const PracticePlanTab: React.FC<{
               tips.push(en
                 ? `LN release ${rc.ln_tail_avg_ms.toFixed(1)} ms early -> hold tails a touch longer`
                 : `LN release ${rc.ln_tail_avg_ms.toFixed(1)} ms za wcze\u015bnie \u2192 przytrzymuj ko\u0144c\u00f3wki chwil\u0119 d\u0142u\u017cej`);
+            } else if (rc.ln_sample_plays >= 10 && rc.ln_head_avg_ms <= -4.0 && rc.ln_tail_avg_ms <= -4.0) {
+              tips.push(en
+                ? `LN: rushing whole holds slightly (press ${rc.ln_head_avg_ms.toFixed(1)} / rel ${rc.ln_tail_avg_ms.toFixed(1)} ms)`
+                : `LN: lekko spieszysz ca\u0142e d\u0142ugie nuty (wci\u015b. ${rc.ln_head_avg_ms.toFixed(1)} / puszcz. ${rc.ln_tail_avg_ms.toFixed(1)} ms)`);
+            } else if (rc.ln_sample_plays >= 10 && rc.ln_head_avg_ms >= 4.0 && rc.ln_tail_avg_ms >= 4.0) {
+              tips.push(en
+                ? `LN: hitting whole holds slightly late (press +${rc.ln_head_avg_ms.toFixed(1)} / rel +${rc.ln_tail_avg_ms.toFixed(1)} ms)`
+                : `LN: lekko sp\u00f3\u017aniasz ca\u0142e d\u0142ugie nuty (wci\u015b. +${rc.ln_head_avg_ms.toFixed(1)} / puszcz. +${rc.ln_tail_avg_ms.toFixed(1)} ms)`);
             }
             if (rc.weakest_col || rc.most_miss_col) {
               const parts: string[] = [];

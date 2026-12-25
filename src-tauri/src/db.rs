@@ -536,7 +536,8 @@ impl Database {
                 ln_tail_avg_ms REAL,
                 ln_tail_bad INTEGER NOT NULL DEFAULT 0,
                 ln_tail_miss INTEGER NOT NULL DEFAULT 0,
-                analyzed_at INTEGER NOT NULL
+                analyzed_at INTEGER NOT NULL,
+                pause_count INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS idx_replay_diag_played ON replay_diagnostics(played_at DESC);
 
@@ -634,6 +635,11 @@ impl Database {
              );",
         )?;
 
+        ensure_columns(
+            &conn,
+            "replay_diagnostics",
+            &[("pause_count", "INTEGER NOT NULL DEFAULT 0")],
+        )?;
         ensure_columns(
             &conn,
             "config",

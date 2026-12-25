@@ -195,6 +195,8 @@ pub struct ReplayDiagnosticInput {
     pub ln_tail_avg_ms: Option<f64>,
     pub ln_tail_bad: i64,
     pub ln_tail_miss: i64,
+    #[serde(default)]
+    pub pause_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -227,6 +229,7 @@ pub struct ReplayPlayRow {
     pub ln_tail_avg_ms: Option<f64>,
     pub ln_head_bad: i64,
     pub ln_tail_bad: i64,
+    pub pause_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -239,6 +242,9 @@ pub struct ReplayDiagnosticsSummary {
     pub skipped_non_4k: usize,
     pub skipped_mismatch: usize,
     pub skipped_blocked_mod: usize,
+    pub excluded_low_acc: usize,
+    pub excluded_paused: usize,
+    pub ln_rel_minus_head_ms: f64,
     pub avg_offset_ms: f64,
     pub median_offset_ms: f64,
     pub avg_std_ms: f64,
@@ -600,7 +606,7 @@ pub fn save_replay_diagnostic(
             first_half_acc, second_half_acc, first_half_miss, second_half_miss,
             unmatched_taps, unmatched_tap_pct,
             ln_has_separate, ln_head_avg_ms, ln_head_bad, ln_head_miss,
-            ln_tail_avg_ms, ln_tail_bad, ln_tail_miss, analyzed_at
+            ln_tail_avg_ms, ln_tail_bad, ln_tail_miss, analyzed_at, pause_count
         ) VALUES (
             ?1,?2,?3,?4,?5,?6,?7,
             ?8,?9,?10,?11,?12,?13,?14,
@@ -610,7 +616,7 @@ pub fn save_replay_diagnostic(
             ?33,?34,?35,?36,
             ?37,?38,
             ?39,?40,?41,?42,
-            ?43,?44,?45,?46
+            ?43,?44,?45,?46,?47
         )",
         params![
             sha, md5, bm_id, diag.beatmapset_id, diag.title, diag.artist, diag.version,
@@ -624,7 +630,7 @@ pub fn save_replay_diagnostic(
             diag.first_half_acc, diag.second_half_acc, diag.first_half_miss, diag.second_half_miss,
             diag.unmatched_taps, diag.unmatched_tap_pct,
             diag.ln_has_separate as i32, diag.ln_head_avg_ms, diag.ln_head_bad, diag.ln_head_miss,
-            diag.ln_tail_avg_ms, diag.ln_tail_bad, diag.ln_tail_miss, ts
+            diag.ln_tail_avg_ms, diag.ln_tail_bad, diag.ln_tail_miss, ts, diag.pause_count
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -657,6 +663,41 @@ pub fn get_replay_diagnostics_summary(
     days: Option<i64>,
     style: Option<String>,
 ) -> Result<ReplayDiagnosticsSummary, String> {
+    struct RawRow {
+        sha256: String,
+        beatmap_id: Option<i64>,
+        title: String,
+        artist: String,
+        version: String,
+        played_at: i64,
+        mods_json: String,
+        rate_pct: i32,
+        has_mr: bool,
+        has_rd: bool,
+        ln_ratio: f64,
+        hold_count: i64,
+        acc_hdr: f64,
+        avg_off: f64,
+        med_off: f64,
+        std_off: f64,
+        col_acc_json: String,
+        col_miss_json: String,
+        h1_acc: f64,
+        h2_acc: f64,
+        h1_miss: i64,
+        h2_miss: i64,
+        u_taps: i64,
+        u_pct: f64,
+        ln_sep: bool,
+        ln_h_off: Option<f64>,
+        hb: i64,
+        hm: i64,
+        ln_t_off: Option<f64>,
+        tb: i64,
+        tm: i64,
+        pause_count: i64,
+    }
+
     let conn = state.db.conn.lock().map_err(|_| "DB lock".to_string())?;
 
     let mut status_counts: HashMap<String, usize> = HashMap::new();
@@ -688,16 +729,105 @@ pub fn get_replay_diagnostics_summary(
                     first_half_acc, second_half_acc, first_half_miss, second_half_miss,
                     unmatched_taps, unmatched_tap_pct,
                     ln_has_separate, ln_head_avg_ms, ln_head_bad, ln_head_miss,
-                    ln_tail_avg_ms, ln_tail_bad, ln_tail_miss
+                    ln_tail_avg_ms, ln_tail_bad, ln_tail_miss, pause_count
              FROM replay_diagnostics
              WHERE played_at >= ?1
              ORDER BY played_at DESC",
         )
         .map_err(|e| e.to_string())?;
 
+    let mut all_rows: Vec<RawRow> = Vec::new();
+    let rows = stmt
+        .query_map(params![min_ts], |r| {
+            Ok(RawRow {
+                sha256: r.get(0)?,
+                beatmap_id: r.get(1)?,
+                title: r.get(2)?,
+                artist: r.get(3)?,
+                version: r.get(4)?,
+                played_at: r.get(5)?,
+                mods_json: r.get(6)?,
+                rate_pct: r.get(7)?,
+                has_mr: r.get::<_, i32>(8)? != 0,
+                has_rd: r.get::<_, i32>(9)? != 0,
+                ln_ratio: r.get(10)?,
+                hold_count: r.get(11)?,
+                acc_hdr: r.get(12)?,
+                avg_off: r.get(13)?,
+                med_off: r.get(14)?,
+                std_off: r.get(15)?,
+                col_acc_json: r.get(16)?,
+                col_miss_json: r.get(17)?,
+                h1_acc: r.get(18)?,
+                h2_acc: r.get(19)?,
+                h1_miss: r.get(20)?,
+                h2_miss: r.get(21)?,
+                u_taps: r.get(22)?,
+                u_pct: r.get(23)?,
+                ln_sep: r.get::<_, i32>(24)? != 0,
+                ln_h_off: r.get(25)?,
+                hb: r.get(26)?,
+                hm: r.get(27)?,
+                ln_t_off: r.get(28)?,
+                tb: r.get(29)?,
+                tm: r.get(30)?,
+                pause_count: r.get::<_, i64>(31).unwrap_or(0),
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    for row in rows.flatten() {
+        if style_norm == "ln" && row.ln_ratio < 0.25 { continue; }
+        if style_norm == "rc" && row.ln_ratio >= 0.25 { continue; }
+        all_rows.push(row);
+    }
+
+    let mut recent_plays: Vec<ReplayPlayRow> = Vec::new();
+    for row in all_rows.iter().take(20) {
+        let col_acc: Vec<f64> = serde_json::from_str(&row.col_acc_json).unwrap_or_default();
+        let col_miss: Vec<i64> = serde_json::from_str(&row.col_miss_json).unwrap_or_default();
+        recent_plays.push(ReplayPlayRow {
+            sha256: row.sha256.clone(),
+            beatmap_id: row.beatmap_id.map(|id| id.to_string()),
+            title: row.title.clone(),
+            artist: row.artist.clone(),
+            version: row.version.clone(),
+            played_at: row.played_at,
+            mods_json: row.mods_json.clone(),
+            rate_pct: row.rate_pct,
+            has_mr: row.has_mr,
+            has_rd: row.has_rd,
+            ln_ratio: row.ln_ratio,
+            hold_count: row.hold_count,
+            acc_hdr: row.acc_hdr,
+            avg_offset_ms: row.avg_off,
+            std_offset_ms: row.std_off,
+            col_acc,
+            col_miss,
+            first_half_acc: row.h1_acc,
+            second_half_acc: row.h2_acc,
+            first_half_miss: row.h1_miss,
+            second_half_miss: row.h2_miss,
+            unmatched_taps: row.u_taps,
+            unmatched_tap_pct: row.u_pct,
+            ln_has_separate: row.ln_sep && row.hold_count >= 30,
+            ln_head_avg_ms: row.ln_h_off,
+            ln_tail_avg_ms: row.ln_t_off,
+            ln_head_bad: row.hb,
+            ln_tail_bad: row.tb,
+            pause_count: row.pause_count,
+        });
+    }
+
+    let clean_candidates: Vec<&RawRow> = all_rows.iter().filter(|r| r.acc_hdr >= 90.0).collect();
+    let use_clean = clean_candidates.len() >= 5;
+    let stats_rows: Vec<&RawRow> = if use_clean { clean_candidates } else { all_rows.iter().collect() };
+    let excluded_low_acc = if use_clean { all_rows.len().saturating_sub(stats_rows.len()) } else { 0 };
+
     let mut off_sum = 0.0;
     let mut std_sum = 0.0;
     let mut medians: Vec<f64> = Vec::new();
+    let mut stamina_deltas: Vec<f64> = Vec::new();
     let mut col_acc_sum = [0.0f64; 4];
     let mut col_miss_sum = [0i64; 4];
     let mut col_cnt = 0usize;
@@ -716,181 +846,84 @@ pub fn get_replay_diagnostics_summary(
     let mut ln_h_miss = 0i64;
     let mut ln_t_bad = 0i64;
     let mut ln_t_miss = 0i64;
-    let mut total_filtered = 0usize;
-    let mut recent_plays: Vec<ReplayPlayRow> = Vec::new();
 
-    let rows = stmt
-        .query_map(params![min_ts], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<i64>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, i32>(7)?,
-                r.get::<_, i32>(8)? != 0,
-                r.get::<_, i32>(9)? != 0,
-                r.get::<_, f64>(10)?,
-                r.get::<_, i64>(11)?,
-                r.get::<_, f64>(12)?,
-                r.get::<_, f64>(13)?,
-                r.get::<_, f64>(14)?,
-                r.get::<_, f64>(15)?,
-                r.get::<_, String>(16)?,
-                r.get::<_, String>(17)?,
-                r.get::<_, f64>(18)?,
-                r.get::<_, f64>(19)?,
-                r.get::<_, i64>(20)?,
-                r.get::<_, i64>(21)?,
-                r.get::<_, i64>(22)?,
-                r.get::<_, f64>(23)?,
-                r.get::<_, i32>(24)? != 0,
-                r.get::<_, Option<f64>>(25)?,
-                r.get::<_, i64>(26)?,
-                r.get::<_, i64>(27)?,
-                r.get::<_, Option<f64>>(28)?,
-                r.get::<_, i64>(29)?,
-                r.get::<_, i64>(30)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?;
+    for row in &stats_rows {
+        if row.avg_off.is_finite() { off_sum += row.avg_off; }
+        if row.med_off.is_finite() { medians.push(row.med_off); }
+        if row.std_off.is_finite() { std_sum += row.std_off; }
+        // stamina computed below from unpaused rows
 
-    for row in rows.flatten() {
-        let (
-            sha256, beatmap_id, title, artist, version, played_at, mods_json, rate_pct,
-            has_mr, has_rd, ln_ratio, hold_count, acc_hdr,
-            avg_off, med_off, std_off, col_acc_json, col_miss_json,
-            h1_acc, h2_acc, h1_miss, h2_miss,
-            u_taps, u_pct,
-            ln_sep, ln_h_off, hb, hm, ln_t_off, tb, tm,
-        ) = row;
-
-        if style_norm == "ln" && ln_ratio < 0.25 {
-            continue;
-        }
-        if style_norm == "rc" && ln_ratio >= 0.25 {
-            continue;
-        }
-
-        total_filtered += 1;
-        if avg_off.is_finite() {
-            off_sum += avg_off;
-        }
-        if med_off.is_finite() {
-            medians.push(med_off);
-        }
-        if std_off.is_finite() {
-            std_sum += std_off;
-        }
-
-        let col_acc: Vec<f64> = serde_json::from_str(&col_acc_json).unwrap_or_default();
-        let col_miss: Vec<i64> = serde_json::from_str(&col_miss_json).unwrap_or_default();
-        if !has_rd && col_acc.len() == 4 && col_miss.len() == 4 {
+        let col_acc: Vec<f64> = serde_json::from_str(&row.col_acc_json).unwrap_or_default();
+        let col_miss: Vec<i64> = serde_json::from_str(&row.col_miss_json).unwrap_or_default();
+        if !row.has_rd && col_acc.len() == 4 && col_miss.len() == 4 {
             col_cnt += 1;
-            if has_mr {
-                mr_cnt += 1;
-            }
+            if row.has_mr { mr_cnt += 1; }
             for i in 0..4 {
-                if col_acc[i].is_finite() {
-                    col_acc_sum[i] += col_acc[i];
-                }
+                if col_acc[i].is_finite() { col_acc_sum[i] += col_acc[i]; }
                 col_miss_sum[i] += col_miss[i];
             }
         }
-
-        if h1_acc.is_finite() {
-            h1_acc_sum += h1_acc;
+        if row.u_pct.is_finite() {
+            mash_pct_sum += row.u_pct;
+            if row.u_pct >= 2.0 { high_mash += 1; }
         }
-        if h2_acc.is_finite() {
-            h2_acc_sum += h2_acc;
-        }
-        h1_miss_sum += h1_miss;
-        h2_miss_sum += h2_miss;
-
-        if u_pct.is_finite() {
-            mash_pct_sum += u_pct;
-            if u_pct >= 2.0 {
-                high_mash += 1;
-            }
-        }
-        mash_taps_sum += u_taps;
-
-        if ln_sep && hold_count >= 30 {
-            if let (Some(ho), Some(to)) = (ln_h_off, ln_t_off) {
+        mash_taps_sum += row.u_taps;
+        if row.ln_sep && row.hold_count >= 30 {
+            if let (Some(ho), Some(to)) = (row.ln_h_off, row.ln_t_off) {
                 if ho.is_finite() && to.is_finite() {
                     ln_cnt += 1;
                     ln_h_off_sum += ho;
                     ln_t_off_sum += to;
-                    ln_h_bad += hb;
-                    ln_h_miss += hm;
-                    ln_t_bad += tb;
-                    ln_t_miss += tm;
+                    ln_h_bad += row.hb;
+                    ln_h_miss += row.hm;
+                    ln_t_bad += row.tb;
+                    ln_t_miss += row.tm;
                 }
             }
         }
-
-        if recent_plays.len() < 20 {
-            recent_plays.push(ReplayPlayRow {
-                sha256,
-                beatmap_id: beatmap_id.map(|id| id.to_string()),
-                title,
-                artist,
-                version,
-                played_at,
-                mods_json,
-                rate_pct,
-                has_mr,
-                has_rd,
-                ln_ratio,
-                hold_count,
-                acc_hdr,
-                avg_offset_ms: avg_off,
-                std_offset_ms: std_off,
-                col_acc,
-                col_miss,
-                first_half_acc: h1_acc,
-                second_half_acc: h2_acc,
-                first_half_miss: h1_miss,
-                second_half_miss: h2_miss,
-                unmatched_taps: u_taps,
-                unmatched_tap_pct: u_pct,
-                ln_has_separate: ln_sep && hold_count >= 30,
-                ln_head_avg_ms: ln_h_off,
-                ln_tail_avg_ms: ln_t_off,
-                ln_head_bad: hb,
-                ln_tail_bad: tb,
-            });
-        }
     }
 
-    let nf = total_filtered.max(1) as f64;
-    let avg_h1 = if total_filtered > 0 { h1_acc_sum / nf } else { 0.0 };
-    let avg_h2 = if total_filtered > 0 { h2_acc_sum / nf } else { 0.0 };
+    let n_stats = stats_rows.len();
+    let nf = n_stats.max(1) as f64;
+    let unpaused: Vec<&&RawRow> = stats_rows.iter().filter(|r| r.pause_count == 0).collect();
+    let use_unpaused = unpaused.len() >= 5;
+    let excluded_paused = if use_unpaused { stats_rows.len().saturating_sub(unpaused.len()) } else { 0 };
+    let stam_rows: Vec<&RawRow> = if use_unpaused { unpaused.into_iter().copied().collect() } else { stats_rows.clone() };
+    for row in &stam_rows {
+        if row.h1_acc.is_finite() && row.h2_acc.is_finite() {
+            h1_acc_sum += row.h1_acc;
+            h2_acc_sum += row.h2_acc;
+            stamina_deltas.push(row.h2_acc - row.h1_acc);
+        }
+        h1_miss_sum += row.h1_miss;
+        h2_miss_sum += row.h2_miss;
+    }
+    let nf_stam = stam_rows.len().max(1) as f64;
+    let avg_h1 = if !stam_rows.is_empty() { h1_acc_sum / nf_stam } else { 0.0 };
+    let avg_h2 = if !stam_rows.is_empty() { h2_acc_sum / nf_stam } else { 0.0 };
     let col_avg_acc = if col_cnt > 0 {
-        [
-            col_acc_sum[0] / col_cnt as f64,
-            col_acc_sum[1] / col_cnt as f64,
-            col_acc_sum[2] / col_cnt as f64,
-            col_acc_sum[3] / col_cnt as f64,
-        ]
+        [col_acc_sum[0] / col_cnt as f64, col_acc_sum[1] / col_cnt as f64, col_acc_sum[2] / col_cnt as f64, col_acc_sum[3] / col_cnt as f64]
     } else {
         [0.0; 4]
     };
+    let ln_h_avg = if ln_cnt > 0 { ln_h_off_sum / ln_cnt as f64 } else { 0.0 };
+    let ln_t_avg = if ln_cnt > 0 { ln_t_off_sum / ln_cnt as f64 } else { 0.0 };
 
     Ok(ReplayDiagnosticsSummary {
         total_analyzed,
-        total_filtered,
+        total_filtered: all_rows.len(),
         pending_missing_osu: *status_counts.get("missing_osu").unwrap_or(&0),
         skipped_retry: *status_counts.get("retry").unwrap_or(&0),
         skipped_other_user: *status_counts.get("other_user").unwrap_or(&0),
         skipped_non_4k: *status_counts.get("non_4k").unwrap_or(&0),
         skipped_mismatch: *status_counts.get("sim_mismatch").unwrap_or(&0),
         skipped_blocked_mod: *status_counts.get("blocked_mod").unwrap_or(&0),
-        avg_offset_ms: if total_filtered > 0 { off_sum / nf } else { 0.0 },
+        excluded_low_acc,
+        excluded_paused,
+        ln_rel_minus_head_ms: if ln_cnt > 0 { ln_t_avg - ln_h_avg } else { 0.0 },
+        avg_offset_ms: if n_stats > 0 { off_sum / nf } else { 0.0 },
         median_offset_ms: median_f64(&mut medians),
-        avg_std_ms: if total_filtered > 0 { std_sum / nf } else { 0.0 },
+        avg_std_ms: if n_stats > 0 { std_sum / nf } else { 0.0 },
         col_avg_acc,
         col_total_miss: col_miss_sum,
         col_plays_count: col_cnt,
@@ -899,13 +932,13 @@ pub fn get_replay_diagnostics_summary(
         avg_second_half_acc: avg_h2,
         total_first_half_miss: h1_miss_sum,
         total_second_half_miss: h2_miss_sum,
-        stamina_delta_acc: if total_filtered > 0 { avg_h2 - avg_h1 } else { 0.0 },
-        avg_unmatched_pct: if total_filtered > 0 { mash_pct_sum / nf } else { 0.0 },
+        stamina_delta_acc: median_f64(&mut stamina_deltas),
+        avg_unmatched_pct: if n_stats > 0 { mash_pct_sum / nf } else { 0.0 },
         total_unmatched_taps: mash_taps_sum,
         high_mash_count: high_mash,
         ln_plays_count: ln_cnt,
-        ln_head_avg_ms: if ln_cnt > 0 { ln_h_off_sum / ln_cnt as f64 } else { 0.0 },
-        ln_tail_avg_ms: if ln_cnt > 0 { ln_t_off_sum / ln_cnt as f64 } else { 0.0 },
+        ln_head_avg_ms: ln_h_avg,
+        ln_tail_avg_ms: ln_t_avg,
         ln_head_bad: ln_h_bad,
         ln_head_miss: ln_h_miss,
         ln_tail_bad: ln_t_bad,

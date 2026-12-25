@@ -1021,60 +1021,52 @@ pub struct ReplayCoachCue {
 }
 
 fn load_replay_coach_cue(db: &Database) -> Option<ReplayCoachCue> {
+    struct CueRow {
+        off: f64, sd: f64, has_rd: bool, ca_j: String, cm_j: String,
+        h1: f64, h2: f64, mash: f64, ln_sep: bool, holds: i64,
+        lnh: Option<f64>, lnt: Option<f64>, acc: f64, pause_count: i64,
+    }
     let conn = db.conn.lock().ok()?;
     let min_ts = chrono::Utc::now().timestamp() - 30 * 86_400;
     let mut stmt = conn
         .prepare(
             "SELECT avg_offset_ms, std_offset_ms, has_rd, col_acc_json, col_miss_json,
                     first_half_acc, second_half_acc, unmatched_tap_pct,
-                    ln_has_separate, hold_count, ln_head_avg_ms, ln_tail_avg_ms
+                    ln_has_separate, hold_count, ln_head_avg_ms, ln_tail_avg_ms, acc_hdr, COALESCE(pause_count, 0)
              FROM replay_diagnostics
              WHERE played_at >= ?1",
         )
         .ok()?;
-    let mut n = 0usize;
-    let mut off_sum = 0.0;
-    let mut std_sum = 0.0;
-    let mut h1_sum = 0.0;
-    let mut h2_sum = 0.0;
-    let mut mash_sum = 0.0;
+    let rows = stmt
+        .query_map(rusqlite::params![min_ts], |r| {
+            Ok(CueRow {
+                off: r.get(0)?, sd: r.get(1)?, has_rd: r.get::<_, i32>(2)? != 0,
+                ca_j: r.get(3)?, cm_j: r.get(4)?, h1: r.get(5)?, h2: r.get(6)?,
+                mash: r.get(7)?, ln_sep: r.get::<_, i32>(8)? != 0, holds: r.get(9)?,
+                lnh: r.get(10)?, lnt: r.get(11)?, acc: r.get(12)?, pause_count: r.get::<_, i64>(13).unwrap_or(0),
+            })
+        })
+        .ok()?;
+    let all_rows: Vec<CueRow> = rows.flatten().collect();
+    if all_rows.len() < 10 { return None; }
+    let clean: Vec<&CueRow> = all_rows.iter().filter(|r| r.acc >= 90.0).collect();
+    let stats_rows: Vec<&CueRow> = if clean.len() >= 5 { clean } else { all_rows.iter().collect() };
+
+    let (mut off_sum, mut std_sum, mut mash_sum) = (0.0, 0.0, 0.0);
+    let mut stam_deltas: Vec<f64> = Vec::new();
     let mut col_cnt = 0usize;
     let mut col_acc_sum = [0.0f64; 4];
     let mut col_miss_sum = [0i64; 4];
-    let mut ln_cnt = 0usize;
-    let mut ln_h_sum = 0.0;
-    let mut ln_t_sum = 0.0;
+    let (mut ln_cnt, mut ln_h_sum, mut ln_t_sum) = (0usize, 0.0, 0.0);
 
-    let rows = stmt
-        .query_map(rusqlite::params![min_ts], |r| {
-            Ok((
-                r.get::<_, f64>(0)?,
-                r.get::<_, f64>(1)?,
-                r.get::<_, i32>(2)? != 0,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, f64>(5)?,
-                r.get::<_, f64>(6)?,
-                r.get::<_, f64>(7)?,
-                r.get::<_, i32>(8)? != 0,
-                r.get::<_, i64>(9)?,
-                r.get::<_, Option<f64>>(10)?,
-                r.get::<_, Option<f64>>(11)?,
-            ))
-        })
-        .ok()?;
-
-    for row in rows.flatten() {
-        let (off, sd, has_rd, ca_j, cm_j, h1, h2, mash, ln_sep, holds, lnh, lnt) = row;
-        n += 1;
-        if off.is_finite() { off_sum += off; }
-        if sd.is_finite() { std_sum += sd; }
-        if h1.is_finite() { h1_sum += h1; }
-        if h2.is_finite() { h2_sum += h2; }
-        if mash.is_finite() { mash_sum += mash; }
-        if !has_rd {
-            let ca: Vec<f64> = serde_json::from_str(&ca_j).unwrap_or_default();
-            let cm: Vec<i64> = serde_json::from_str(&cm_j).unwrap_or_default();
+    for r in &stats_rows {
+        if r.off.is_finite() { off_sum += r.off; }
+        if r.sd.is_finite() { std_sum += r.sd; }
+        // stamina computed below without paused plays
+        if r.mash.is_finite() { mash_sum += r.mash; }
+        if !r.has_rd {
+            let ca: Vec<f64> = serde_json::from_str(&r.ca_j).unwrap_or_default();
+            let cm: Vec<i64> = serde_json::from_str(&r.cm_j).unwrap_or_default();
             if ca.len() == 4 && cm.len() == 4 {
                 col_cnt += 1;
                 for i in 0..4 {
@@ -1083,36 +1075,24 @@ fn load_replay_coach_cue(db: &Database) -> Option<ReplayCoachCue> {
                 }
             }
         }
-        if ln_sep && holds >= 30 {
-            if let (Some(ho), Some(to)) = (lnh, lnt) {
-                if ho.is_finite() && to.is_finite() {
-                    ln_cnt += 1;
-                    ln_h_sum += ho;
-                    ln_t_sum += to;
-                }
+        if r.ln_sep && r.holds >= 30 {
+            if let (Some(ho), Some(to)) = (r.lnh, r.lnt) {
+                if ho.is_finite() && to.is_finite() { ln_cnt += 1; ln_h_sum += ho; ln_t_sum += to; }
             }
         }
     }
-    if n < 10 {
-        return None;
-    }
-    let nf = n as f64;
-    let avg_off = off_sum / nf;
-    let avg_std = std_sum / nf;
-    let stam_delta = (h2_sum / nf) - (h1_sum / nf);
-    let avg_mash = mash_sum / nf;
-
+    let n = stats_rows.len();
+    let nf = n.max(1) as f64;
+    let unpaused: Vec<&&CueRow> = stats_rows.iter().filter(|r| r.pause_count == 0).collect();
+    if unpaused.len() >= 5 { for r in unpaused { if r.h1.is_finite() && r.h2.is_finite() { stam_deltas.push(r.h2 - r.h1); } } } else { for r in &stats_rows { if r.h1.is_finite() && r.h2.is_finite() { stam_deltas.push(r.h2 - r.h1); } } }
+    stam_deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let stam_delta = if stam_deltas.is_empty() { 0.0 } else {
+        let m = stam_deltas.len() / 2;
+        if stam_deltas.len() % 2 == 1 { stam_deltas[m] } else { (stam_deltas[m - 1] + stam_deltas[m]) * 0.5 }
+    };
     let (weakest_col, weakest_col_acc, most_miss_col, most_miss_count) = if col_cnt >= 5 {
-        let avgs = [
-            col_acc_sum[0] / col_cnt as f64,
-            col_acc_sum[1] / col_cnt as f64,
-            col_acc_sum[2] / col_cnt as f64,
-            col_acc_sum[3] / col_cnt as f64,
-        ];
-        let mut min_i = 0usize;
-        let mut max_i = 0usize;
-        let mut miss_i = 0usize;
-        let mut miss_tot = 0i64;
+        let avgs = [col_acc_sum[0]/col_cnt as f64, col_acc_sum[1]/col_cnt as f64, col_acc_sum[2]/col_cnt as f64, col_acc_sum[3]/col_cnt as f64];
+        let (mut min_i, mut max_i, mut miss_i, mut miss_tot) = (0usize, 0usize, 0usize, 0i64);
         for i in 0..4 {
             if avgs[i] < avgs[min_i] { min_i = i; }
             if avgs[i] > avgs[max_i] { max_i = i; }
@@ -1120,36 +1100,23 @@ fn load_replay_coach_cue(db: &Database) -> Option<ReplayCoachCue> {
             miss_tot += col_miss_sum[i];
         }
         let wc = if avgs[max_i] - avgs[min_i] >= 0.4 { Some(min_i + 1) } else { None };
-        let miss_avg = (miss_tot as f64) / 4.0;
-        let mc = if col_miss_sum[miss_i] >= 50 && (col_miss_sum[miss_i] as f64) >= miss_avg * 1.15 {
-            Some(miss_i + 1)
-        } else {
-            None
-        };
+        let mc = if col_miss_sum[miss_i] >= 50 && (col_miss_sum[miss_i] as f64) >= (miss_tot as f64 / 4.0) * 1.15 { Some(miss_i + 1) } else { None };
         (wc, avgs[min_i], mc, col_miss_sum[miss_i])
-    } else {
-        (None, 0.0, None, 0)
-    };
-
+    } else { (None, 0.0, None, 0) };
     let ln_h = if ln_cnt > 0 { ln_h_sum / ln_cnt as f64 } else { 0.0 };
     let ln_t = if ln_cnt > 0 { ln_t_sum / ln_cnt as f64 } else { 0.0 };
 
     Some(ReplayCoachCue {
         sample_plays: n,
         stamina_delta_acc: stam_delta,
-        avg_offset_ms: avg_off,
-        avg_std_ms: avg_std,
-        weakest_col,
-        weakest_col_acc,
-        most_miss_col,
-        most_miss_count,
-        ln_sample_plays: ln_cnt,
-        ln_head_avg_ms: ln_h,
-        ln_tail_avg_ms: ln_t,
-        avg_unmatched_pct: avg_mash,
+        avg_offset_ms: off_sum / nf,
+        avg_std_ms: std_sum / nf,
+        weakest_col, weakest_col_acc, most_miss_col, most_miss_count,
+        ln_sample_plays: ln_cnt, ln_head_avg_ms: ln_h, ln_tail_avg_ms: ln_t,
+        avg_unmatched_pct: mash_sum / nf,
         stamina_nudge_active: stam_delta <= -0.9,
-        ln_release_nudge_active: ln_cnt >= 10 && ln_t <= -5.0,
-        mashing_nudge_active: avg_mash >= 1.5,
+        ln_release_nudge_active: ln_cnt >= 10 && ln_t <= -5.0 && (ln_t - ln_h) <= -4.0,
+        mashing_nudge_active: (mash_sum / nf) >= 1.5,
     })
 }
 fn load_saved_fs(p: &Path) -> Option<FullSessionPlan> { serde_json::from_str(&fs::read_to_string(p).ok()?).ok() }

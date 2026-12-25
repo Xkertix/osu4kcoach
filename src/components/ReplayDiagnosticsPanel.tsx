@@ -53,6 +53,7 @@ interface ReplayPlayRow {
   ln_tail_avg_ms: number | null;
   ln_head_bad: number;
   ln_tail_bad: number;
+  pause_count: number;
 }
 
 interface ReplayDiagnosticsSummary {
@@ -64,6 +65,9 @@ interface ReplayDiagnosticsSummary {
   skipped_non_4k: number;
   skipped_mismatch: number;
   skipped_blocked_mod: number;
+  excluded_low_acc: number;
+  excluded_paused: number;
+  ln_rel_minus_head_ms: number;
   avg_offset_ms: number;
   median_offset_ms: number;
   avg_std_ms: number;
@@ -85,6 +89,7 @@ interface ReplayDiagnosticsSummary {
   ln_head_bad: number;
   ln_head_miss: number;
   ln_tail_bad: number;
+  pause_count: number;
   ln_tail_miss: number;
   recent_plays: ReplayPlayRow[];
 }
@@ -417,12 +422,22 @@ export const ReplayDiagnosticsPanel: React.FC<{
         ? `Key ${weakestColIdx + 1} (${keyNames[weakestColIdx]}) has the lowest accuracy` + (mostMissIdx !== weakestColIdx ? `, key ${mostMissIdx + 1} misses the most.` : ".")
         : `Klawisz ${weakestColIdx + 1} (${keyNames[weakestColIdx]}) ma najs\u0142absz\u0105 celno\u015b\u0107` + (mostMissIdx !== weakestColIdx ? `, a ${mostMissIdx + 1} robi najwi\u0119cej miss\u00f3w.` : "."));
     }
-    if (summary.ln_plays_count >= 5 && Math.abs(summary.ln_tail_avg_ms) >= 5.0) {
-      parts.push(en
-        ? `On long notes, you release ${fmtEarlyLate(summary.ln_tail_avg_ms, true)}.`
-        : `D\u0142ugie nuty puszczasz ${fmtEarlyLate(summary.ln_tail_avg_ms, false)}.`);
-    }
-    return parts.join(" ");
+    if (summary.ln_plays_count >= 5) {
+      const gap = summary.ln_rel_minus_head_ms;
+      if (summary.ln_tail_avg_ms <= -5.0 && gap <= -4.0) {
+        parts.push(en
+          ? `On long notes, you release ${Math.abs(gap).toFixed(1)} ms earlier than you press.`
+          : `D\u0142ugie nuty puszczasz o ${Math.abs(gap).toFixed(1)} ms wcze\u015bniej ni\u017c wciskasz.`);
+      } else if (summary.ln_head_avg_ms <= -4.0 && summary.ln_tail_avg_ms <= -4.0) {
+        parts.push(en
+          ? "On long notes, you rush both pressing and releasing slightly."
+          : "Na d\u0142ugich nutach lekko spieszysz i wci\u015bni\u0119cie, i puszczenie.");
+      } else if (summary.ln_head_avg_ms >= 4.0 && summary.ln_tail_avg_ms >= 4.0) {
+        parts.push(en
+          ? "On long notes, you hit both pressing and releasing slightly late."
+          : "Na d\u0142ugich nutach lekko sp\u00f3\u017aniasz i wci\u015bni\u0119cie, i puszczenie.");
+      }
+    }    return parts.join(" ");
   })();
 
   const skippedItems = !summary ? [] : [
@@ -430,6 +445,8 @@ export const ReplayDiagnosticsPanel: React.FC<{
     summary.pending_missing_osu > 0 ? `${summary.pending_missing_osu} ${en ? "waiting for map file" : "czeka na pobranie mapy"}` : "",
     summary.skipped_retry > 0 ? `${summary.skipped_retry} ${en ? "unfinished" : "niedoko\u0144czonych"}` : "",
     summary.skipped_non_4k > 0 ? `${summary.skipped_non_4k} ${en ? "not 4K" : "nie-4K"}` : "",
+    summary.excluded_low_acc > 0 ? `${summary.excluded_low_acc} ${en ? "<90% left out of avg" : "pr\u00f3b <90% poza \u015br."}` : "",
+    summary.excluded_paused > 0 ? `${summary.excluded_paused} ${en ? "paused left out of stamina" : "z pauz\u0105 poza stamin\u0105"}` : "",
   ].filter(Boolean);
 
   return (
@@ -591,7 +608,7 @@ export const ReplayDiagnosticsPanel: React.FC<{
                 {summary.stamina_delta_acc >= 0 ? "+" : ""}{summary.stamina_delta_acc.toFixed(2)}%
               </div>
               <div style={{ fontSize: 11.5, color: "#e5e7eb", marginTop: 4 }}>
-                {en ? "Start" : "Pocz\u0105tek"} {summary.avg_first_half_acc.toFixed(1)}% {"\u2192"} {en ? "End" : "Koniec"} {summary.avg_second_half_acc.toFixed(1)}%
+                {en ? "Median diff" : "Mediana"} {"\u00b7"} {summary.avg_first_half_acc.toFixed(1)}% {"\u2192"} {summary.avg_second_half_acc.toFixed(1)}%
               </div>
               <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
                 {staminaState.label} ({summary.total_first_half_miss} {"\u2192"} {summary.total_second_half_miss} miss)
@@ -609,7 +626,7 @@ export const ReplayDiagnosticsPanel: React.FC<{
               {summary.ln_plays_count > 0 ? (
                 <div style={{ fontSize: 11, color: "#e5e7eb", marginTop: 5, lineHeight: 1.45 }}>
                   <div>{en ? "Pressing LN:" : "Wci\u015bni\u0119cie:"} <strong>{fmtEarlyLate(summary.ln_head_avg_ms, en)}</strong></div>
-                  <div>{en ? "Releasing LN:" : "Puszczenie:"} <strong>{fmtEarlyLate(summary.ln_tail_avg_ms, en)}</strong></div>
+                  <div>{en ? "Releasing LN:" : "Puszczenie:"} <strong>{fmtEarlyLate(summary.ln_tail_avg_ms, en)}</strong>{Math.abs(summary.ln_rel_minus_head_ms) < 4.0 && summary.ln_head_avg_ms <= -4.0 && summary.ln_tail_avg_ms <= -4.0 ? <span style={{ color: "var(--text-dim)" }}> ({en ? "same pace as press" : "podobnie jak wci\u015b."})</span> : null}</div>
                 </div>
               ) : (
                 <div style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 5 }}>
@@ -675,7 +692,7 @@ export const ReplayDiagnosticsPanel: React.FC<{
                         {modBadge}
                       </span>
                     )}
-                    <strong title={en ? "Accuracy from osu!lazer" : "Celno\u015b\u0107 z osu!lazer"}>{p.acc_hdr.toFixed(2)}%</strong>
+                    <strong title={en ? "Accuracy from osu!lazer" : "Celno\u015b\u0107 z osu!lazer"}>{p.acc_hdr.toFixed(2)}%</strong>{p.acc_hdr < 90.0 && <span title={en ? "Excluded from habit averages (<90%)" : "Pomini\u0119ta w \u015brednich (<90%)"} style={{ fontSize: 10, padding: "1px 5px", borderRadius: 5, background: "rgba(255,255,255,0.06)", color: "var(--text-dim)" }}>{en ? "excl." : "poza \u015br."}</span>}{p.pause_count > 0 && <span title={en ? "Paused during play — excluded from stamina stats" : "Pauza w trakcie gry \u2014 wy\u0142\u0105czona ze staminy"} style={{ fontSize: 10, padding: "1px 5px", borderRadius: 5, background: "rgba(251,191,36,0.14)", color: "#fde68a" }}>{p.pause_count > 1 ? `${en ? "pause" : "pauza"} \u00d7${p.pause_count}` : (en ? "pause" : "pauza")}</span>}
                     <span
                       title={en ? "Average timing (- early / + late)" : "\u015aredni timing (- za wcze\u015bnie / + za p\u00f3\u017ano)"}
                       style={{ color: Math.abs(p.avg_offset_ms) >= 4 ? "#fbbf24" : "var(--text-muted)" }}

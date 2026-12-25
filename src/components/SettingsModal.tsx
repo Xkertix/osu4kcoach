@@ -1,6 +1,20 @@
 import React, { useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Download, ExternalLink, EyeOff, FolderSearch, Loader2, RefreshCw, RotateCcw, Search, Trash2, X } from "lucide-react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  EyeOff,
+  FolderSearch,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react";
 import { PublicAppConfig } from "../types";
 import { useI18n } from "../i18n";
 
@@ -50,11 +64,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClearDismissedBeatmaps,
 }) => {
   const { lang, setLang, t } = useI18n();
+  const isConnected = Boolean(config.user_id || config.username?.trim());
+  const hasManualKeys = Boolean(config.client_id?.trim() && config.has_client_secret);
+
   const [username, setUsername] = useState(config.username);
   const [clientId, setClientId] = useState(config.client_id);
   const [clientSecret, setClientSecret] = useState("");
   const [lazerPath, setLazerPath] = useState(config.lazer_path ?? "");
+  const [manualOpen, setManualOpen] = useState(!isConnected);
   const [busy, setBusy] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [oauthBusy, setOauthBusy] = useState(false);
   const [oauthError, setOauthError] = useState<string | null>(null);
 
@@ -66,13 +85,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [manualOnly, setManualOnly] = useState(false);
   const [restoringId, setRestoringId] = useState<number | null>(null);
 
+  const en = lang === "en";
+
   const reasonLabel = (r: string) => {
-    if (r === "manual_skip") return lang === "en" ? "Hidden manually" : "R\u0119cznie ukryta";
-    if (r === "manual_played") return lang === "en" ? "Marked played" : "Oznaczona jako zagrana";
-    if (r === "played_top") return lang === "en" ? "Played (Top 100)" : "Zagrana (Top 100)";
-    if (r === "played_recent") return lang === "en" ? "Played (recent)" : "Zagrana (ostatnie)";
-    if (r === "played_api" || r === "api_played") return lang === "en" ? "Played (osu!)" : "Zagrana (osu!)";
-    if (r === "lazer") return lang === "en" ? "In osu! library" : "W bibliotece osu!";
+    if (r === "manual_skip") return en ? "Hidden manually" : "R\u0119cznie ukryta";
+    if (r === "manual_played") return en ? "Marked played" : "Oznaczona jako zagrana";
+    if (r === "played_top") return en ? "Played (Top 100)" : "Zagrana (Top 100)";
+    if (r === "played_recent") return en ? "Played (recent)" : "Zagrana (ostatnie)";
+    if (r === "played_api" || r === "api_played") return en ? "Played (osu!)" : "Zagrana (osu!)";
+    if (r === "lazer") return en ? "In osu! library" : "W bibliotece osu!";
     return r;
   };
 
@@ -116,12 +137,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
   }, [hiddenItems, hiddenQuery, manualOnly, lang]);
 
+  const handleOauthConnect = async () => {
+    setOauthError(null);
+    setOauthBusy(true);
+    try {
+      await invoke("connect_with_osu_browser");
+      window.location.reload();
+    } catch (err) {
+      setOauthError(typeof err === "string" ? err : String(err));
+      setOauthBusy(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSaveError(null);
     setBusy(true);
     try {
-      await onSaveConfig(username, clientId, clientSecret, lazerPath);
+      if (manualOpen) {
+        await onSaveConfig(username, clientId, clientSecret, lazerPath);
+      } else {
+        await invoke("save_lazer_path", {
+          lazerPath: lazerPath.trim() ? lazerPath.trim() : null,
+        });
+      }
       onClose();
+    } catch (err) {
+      setSaveError(typeof err === "string" ? err : String(err));
     } finally {
       setBusy(false);
     }
@@ -163,77 +205,147 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 4 }}>
+        {/* Account connection status */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {isConnected ? (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                padding: "10px 12px",
+                borderRadius: 12,
+                background: "rgba(74,222,128,0.09)",
+                border: "1px solid rgba(74,222,128,0.28)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                {config.avatar_url ? (
+                  <img
+                    src={config.avatar_url}
+                    alt=""
+                    style={{ width: 34, height: 34, borderRadius: 9, objectFit: "cover", flexShrink: 0 }}
+                  />
+                ) : (
+                  <CheckCircle2 size={20} color="#4ade80" style={{ flexShrink: 0 }} />
+                )}
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13.5, fontWeight: 700, color: "#ecfdf5" }}>
+                    <CheckCircle2 size={14} color="#4ade80" style={{ flexShrink: 0 }} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {en ? `Connected: ${config.username}` : `Po\u0142\u0105czono: ${config.username}`}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {hasManualKeys
+                      ? (en ? "Using manual API keys" : "Logowanie w\u0142asnym kluczem API")
+                      : (en ? "Signed in via osu! (1 click)" : "Po\u0142\u0105czono przez osu! (1 klik)")}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={oauthBusy || busy}
+                style={{ flexShrink: 0, padding: "6px 10px", fontSize: 11.5 }}
+                onClick={() => void handleOauthConnect()}
+              >
+                {oauthBusy ? <Loader2 size={13} style={{ animation: "spin 1s linear infinite" }} /> : <ExternalLink size={13} />}
+                {oauthBusy
+                  ? (en ? "Waiting..." : "Czekam...")
+                  : (en ? "Switch" : "Zmie\u0144 konto")}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={oauthBusy || busy}
+              style={{ width: "100%", justifyContent: "center" }}
+              onClick={() => void handleOauthConnect()}
+            >
+              {oauthBusy ? (
+                <>
+                  <Loader2 size={15} style={{ animation: "spin 1s linear infinite" }} />
+                  {en ? "Waiting for browser..." : "Czekam na przegl\u0105dark\u0119..."}
+                </>
+              ) : (
+                <>
+                  <ExternalLink size={15} />
+                  {en ? "Connect with osu! (browser, 1 click)" : "Po\u0142\u0105cz z osu! (przegl\u0105darka, 1 klik)"}
+                </>
+              )}
+            </button>
+          )}
+          {oauthError && <div style={{ fontSize: 12, color: "#fca5a5" }}>{oauthError}</div>}
+        </div>
+
+        {/* Collapsible manual API keys */}
+        <div style={{ borderRadius: 10, border: "1px solid rgba(255,255,255,0.07)", background: "rgba(255,255,255,0.025)", overflow: "hidden" }}>
           <button
             type="button"
-            className="btn-primary"
-            disabled={oauthBusy || busy}
-            style={{ width: "100%", justifyContent: "center" }}
-            onClick={async () => {
-              setOauthError(null);
-              setOauthBusy(true);
-              try {
-                await invoke("connect_with_osu_browser");
-                window.location.reload();
-              } catch (err) {
-                setOauthError(typeof err === "string" ? err : String(err));
-                setOauthBusy(false);
-              }
+            onClick={() => setManualOpen((v) => !v)}
+            style={{
+              width: "100%",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "8px 12px",
+              background: "transparent",
+              border: "none",
+              color: "var(--text-muted)",
+              fontSize: 12,
+              fontWeight: 500,
+              cursor: "pointer",
             }}
           >
-            {oauthBusy ? (
-              <>
-                <Loader2 size={15} style={{ animation: "spin 1s linear infinite" }} />
-                {lang === "en" ? "Waiting for browser..." : "Czekam na przegl\u0105dark\u0119..."}
-              </>
-            ) : (
-              <>
-                <ExternalLink size={15} />
-                {lang === "en" ? "Connect with osu! (browser, 1 click)" : "Po\u0142\u0105cz z osu! (przegl\u0105darka, 1 klik)"}
-              </>
-            )}
+            <span>
+              {en ? "Advanced (manual API keys)" : "Zaawansowane (w\u0142asne klucze API)"}
+            </span>
+            {manualOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           </button>
-          {oauthError && <div style={{ fontSize: 12, color: "#fca5a5" }}>{oauthError}</div>}
-          <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
-            {lang === "en" ? "Or keep your manual API keys below:" : "Albo zostaw poni\u017cej w\u0142asne klucze API:"}
-          </div>
-        </div>
 
-        <div className="form-field">
-          <label>{t("osuUsernameLabel")}</label>
-          <input
-            type="text"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            required
-          />
-        </div>
+          {manualOpen && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, padding: "4px 12px 12px" }}>
+              <div className="form-field">
+                <label>{t("osuUsernameLabel")}</label>
+                <input
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  required={manualOpen}
+                />
+              </div>
 
-        <div className="form-field">
-          <label>{t("clientIdLabel")}</label>
-          <input
-            type="text"
-            value={clientId}
-            onChange={(e) => setClientId(e.target.value)}
-            required
-          />
-        </div>
+              <div className="form-field">
+                <label>{t("clientIdLabel")}</label>
+                <input
+                  type="text"
+                  value={clientId}
+                  onChange={(e) => setClientId(e.target.value)}
+                  required={manualOpen}
+                />
+              </div>
 
-        <div className="form-field">
-          <label>
-            {t("clientSecretLabel")} {config.has_client_secret ? t("clientSecretSavedNote") : ""}
-          </label>
-          <input
-            type="password"
-            value={clientSecret}
-            placeholder={
-              config.has_client_secret
-                ? t("clientSecretKeepPlaceholder")
-                : t("clientSecretPlaceholder")
-            }
-            onChange={(e) => setClientSecret(e.target.value)}
-            required={!config.has_client_secret}
-          />
+              <div className="form-field">
+                <label>
+                  {t("clientSecretLabel")} {config.has_client_secret ? t("clientSecretSavedNote") : ""}
+                </label>
+                <input
+                  type="password"
+                  value={clientSecret}
+                  placeholder={
+                    config.has_client_secret
+                      ? t("clientSecretKeepPlaceholder")
+                      : t("clientSecretPlaceholder")
+                  }
+                  onChange={(e) => setClientSecret(e.target.value)}
+                  required={manualOpen && !config.has_client_secret}
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="form-field">
@@ -328,7 +440,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onClick={() => void openHiddenManager()}
           >
             <EyeOff size={14} />
-            {lang === "en" ? "Hidden maps" : "Ukryte mapy"} ({dismissedCount})
+            {en ? "Hidden maps" : "Ukryte mapy"} ({dismissedCount})
           </button>
         </div>
 
@@ -351,9 +463,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         ) : null}
 
+        {saveError && <div style={{ fontSize: 12, color: "#fca5a5" }}>{saveError}</div>}
+
         <button type="submit" className="btn-primary" disabled={busy}>
           {busy ? <Loader2 size={15} style={{ animation: "spin 1s linear infinite" }} /> : null}
-          {t("saveAndConnectBtn")}
+          {manualOpen
+            ? t("saveAndConnectBtn")
+            : (en ? "Save settings" : "Zapisz ustawienia")}
         </button>
       </form>
 
@@ -394,7 +510,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                 <EyeOff size={16} color="#f472b6" style={{ flexShrink: 0 }} />
                 <strong style={{ fontSize: 15 }}>
-                  {lang === "en" ? `Hidden maps (${hiddenItems.length})` : `Ukryte mapy (${hiddenItems.length})`}
+                  {en ? `Hidden maps (${hiddenItems.length})` : `Ukryte mapy (${hiddenItems.length})`}
                 </strong>
               </div>
               <button
@@ -417,7 +533,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onKeyDown={(e) => {
                     if (e.key === "Enter") e.preventDefault();
                   }}
-                  placeholder={lang === "en" ? "Search title, artist, diff, style, reason or ID..." : "Szukaj: tytu\u0142, artysta, poziom, styl, pow\u00f3d lub ID..."}
+                  placeholder={en ? "Search title, artist, diff, style, reason or ID..." : "Szukaj: tytu\u0142, artysta, poziom, styl, pow\u00f3d lub ID..."}
                   style={{ flex: 1, minWidth: 0, background: "transparent", border: "none", outline: "none", color: "var(--text)", fontSize: 13 }}
                   autoFocus
                 />
@@ -434,7 +550,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   checked={manualOnly}
                   onChange={(e) => setManualOnly(e.target.checked)}
                 />
-                <span>{lang === "en" ? "Manually hidden only" : "Tylko r\u0119cznie ukryte"}</span>
+                <span>{en ? "Manually hidden only" : "Tylko r\u0119cznie ukryte"}</span>
               </label>
             </div>
 
@@ -444,14 +560,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div style={{ padding: 28, textAlign: "center", flexShrink: 0 }}>
                 <Loader2 size={18} style={{ animation: "spin 1s linear infinite" }} />
                 <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 6 }}>
-                  {lang === "en" ? "Loading hidden maps..." : "\u0141aduj\u0119 ukryte mapy..."}
+                  {en ? "Loading hidden maps..." : "\u0141aduj\u0119 ukryte mapy..."}
                 </div>
               </div>
             ) : filteredHidden.length === 0 ? (
               <div style={{ padding: 24, textAlign: "center", color: "var(--text-muted)", fontSize: 13, flexShrink: 0 }}>
                 {hiddenItems.length === 0
-                  ? (lang === "en" ? "No hidden maps right now." : "Brak ukrytych map.")
-                  : (lang === "en" ? "No maps match your search." : "Brak map pasuj\u0105cych do wyszukiwania.")}
+                  ? (en ? "No hidden maps right now." : "Brak ukrytych map.")
+                  : (en ? "No maps match your search." : "Brak map pasuj\u0105cych do wyszukiwania.")}
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", flexWrap: "nowrap", gap: 8, overflowY: "auto", overflowX: "hidden", flex: "0 1 auto", minHeight: 0, paddingRight: 4 }}>
@@ -494,7 +610,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onClick={() => void handleRestoreOne(m.beatmap_id)}
                       >
                         {restoringId === m.beatmap_id ? <Loader2 size={12} style={{ animation: "spin 1s linear infinite" }} /> : <RotateCcw size={12} />}
-                        {lang === "en" ? "Restore" : "Przywr\u00f3\u0107"}
+                        {en ? "Restore" : "Przywr\u00f3\u0107"}
                       </button>
                     </div>
                   </div>
@@ -505,8 +621,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", flexShrink: 0, paddingTop: 4, borderTop: "1px solid rgba(255,255,255,0.07)" }}>
               <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
                 {(hiddenQuery.trim() || manualOnly)
-                  ? (lang === "en" ? `Showing ${filteredHidden.length} of ${hiddenItems.length}` : `Pokazano ${filteredHidden.length} z ${hiddenItems.length}`)
-                  : (lang === "en" ? `${hiddenItems.length} total` : `\u0141\u0105cznie: ${hiddenItems.length}`)}
+                  ? (en ? `Showing ${filteredHidden.length} of ${hiddenItems.length}` : `Pokazano ${filteredHidden.length} z ${hiddenItems.length}`)
+                  : (en ? `${hiddenItems.length} total` : `\u0141\u0105cznie: ${hiddenItems.length}`)}
               </span>
               <button
                 type="button"
@@ -524,7 +640,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }}
               >
                 <Trash2 size={13} />
-                {lang === "en" ? "Restore all" : "Przywr\u00f3\u0107 wszystkie"} ({hiddenItems.length})
+                {en ? "Restore all" : "Przywr\u00f3\u0107 wszystkie"} ({hiddenItems.length})
               </button>
             </div>
           </div>

@@ -77,6 +77,7 @@ interface WorkerOk {
     ln_tail_avg_ms: number | null;
     ln_tail_bad: number;
     ln_tail_miss: number;
+    pause_count: number;
   };
 }
 
@@ -446,6 +447,7 @@ function analyze(req: WorkerRequest): WorkerOk | WorkerSkip {
       ln_tail_avg_ms: lnHasSeparate && tailOff.length ? Number(mean(tailOff).toFixed(2)) : null,
       ln_tail_bad: lnHasSeparate ? tailBad : 0,
       ln_tail_miss: lnHasSeparate ? tailMiss : 0,
+      pause_count: Array.isArray(meta.pauses) ? meta.pauses.length : 0,
     },
   };
 }
