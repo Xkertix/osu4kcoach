@@ -523,9 +523,9 @@ fn build_practice_plan_with_adaptive(
         let comfort_sr = (base_comfort_sr + total_adapt * 0.42).max(1.2);
         let raw_dan_est = if !dans.is_empty() {
             dans.sort_by(|a, b| b.total_cmp(a));
-            let take_n = dans.len().min(10);
+            let take_n = dans.len().min(5);
             let top_avg = dans[..take_n].iter().sum::<f64>() / take_n as f64;
-            if dans.len() >= 4 { top_avg } else { 0.55 * top_avg + 0.45 * (ref_dan - 0.25) }
+            if dans.len() >= 3 { top_avg } else { 0.55 * top_avg + 0.45 * (ref_dan - 0.25) }
         } else { ref_dan.max(1.5) };
         let base_comfort_dan = if dans.len() < 4 { raw_dan_est.clamp((ref_dan - 0.65).max(1.5), ref_dan + 1.10) } else { raw_dan_est.clamp((ref_dan - 1.20).max(1.5), ref_dan + 1.25) };
         let comfort_dan = (base_comfort_dan + total_adapt).clamp(1.0, 20.0);
@@ -1174,6 +1174,32 @@ fn pick_fs_budget(
     )
 }
 
+fn is_already_rated_or_marathon(version: &str, title: &str) -> bool {
+    let v = version.to_ascii_lowercase();
+    let t = title.to_ascii_lowercase();
+    for pat in [
+        "marathon", "x1.1", "x1.2", "x1.3", "x1.4", "x1.5",
+        "1.1x", "1.2x", "1.3x", "1.4x", "1.5x",
+    ] {
+        if v.contains(pat) || t.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_non_standard_od_or_rate_tag(version: &str, title: &str) -> bool {
+    let v = version.to_ascii_lowercase();
+    let t = title.to_ascii_lowercase();
+    is_already_rated_or_marathon(&v, &t)
+        || v.contains("od9")
+        || v.contains("od9.5")
+        || v.contains("od10")
+        || v.contains("0.85x")
+        || v.contains("0.9x")
+        || v.contains("0.95x")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pick_fs_budget_with_skills(
     blk: &str, role: &str, tacc: f64, rp: i32, req_sk: Option<&str>, want_ln: bool, tdan: f64, fb_sr: f64,
@@ -1191,8 +1217,17 @@ fn pick_fs_budget_with_skills(
             if dism.contains(&c.beatmap_id) || blocked.contains(&c.beatmap_id) { continue; }
             if c.title.to_ascii_lowercase().contains("vibro") || c.version.to_ascii_lowercase().contains("vibro") { continue; }
             let eff_st = statuses.get(&c.beatmap_id).filter(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or(c.status.as_str());
-            if !matches!(eff_st.to_ascii_lowercase().as_str(), "ranked" | "approved" | "loved" | "1" | "2" | "4") { continue; }
+            let eff_st_low = eff_st.to_ascii_lowercase();
+            let is_ranked = matches!(eff_st_low.as_str(), "ranked" | "approved" | "1" | "2");
+            let is_loved = matches!(eff_st_low.as_str(), "loved" | "4");
+            if !is_ranked && !is_loved { continue; }
             if c.total_length < min_len || c.total_length > max_len { continue; }
+            // Hard brake on uprated Push charts: no marathons, no stacking rate, no high-BPM boost.
+            if rp > 100 {
+                if c.total_length > 195 { continue; }
+                if c.bpm > 230.0 || c.bpm * ((rp as f64) / 100.0) > 245.0 { continue; }
+                if is_already_rated_or_marathon(&c.version, &c.title) { continue; }
+            }
             let est = fs_est_secs(c.total_length, rp);
             if let Some(max_e) = max_est_secs {
                 if est > max_e { continue; }
@@ -1205,21 +1240,36 @@ fn pick_fs_budget_with_skills(
             } else if !want_ln && c.ln_percent > 28.0 { continue; }
             let sr = sr100.get(&c.beatmap_id).copied().unwrap_or(c.star_rating);
             if sr <= 0.5 { continue; }
+            // Hard SR ceiling in Finisher so generous dan-calc badges never slip heavy charts into a 97% block.
+            if blk == "finisher" && sr > fb_sr + 0.55 + (if w >= 1.75 { 0.35 } else { 0.0 }) { continue; }
             let rsh = if rp > 100 { ((rp - 100) as f64) * 0.055 } else { 0.0 };
             let di = dans.get(&(c.beatmap_id, 100)).map(|d| resolve_dan_entry(d, c.ln_percent));
-            let (dv_o, is_ln, dlbl) = match di { Some((v, l, n)) => (Some(v + rsh), l, Some(n)), None => (None, sk == "ln", None) };
-            let eff_tdan = if blk == "push" && req_sk.is_none() {
-                skill_dans
-                    .get(&sk)
-                    .map(|&sk_c| (sk_c + 0.75).min(tdan))
+            let (dv_o, is_ln, dlbl) = match di {
+                Some((v, l, n)) => {
+                    let lbl = if rp > 100 { dan_label_from_num(v + rsh, l) } else { n };
+                    (Some(v + rsh), l, Some(lbl))
+                }
+                None => (None, sk == "ln", None),
+            };
+            let sk_c_opt = skill_dans.get(&sk).copied();
+            let eff_tdan = if blk == "push" {
+                sk_c_opt
+                    .map(|sk_c| (sk_c + 0.65).min(tdan))
+                    .unwrap_or(tdan)
+            } else if blk == "finisher" {
+                sk_c_opt
+                    .map(|sk_c| (sk_c - 0.35).min(tdan))
                     .unwrap_or(tdan)
             } else {
                 tdan
             };
             let pen = if let Some(dv) = dv_o {
-                if blk == "push" && req_sk.is_none() {
-                    if let Some(&sk_c) = skill_dans.get(&sk) {
-                        if dv > sk_c + 1.15 { continue; }
+                if let Some(sk_c) = sk_c_opt {
+                    if blk == "push" {
+                        let extra_cap = if sk == "cj" && req_sk != Some("cj") { 0.45 } else { 0.85 };
+                        if dv > sk_c + extra_cap { continue; }
+                    } else if blk == "finisher" {
+                        if dv > sk_c - 0.10 { continue; }
                     }
                 }
                 if (want_ln && !is_ln && c.ln_percent < 45.0) || (!want_ln && is_ln && c.ln_percent >= 45.0) || (dv - eff_tdan).abs() > 0.45 + w { continue; }
@@ -1243,7 +1293,19 @@ fn pick_fs_budget_with_skills(
             } else {
                 0.0
             };
-            let q = ((c.play_count.max(1) as f64).log10() * 2.2).min(14.0) + if ok { -28.0 } else { 14.0 } + if in_l { 6.0 } else { 0.0 } + if dv_o.is_some() { 8.0 } else { 0.0 } + stam_bonus;
+            let status_bonus = if is_ranked {
+                if blk == "finisher" || blk == "push" { 7.0 } else { 3.0 }
+            } else if has_non_standard_od_or_rate_tag(&c.version, &c.title) {
+                -10.0
+            } else {
+                -2.0
+            };
+            let style_flow_pen = if blk == "finisher" && sk == "cj" && req_sk != Some("cj") {
+                25.0
+            } else {
+                0.0
+            };
+            let q = ((c.play_count.max(1) as f64).log10() * 2.2).min(14.0) + if ok { -28.0 } else { 14.0 } + if in_l { 6.0 } else { 0.0 } + if dv_o.is_some() { 8.0 } else { 0.0 } + stam_bonus + status_bonus - style_flow_pen;
             pool.push((q - pen - len_pen, FullSessionItem {
                 block: blk.to_string(), beatmap_id: c.beatmap_id, beatmapset_id: c.beatmapset_id,
                 role: role.to_string(), target_acc: tacc, target_rate_pct: rp, skill: sk, dan_label: dlbl,
@@ -1410,9 +1472,9 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
         let ideal = if must { Some((rem / ((min_f - cnt_f) as f64)).clamp(90.0, 200.0)) } else if rem <= 260.0 { Some(rem.max(90.0)) } else { None };
         let min_len = if mode == "short" || !must { 65 } else { 90 };
         let sd = seed.wrapping_add(300 + cnt_f * 23);
-        let picked = pick_fs_budget("finisher", "finisher", 97.0, 100, None, wln, ((if wln { dp.ln_dan } else { dp.rc_dan }) - 0.35).max(1.5), (dp.global_comfort_sr - 0.25).max(1.2), None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, fin_max_len, max_e, ideal, &statuses, stamina_nudge)
-            .or_else(|| if min_len > 65 { pick_fs_budget("finisher", "finisher", 97.0, 100, None, wln, ((if wln { dp.ln_dan } else { dp.rc_dan }) - 0.35).max(1.5), (dp.global_comfort_sr - 0.25).max(1.2), None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge) } else { None })
-            .or_else(|| pick_fs_budget("finisher", "finisher", 97.0, 100, None, wln, ((if wln { dp.ln_dan } else { dp.rc_dan }) - 0.35).max(1.5), (dp.global_comfort_sr - 0.25).max(1.2), None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge));
+        let picked = pick_fs_budget_with_skills("finisher", "finisher", 97.0, 100, None, wln, ((if wln { dp.ln_dan } else { dp.rc_dan }) - 0.35).max(1.5), (dp.global_comfort_sr - 0.25).max(1.2), None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans)
+            .or_else(|| if min_len > 65 { pick_fs_budget_with_skills("finisher", "finisher", 97.0, 100, None, wln, ((if wln { dp.ln_dan } else { dp.rc_dan }) - 0.35).max(1.5), (dp.global_comfort_sr - 0.25).max(1.2), None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans) } else { None })
+            .or_else(|| pick_fs_budget_with_skills("finisher", "finisher", 97.0, 100, None, wln, ((if wln { dp.ln_dan } else { dp.rc_dan }) - 0.35).max(1.5), (dp.global_comfort_sr - 0.25).max(1.2), None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans));
         if let Some(it) = picked { sec_f += fs_est_secs(it.total_length, it.target_rate_pct); if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); } items.push(it); cnt_f += 1; } else { break; }
     }
     let (mut total_est, mut bf) = (sec_w + sec_p + sec_f, 0usize);
@@ -1420,7 +1482,7 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
         let rem = target_total - total_est;
         let (max_e, ideal, sd) = (Some((rem + 120.0).max(90.0)), Some(rem.max(90.0)), seed.wrapping_add(400 + bf * 29));
         let extra = pick_fs_budget("weakness", "focus", w_tacc, 100, Some(&fsk), wln, wt, sk_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, base_max_len, max_e, ideal, &statuses, stamina_nudge)
-            .or_else(|| pick_fs_budget("finisher", "finisher", 97.0, 100, None, wln, ((if wln { dp.ln_dan } else { dp.rc_dan }) - 0.35).max(1.5), (dp.global_comfort_sr - 0.25).max(1.2), None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(7), 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge));
+            .or_else(|| pick_fs_budget_with_skills("finisher", "finisher", 97.0, 100, None, wln, ((if wln { dp.ln_dan } else { dp.rc_dan }) - 0.35).max(1.5), (dp.global_comfort_sr - 0.25).max(1.2), None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(7), 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans));
         if let Some(it) = extra {
             total_est += fs_est_secs(it.total_length, it.target_rate_pct);
             if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); }
@@ -1465,8 +1527,9 @@ pub fn reroll_full_session_map(state: &AppState, beatmap_id: i64) -> Result<Full
     let max_len = if old.block == "finisher" { 210 } else if pl.length_mode == "long" { 360 } else if pl.length_mode == "short" { 240 } else { 290 };
     let min_len = if old.block == "push" { if pl.length_mode == "short" { 90 } else if pl.length_mode == "long" { 135 } else { 115 } } else { 65 };
     let reroll_stamina = load_replay_coach_cue(&state.db).is_some_and(|c| c.stamina_nudge_active);
-    let rep = pick_fs_budget(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, min_len, max_len, None, None, &statuses, reroll_stamina)
-        .or_else(|| pick_fs_budget(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, 65, max_len, None, None, &statuses, reroll_stamina))
+    let skill_dans: HashMap<String, f64> = pl.priorities.iter().map(|p| (p.skill.clone(), p.comfort_dan)).collect();
+    let rep = pick_fs_budget_with_skills(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, min_len, max_len, None, None, &statuses, reroll_stamina, &skill_dans)
+        .or_else(|| pick_fs_budget_with_skills(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, 65, max_len, None, None, &statuses, reroll_stamina, &skill_dans))
         .ok_or_else(|| "Brak innej pasuj\u{0105}cej mapy.".to_string())?;
     pl.manual_done_ids.retain(|&id| id != beatmap_id);
     pl.items[idx] = rep;
@@ -1501,5 +1564,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn mk_meta(id: i64, title: &str, version: &str, status: &str, sr: f64, bpm: f64, len: i64, style: &str) -> CachedMapAnalysis {
+        CachedMapAnalysis {
+            beatmap_id: id, beatmapset_id: 2000 + id, title: title.to_string(), artist: "A".to_string(),
+            version: version.to_string(), creator: "M".to_string(), status: status.to_string(),
+            star_rating: sr, bpm, total_length: len, hit_length: (len - 5).max(1),
+            genre_id: 0, genre_name: String::new(), language_id: 0, language_name: String::new(),
+            tags: String::new(), favourite_count: 100, play_count: 50_000,
+            avg_nps: 12.0, peak_nps: 18.0, ln_percent: 5.0,
+            chordjack_score: 20.0, speedjack_score: 10.0, stream_score: 20.0, tech_score: 10.0,
+            style_label: style.to_string(), density_profile: Vec::new(),
+        }
+    }
+
+    fn mk_dan_rec(id: i64, raw: f64, label: &str) -> DanEstimateRecord {
+        DanEstimateRecord {
+            beatmap_id: id, rate_pct: 100, family: "rice".to_string(), display_name: label.to_string(),
+            raw_dan: raw, confidence: 0.8, rice_raw_dan: Some(raw), rice_display_name: Some(label.to_string()),
+            ln_raw_dan: None, ln_display_name: None, is_hybrid: false, primary_tile: String::new(),
+            tiles_json: "[]".to_string(), msd_json: "[]".to_string(), ln_ratio: 0.05,
+        }
+    }
+
+    #[test]
+    fn push_uprate_blocks_marathon_high_bpm_and_updates_dan_label() {
+        let meta = vec![
+            mk_meta(1, "Ice Angel", "Marathon x1.4", "loved", 6.13, 247.0, 241, "js"),
+            mk_meta(2, "Clean JS", "Another", "ranked", 5.60, 195.0, 130, "js"),
+        ];
+        let mut styles = HashMap::new();
+        styles.insert(1, "js".to_string());
+        styles.insert(2, "js".to_string());
+        let mut dans = HashMap::new();
+        dans.insert((1, 100), mk_dan_rec(1, 11.4, "alpha++"));
+        dans.insert((2, 100), mk_dan_rec(2, 11.2, "alpha+"));
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("js".to_string(), 11.0);
+
+        let picked = pick_fs_budget_with_skills(
+            "push", "push", 94.0, 105, Some("js"), false, 11.5, 5.8,
+            None, &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &meta, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
+            90, 290, None, None, &HashMap::new(), false, &skill_dans,
+        ).expect("should pick Clean JS");
+
+        assert_eq!(picked.beatmap_id, 2);
+        // 11.2 + (5 * 0.055) = 11.475 -> RC Alpha++
+        assert_eq!(picked.dan_label.as_deref(), Some("RC Alpha++"));
+    }
+
+    #[test]
+    fn finisher_blocks_heavy_cj_and_enforces_sr_and_style_ceiling() {
+        let meta = vec![
+            mk_meta(10, "Haruka", "Moment x1.4", "loved", 6.01, 200.0, 120, "cj"),
+            mk_meta(11, "Attack of the Killer Queen", "Insane", "ranked", 5.20, 165.0, 120, "hs"),
+        ];
+        let mut styles = HashMap::new();
+        styles.insert(10, "cj".to_string());
+        styles.insert(11, "hs".to_string());
+        let mut dans = HashMap::new();
+        dans.insert((10, 100), mk_dan_rec(10, 10.65, "alpha--"));
+        dans.insert((11, 100), mk_dan_rec(11, 10.35, "alpha--"));
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("cj".to_string(), 10.4);
+        skill_dans.insert("hs".to_string(), 10.8);
+
+        let picked = pick_fs_budget_with_skills(
+            "finisher", "finisher", 97.0, 100, None, false, 10.5, 5.25,
+            None, &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &meta, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
+            65, 210, None, None, &HashMap::new(), false, &skill_dans,
+        ).expect("should pick steady HS map");
+
+        assert_eq!(picked.beatmap_id, 11);
+    }
+
+    #[test]
+    fn non_cj_push_caps_cj_below_beta_spike() {
+        let meta = vec![
+            mk_meta(20, "S.A.T.E.L.L.I.T.E.", "Hard", "loved", 6.24, 180.0, 120, "cj"),
+        ];
+        let mut styles = HashMap::new();
+        styles.insert(20, "cj".to_string());
+        let mut dans = HashMap::new();
+        dans.insert((20, 100), mk_dan_rec(20, 11.65, "beta--"));
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("cj".to_string(), 10.6); // 11.65 > 10.6 + 0.45
+
+        let picked = pick_fs_budget_with_skills(
+            "push", "push", 94.0, 100, None, false, 11.7, 6.0,
+            None, &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &meta, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
+            90, 290, None, None, &HashMap::new(), false, &skill_dans,
+        );
+
+        assert!(picked.is_none());
     }
 }
