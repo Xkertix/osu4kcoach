@@ -2,7 +2,15 @@
 
 Personal coach, training planner, `.osr` replay analyzer and 4K beatmap finder for **osu!lazer** (Windows, PL/EN).
 
-**[Download latest release (v0.8.0)](https://github.com/Xkertix/osu4kcoach/releases/latest)**
+**[Download latest release (v0.8.2)](https://github.com/Xkertix/osu4kcoach/releases/latest)**
+
+## Screenshots
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/0eb00c63-0ce4-4bcb-9cc9-862ec0045353" />
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/2e4a4443-05f9-45e7-9ba7-24aaded6064b" />
+<img width="1489" height="904" alt="image" src="https://github.com/user-attachments/assets/8ab15d31-649d-4ccc-87b2-b4cda8bc287f" />
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/26a095bb-0521-4c80-a2d2-44c749215e95" />
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/86864e5d-0a95-41b3-ad3f-ae8937349959" />
+
 
 ## Installation
 Download **`osu4kcoach-installer.exe`** from the latest release.
