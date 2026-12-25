@@ -25,3 +25,11 @@ src-tauri/gen/schemas/
 *.sqlite3
 .env
 .env.*
+# Local backups, build outputs & scratch files
+*.backup*
+.backup_*/
+installer/target/
+coach-code.txt
+*_audit.txt
+apply_autosync.ps1
+apply_v031.ps1

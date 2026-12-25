@@ -1,28 +1,38 @@
 # osu!mania 4K Coach
 
-Personal coach and 4K beatmap finder for **osu!lazer** (Windows, PL/EN).
+Personal coach, training planner, `.osr` replay analyzer and 4K beatmap finder for **osu!lazer** (Windows, PL/EN).
 
-**[Download latest version (Windows)](https://github.com/Xkertix/osu4kcoach/releases/latest)**
+**[Download latest release (v0.8.0)](https://github.com/Xkertix/osu4kcoach/releases/latest)**
 
-## Features
-- 3-stage **Warmup** matched to your comfort SR
-- **PP Farm** with *Current Form* / *Top 100 Records* and *Chill / Normal / Tryhard*
-- Built-in **mania-tracker** engine (`dan-calc`, MinaCalc, Sunny)
-- **Dans** browser — filter 4K Rice & LN maps by exact Dan level and skillset
-- **Push (1.00x)**, **Rate Adjust**, **Discover**, **Lucky Map**
-- Audio preview on every map card across all tabs
-- **Queue + Search** (fuzzy local search + direct `.osu` download from osu! API)
-- One-click update notifications from GitHub Releases
+## Installation
+Download **`osu4kcoach-installer.exe`** from the latest release.
+- Installs locally for the current user (`%LOCALAPPDATA%\osu!mania 4K Coach`) and preserves your scores and settings across updates.
+- From **v0.8.0** onward, in-app updates download `osu4kcoach-installer.exe`, close the app, install silently, and automatically launch the new version.
+- The classic `osu.mania.4K.Coach_*_x64-setup.exe` is also attached to releases for upgrading from older versions (`<= v0.7.5`).
+- The 4K map catalog (`catalog_4k.json.gz`) is downloaded and updated automatically in the background.
 
 ## First launch
-You need a free **Client ID** and **Client Secret** from your osu! account settings (*OAuth -> New OAuth Application*). Keys stay strictly locally on your PC.
+Click **Connect with osu!** (1-click OAuth via browser). Manual **Client ID / Client Secret** entry is still available as an optional fallback. Keys and tokens stay locally on your PC.
 
-Only download the `osu.mania.4K.Coach_*_x64-setup.exe` installer — the app automatically downloads and updates `catalog_4k.json.gz` in the background.
+## Features
+- **Warm-up** — 3-stage ramp-up matched to your comfort SR (clean Stage 1 without LN) plus per-skill indicators (`TECH`, `STAMINA`, `SPEED`, `CJ`, `LN`).
+- **Training** — daily full session with focus rotation, 14-day beatmapset deduplication, adaptive per-skill Dan progression, and per-skill ceilings in Push.
+- **Replay Diagnostics (`.osr`)** — background analysis of the last 30 days (early/late offset, stamina drop on longer maps, LN press vs release timing, denoised `<90%`, pause and incomplete-play filtering) fed directly into Training.
+- **PP Farm & Records** — *Current Form* / *Top 100 Records* with *Chill / Normal / Tryhard*, balanced Rice/LN recommendations, and visible Dan buffer range.
+- **Dans Browser** — built-in `mania-tracker` / `dan-calc` & `MinaCalc` ratings with a consistent `45%` Rice/LN split.
+- **Discovery & Tools** — Discover, Weekly New (`7d` / `14d`), Push (`1.00x`), Rate Adjust, Lucky Map, Similar Maps, Queue & Search with audio previews and live `NEW → Downloaded → Cleared` badges.
+- **Play-friendly background usage** — pauses CSS animations, heavy blurs, and background polling automatically while unfocused or hidden during osu!lazer gameplay.
+- **Anti-inflation filters** — excludes failed/incomplete plays, paused replays from diagnostics, excessive-miss passes from upward difficulty bumps, and non-representative mods (`NF`, `EZ`, `NR`, `HO`, `DA`, `AT`, `CN`, `RX`, `AP`, `WD`, `WU`).
 
-## Open-source licenses (MIT)
-Uses algorithms under the MIT License from:
+## Stack
+Tauri v2 · Rust · React / TypeScript · SQLite · standalone Rust installer (`tao` + `wry` wrapping silent NSIS)
+
+## License & Third-Party Notices
+The source code of **osu!mania 4K Coach** is publicly viewable in this repository, **all rights reserved** (no open-source license is granted for the application code itself).
+
+This project uses algorithms licensed under the **MIT License** from:
 - `aleju03/mania-tracker` (`dan-calc`, `prism`)
 - `LeoBlackMT/osumania_map_analyser`
 - `etternagame/etterna` (`MinaCalc`)
 
-Full license texts are available inside the app under *Open-source licenses (MIT)* and in `THIRD_PARTY_NOTICES.txt`.
+Full license texts are available inside the app and in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
