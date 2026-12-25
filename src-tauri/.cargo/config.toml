@@ -1,6 +1,5 @@
 [build]
 rustflags = [
-  "--remap-path-prefix=C:\\Users\\dawid=C:\\build",
   "-C",
   "link-arg=/PDBALTPATH:osu_mania_coach.pdb",
 ]

@@ -1844,6 +1844,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            updater::cleanup_stale_temp_installers();
             let data_dir = app
                 .path()
                 .app_local_data_dir()

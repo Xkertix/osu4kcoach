@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+            installer -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri app and NSIS installer
+        run: npx tauri build --bundles nsis
+
+      - name: Build custom installer wrapper
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = if ($tag -match '^v(.+)$') { $matches[1] } else { (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version }
+          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS setup exe not found" }
+          $env:OSU4K_NSIS_PAYLOAD = $nsis.FullName
+          $env:OSU4K_APP_VERSION = $ver
+          cargo build --release --manifest-path installer/Cargo.toml
+          $built = "installer/target/release/osu4kcoach-installer.exe"
+          if (-not (Test-Path $built)) { throw "Built installer wrapper not found: $built" }
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item $built "release-artifacts/osu4kcoach-installer-$ver.exe" -Force
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          Set-Location release-artifacts
+          Get-ChildItem -File *.exe | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 $_.Name).Hash.ToLower()
+            "$h  $($_.Name)"
+          } | Out-File -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+
+      - name: Carry over catalog_4k.json.gz from previous latest release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $prevTag = gh release view --repo "${{ github.repository }}" --json tagName -q .tagName 2>$null
+          if ($LASTEXITCODE -eq 0 -and $prevTag -and $prevTag.Trim() -ne "${{ github.ref_name }}") {
+            $tag = $prevTag.Trim()
+            Write-Host "Downloading catalog_4k.json.gz from previous release: $tag"
+            gh release download "$tag" --repo "${{ github.repository }}" --pattern "catalog_4k.json.gz" --dir release-artifacts --clobber
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "Warning: previous release $tag had no catalog_4k.json.gz (continuing)."
+              $global:LASTEXITCODE = 0
+            }
+          } else {
+            Write-Host "No previous release catalog to carry over."
+            $global:LASTEXITCODE = 0
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: |
+            release-artifacts/*.exe
+            release-artifacts/SHA256SUMS.txt
+            release-artifacts/catalog_4k.json.gz
+          generate_release_notes: true

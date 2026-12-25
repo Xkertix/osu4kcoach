@@ -2989,7 +2989,7 @@ mod tests {
             country_code: None,
             pp: Some(5000.0),
             global_rank: Some(1000),
-            lazer_path: Some("C:\\Users\\dawid\\AppData\\Roaming\\osu".to_string()),
+            lazer_path: Some("C:\\Users\\testuser\\AppData\\Roaming\\osu".to_string()),
         })
         .unwrap();
         db.replace_skill_profiles(&[crate::db::SkillProfileRecord {
@@ -3053,7 +3053,7 @@ mod tests {
             in_lazer_library: true,
             sha256_hash: "abc".to_string(),
             md5_hash: "def".to_string(),
-            osu_file_path: "C:\\Users\\dawid\\secret_path\\map.osu".to_string(),
+            osu_file_path: "C:\\Users\\testuser\\secret_path\\map.osu".to_string(),
             indexed_at: now,
         })
         .unwrap();
@@ -3123,7 +3123,7 @@ mod tests {
 
         assert!(!json_str.contains("SecretUser"));
         assert!(!json_str.contains("secret_token"));
-        assert!(!json_str.contains("dawid"));
+        assert!(!json_str.contains("testuser"));
         assert!(!json_str.contains("999111"));
         assert!(!json_str.contains("1002"));
 

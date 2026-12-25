@@ -176,22 +176,6 @@ fn kill_running_app() {
     }
 }
 
-fn schedule_temp_self_cleanup() {
-    #[cfg(target_os = "windows")]
-    {
-        let Ok(cur) = std::env::current_exe() else { return; };
-        let tmp = std::env::temp_dir();
-        if let (Ok(canon_cur), Ok(canon_tmp)) = (std::fs::canonicalize(&cur), std::fs::canonicalize(&tmp)) {
-            if canon_cur.starts_with(&canon_tmp) {
-                let exe_str = canon_cur.to_string_lossy().to_string();
-                let mut cmd = Command::new("cmd.exe");
-                cmd.args(["/C", &format!("ping 127.0.0.1 -n 3 > nul & del /f /q \"{exe_str}\"")]);
-                cmd.creation_flags(CREATE_NO_WINDOW);
-                let _ = cmd.spawn();
-            }
-        }
-    }
-}
 
 fn launch_installed_app() -> bool {
     let dir = resolve_install_dir();
@@ -342,9 +326,6 @@ fn start_install_worker(
                 send(UserEvent::Finished);
                 if opts.update_mode || auto_launch {
                     thread::sleep(Duration::from_millis(if launched { 800 } else { 1400 }));
-                    if opts.update_mode {
-                        schedule_temp_self_cleanup();
-                    }
                     send(UserEvent::ExitNow);
                 } else {
                     busy.store(false, Ordering::SeqCst);

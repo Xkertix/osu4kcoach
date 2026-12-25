@@ -56,12 +56,22 @@ pub struct CatalogImportSummary {
     pub statuses_updated: usize,
 }
 
+pub const MAX_CATALOG_GZ_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CATALOG_JSON_BYTES: u64 = 256 * 1024 * 1024;
+
 pub fn import_catalog_gz_bytes(db: &Database, gz_bytes: &[u8]) -> Result<CatalogImportSummary, String> {
-    let mut decoder = GzDecoder::new(gz_bytes);
+    if gz_bytes.len() > MAX_CATALOG_GZ_BYTES {
+        return Err("Plik catalog_4k.json.gz przekracza dozwolony rozmiar.".to_string());
+    }
+    let decoder = GzDecoder::new(gz_bytes);
     let mut json_bytes = Vec::new();
     decoder
+        .take(MAX_CATALOG_JSON_BYTES + 1)
         .read_to_end(&mut json_bytes)
         .map_err(|e| format!("Błąd rozpakowania catalog_4k.json.gz: {e}"))?;
+    if json_bytes.len() as u64 > MAX_CATALOG_JSON_BYTES {
+        return Err("Rozpakowany catalog_4k.json.gz przekracza bezpieczny limit rozmiaru.".to_string());
+    }
     let payload: CatalogPayload = serde_json::from_slice(&json_bytes)
         .map_err(|e| format!("Błąd odczytu JSON katalogu: {e}"))?;
 
