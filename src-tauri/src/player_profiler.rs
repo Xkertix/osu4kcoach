@@ -419,7 +419,10 @@ pub fn has_disqualifying_mod(mods_json: &str) -> bool {
             .as_str()
             .or_else(|| m.get("acronym").and_then(|x| x.as_str()))
             .unwrap_or("");
-        if acr.eq_ignore_ascii_case("NF") || acr.eq_ignore_ascii_case("EZ") {
+        if matches!(
+            acr.to_ascii_uppercase().as_str(),
+            "NF" | "EZ" | "NR" | "HO" | "DA" | "AT" | "CN" | "RX" | "AP" | "WD" | "WU"
+        ) {
             return true;
         }
     }

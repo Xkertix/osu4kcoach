@@ -779,13 +779,28 @@ function InnerApp() {
     [filters, mood, onlyNewUnplayed, discoverMaxDurationSec, mapsLimit, profile, t, translateBackend]
   );
 
-  // Poll shard / scan progress while running (StrictMode-safe)
+  // Poll shard / scan progress (focus-aware to keep CPU at ~0% while playing osu!)
   useEffect(() => {
     let cancelled = false;
+    let timer: number | undefined;
+    let isRunning = false;
+
+    const schedule = (delayMs: number) => {
+      if (cancelled) return;
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = window.setTimeout(() => { void poll(); }, delayMs);
+    };
+
     const poll = async () => {
+      if (cancelled) return;
+      const activeWindow = !document.hidden && document.hasFocus();
+      if (!activeWindow && !isRunning) {
+        return;
+      }
       try {
         const p = await invoke<ScanProgress>("get_scan_progress");
         if (!cancelled) {
+          isRunning = p.is_running;
           setScanProgress(p);
           if (!p.is_running) {
             setCancellingScan(false);
@@ -794,14 +809,41 @@ function InnerApp() {
       } catch {
         // ignore
       }
+      schedule(isRunning ? (activeWindow ? 900 : 3000) : 1800);
     };
+
+    const onWake = () => {
+      if (!cancelled && !document.hidden && document.hasFocus()) {
+        void poll();
+      }
+    };
+
+    window.addEventListener("focus", onWake);
+    document.addEventListener("visibilitychange", onWake);
     void poll();
-    const timer = window.setInterval(() => {
-      void poll();
-    }, 900);
+
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
+      window.removeEventListener("focus", onWake);
+      document.removeEventListener("visibilitychange", onWake);
+    };
+  }, []);
+
+  // Pause animations & heavy blurs when window is unfocused/hidden (0% GPU usage during gameplay)
+  useEffect(() => {
+    const syncActive = () => {
+      document.body.classList.toggle("app-inactive", document.hidden || !document.hasFocus());
+    };
+    syncActive();
+    window.addEventListener("focus", syncActive);
+    window.addEventListener("blur", syncActive);
+    document.addEventListener("visibilitychange", syncActive);
+    return () => {
+      window.removeEventListener("focus", syncActive);
+      window.removeEventListener("blur", syncActive);
+      document.removeEventListener("visibilitychange", syncActive);
+      document.body.classList.remove("app-inactive");
     };
   }, []);
 
@@ -1021,6 +1063,7 @@ function InnerApp() {
   useEffect(() => {
     if (!configured || !autoScanLazerEnabled) return;
     const timer = window.setInterval(() => {
+      if (document.hidden || !document.hasFocus()) return;
       void invoke<LazerScanSummary | null>("run_silent_lazer_scan")
         .then((sum) => {
           if (sum && sum.indexed_4k > 0) {

@@ -1197,9 +1197,9 @@ input[type="range"] {
 ::-webkit-scrollbar-thumb:hover { background: linear-gradient(180deg, rgba(168,85,247,0.8), rgba(244,114,182,0.78)); background-clip: content-box; }
 html { background-color: #0e0c16; }
 body { background-color: #0e0c16; background-image: none; isolation: isolate; }
-body::before { content: ""; position: fixed; inset: -15%; z-index: -1; pointer-events: none; background-image: radial-gradient(620px circle at 18% 18%, rgba(168,85,247,0.13), transparent 60%), radial-gradient(560px circle at 82% 24%, rgba(244,114,182,0.10), transparent 58%), radial-gradient(540px circle at 52% 88%, rgba(56,189,248,0.07), transparent 62%); will-change: transform; animation: auroraDrift 24s ease-in-out infinite; }
+body::before { content: ""; position: fixed; inset: -15%; z-index: -1; pointer-events: none; background-image: radial-gradient(620px circle at 18% 18%, rgba(168,85,247,0.13), transparent 60%), radial-gradient(560px circle at 82% 24%, rgba(244,114,182,0.10), transparent 58%), radial-gradient(540px circle at 52% 88%, rgba(56,189,248,0.07), transparent 62%); /* static ambient gradient for 0% idle GPU usage */ }
 .app-shell { overflow-x: clip; }
-.tab-stage { display: flex; flex-direction: column; gap: inherit; will-change: transform, opacity; }
+.tab-stage { display: flex; flex-direction: column; gap: inherit; }
 .tab-stage.tab-from-right { animation: tabInFromRight 0.38s cubic-bezier(0.22,1,0.36,1); }
 .tab-stage.tab-from-left { animation: tabInFromLeft 0.38s cubic-bezier(0.22,1,0.36,1); }
 .warmup-gate-card { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 12px; padding: 48px 24px; border-radius: 16px; background: linear-gradient(180deg, rgba(168,85,247,0.08), rgba(20,18,29,0.72)); border: 1px solid rgba(216,180,254,0.22); box-shadow: 0 12px 32px rgba(0,0,0,0.32), inset 0 1px 0 rgba(255,255,255,0.08); backdrop-filter: blur(12px); }
@@ -1235,9 +1235,9 @@ body::before { content: ""; position: fixed; inset: -15%; z-index: -1; pointer-e
 .badge.peers { box-shadow: 0 0 10px rgba(251,146,60,0.2); }
 .skill-pill { transition: transform 0.28s cubic-bezier(0.22,1,0.36,1), border-color 0.28s ease, box-shadow 0.28s ease; }
 .skill-pill:hover { transform: translateY(-2px); border-color: rgba(244,114,182,0.42); box-shadow: 0 6px 18px rgba(168,85,247,0.18); }
-.skill-fill { background: linear-gradient(90deg, #9333ea 0%, #c084fc 28%, #f472b6 50%, #c084fc 72%, #9333ea 100%) !important; background-size: 260% 100% !important; animation: skillFlow 5.5s ease-in-out infinite alternate !important; transition: width 0.65s cubic-bezier(0.22,1,0.36,1) !important; box-shadow: 0 0 10px rgba(244,114,182,0.32); }
+.skill-fill { background: linear-gradient(90deg, #9333ea 0%, #c084fc 28%, #f472b6 50%, #c084fc 72%, #9333ea 100%) !important; background-size: 260% 100% !important; transition: width 0.65s cubic-bezier(0.22,1,0.36,1) !important; box-shadow: 0 0 10px rgba(244,114,182,0.32); }
 .progress-dot { transition: transform 0.3s ease, background-color 0.3s ease, box-shadow 0.3s ease; }
-.progress-dot.done { animation: pulseDot 2.6s ease-in-out infinite; }
+.progress-dot.done { box-shadow: 0 0 0 3px rgba(74,222,128,0.18); }
 .audio-play-btn { transition: transform 0.2s cubic-bezier(0.22,1,0.36,1), box-shadow 0.25s ease; }
 .audio-play-btn:hover { transform: scale(1.08); }
 .audio-play-btn.playing { animation: pulsePlay 1.8s ease-in-out infinite; }
@@ -1250,5 +1250,16 @@ body::before { content: ""; position: fixed; inset: -15%; z-index: -1; pointer-e
 @media (prefers-reduced-motion: reduce) {
   body::before, .tab-stage, .btn-primary::after, .badge.done, .skill-fill, .progress-dot.done, .audio-play-btn.playing, .toast, .skeleton-card { animation: none !important; }
   .nav-active-pill, .nav-tab, .map-card, .btn-primary, .btn-secondary, .skill-pill, .pill-btn, .icon-btn { transition: none !important; }
+}
+body.app-inactive *, body.app-inactive *::before, body.app-inactive *::after {
+  animation-play-state: paused !important;
+}
+body.app-inactive .topbar,
+body.app-inactive .level-strip,
+body.app-inactive .warmup-bar,
+body.app-inactive .warmup-gate-card,
+body.app-inactive .toast {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 /* === END v0.3.6 Silky Motion & Sliding Tabs === */

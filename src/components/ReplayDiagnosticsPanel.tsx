@@ -260,7 +260,7 @@ export function useReplayDiagnosticsBackground(liveSyncVersion: number): ReplayD
 
   useEffect(() => {
     mountedRef.current = true;
-    const t = setTimeout(() => { void runBatch(false); }, 2500);
+    const t = setTimeout(() => { if (!document.hidden) void runBatch(false); }, 2500);
     return () => {
       mountedRef.current = false;
       clearTimeout(t);

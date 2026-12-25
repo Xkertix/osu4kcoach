@@ -1308,6 +1308,7 @@ pub fn recommend_pp_farm_with_mode(
                     && s.played_at >= cutoff_ts
                     && s.acc_305 >= 93.0
                     && !crate::player_profiler::has_disqualifying_mod(&s.mods_json)
+                    && crate::player_profiler::compute_misses_per_1k(s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss) <= 35.0
             })
             .filter_map(|s| {
                 let m = metrics_map.get(&(s.beatmap_id, s.rate_pct))?;
@@ -1325,6 +1326,7 @@ pub fn recommend_pp_farm_with_mode(
                     s.passed
                         && s.acc_305 >= 93.0
                         && !crate::player_profiler::has_disqualifying_mod(&s.mods_json)
+                        && crate::player_profiler::compute_misses_per_1k(s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss) <= 35.0
                 })
                 .collect();
             recent_candidates.sort_by(|a, b| {

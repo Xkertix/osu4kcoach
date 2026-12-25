@@ -190,7 +190,7 @@ fn sync_adaptive_from_all_scores(data_dir: &Path, db: &Database) {
         .iter()
         .filter(|s| {
             s.score_id != 0 && s.passed && s.rate_pct >= 100 && s.played_at >= cutoff_30d
-                && s.acc_305 >= 88.0 && !crate::player_profiler::has_disqualifying_mod(&s.mods_json)
+                && s.acc_305 >= 91.0 && !crate::player_profiler::has_disqualifying_mod(&s.mods_json)
         })
         .collect();
     recent.sort_by(|a, b| a.played_at.cmp(&b.played_at));
@@ -204,7 +204,7 @@ fn sync_adaptive_from_all_scores(data_dir: &Path, db: &Database) {
             dv = (dv + ((s.rate_pct - d.rate_pct) as f64) * 0.055).clamp(1.0, 20.0);
         }
         let Some(ref_dan) = (if is_ln { ln_ref } else { rc_ref }) else { continue; };
-        if dv < ref_dan - 0.80 || dv > ref_dan + 2.50 { continue; }
+        if dv < ref_dan - 0.80 || dv > ref_dan + 1.50 { continue; }
         let sk = if is_ln {
             "ln".to_string()
         } else {
@@ -221,7 +221,9 @@ fn sync_adaptive_from_all_scores(data_dir: &Path, db: &Database) {
             } else { s.acc_305 }
         };
         let Some(credited) = crate::pp_push::credit_dan_pass_for_tile(dv, acc_for_dan, is_ln, if is_ln { None } else { Some(sk.as_str()) }) else { continue; };
-        let nudge = ((credited - ref_dan) * 0.08).clamp(-0.06, 0.12);
+        let m1k = crate::player_profiler::compute_misses_per_1k(s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss);
+        let raw_nudge = ((credited - ref_dan) * 0.08).clamp(-0.06, 0.12);
+        let nudge = if raw_nudge > 0.0 && m1k > 30.0 { 0.0 } else { raw_nudge };
         if nudge.abs() >= 0.005 {
             let cur = st.skill_dan_offset.get(&sk).copied().unwrap_or(0.0);
             st.skill_dan_offset.insert(sk, (cur + nudge).clamp(-0.60, 1.20));
@@ -400,7 +402,7 @@ fn build_practice_plan_with_adaptive(
         let Some(c) = meta_by_id.get(&s.beatmap_id) else { continue };
         let sr = metrics_map.get(&(s.beatmap_id, s.rate_pct)).or_else(|| metrics_map.get(&(s.beatmap_id, 100))).map(|m| m.rosu_sr).filter(|v| *v > 0.0).unwrap_or(c.star_rating);
         if sr <= 0.0 { continue; }
-        if !s.is_top100 && crate::player_profiler::has_disqualifying_mod(&s.mods_json) { continue; }
+        if crate::player_profiler::has_disqualifying_mod(&s.mods_json) { continue; }
         if !s.is_top100 && warmup_floor_sr > 0.0 && sr < warmup_floor_sr { continue; }
         let sk = classify_skill_with_dan(c, style_by_id.get(&s.beatmap_id).map(|x| x.as_str()), dan_map.get(&(s.beatmap_id, s.rate_pct)).or_else(|| dan_map.get(&(s.beatmap_id, 100))));
         if s.acc_305 > 0.0 {
@@ -1049,8 +1051,15 @@ fn load_replay_coach_cue(db: &Database) -> Option<ReplayCoachCue> {
         .ok()?;
     let all_rows: Vec<CueRow> = rows.flatten().collect();
     if all_rows.len() < 10 { return None; }
-    let clean: Vec<&CueRow> = all_rows.iter().filter(|r| r.acc >= 90.0).collect();
-    let stats_rows: Vec<&CueRow> = if clean.len() >= 5 { clean } else { all_rows.iter().collect() };
+    let clean_unpaused: Vec<&CueRow> = all_rows.iter().filter(|r| r.acc >= 90.0 && r.pause_count == 0).collect();
+    let clean_acc: Vec<&CueRow> = all_rows.iter().filter(|r| r.acc >= 90.0).collect();
+    let stats_rows: Vec<&CueRow> = if clean_unpaused.len() >= 5 {
+        clean_unpaused
+    } else if clean_acc.len() >= 5 {
+        clean_acc
+    } else {
+        all_rows.iter().collect()
+    };
 
     let (mut off_sum, mut std_sum, mut mash_sum) = (0.0, 0.0, 0.0);
     let mut stam_deltas: Vec<f64> = Vec::new();
@@ -1084,7 +1093,7 @@ fn load_replay_coach_cue(db: &Database) -> Option<ReplayCoachCue> {
     let n = stats_rows.len();
     let nf = n.max(1) as f64;
     let unpaused: Vec<&&CueRow> = stats_rows.iter().filter(|r| r.pause_count == 0).collect();
-    if unpaused.len() >= 5 { for r in unpaused { if r.h1.is_finite() && r.h2.is_finite() { stam_deltas.push(r.h2 - r.h1); } } } else { for r in &stats_rows { if r.h1.is_finite() && r.h2.is_finite() { stam_deltas.push(r.h2 - r.h1); } } }
+    if unpaused.len() >= 5 { for r in unpaused { if r.h1.is_finite() && r.h2.is_finite() { stam_deltas.push(r.h2 - r.h1); } } }
     stam_deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let stam_delta = if stam_deltas.is_empty() { 0.0 } else {
         let m = stam_deltas.len() / 2;
@@ -1114,7 +1123,7 @@ fn load_replay_coach_cue(db: &Database) -> Option<ReplayCoachCue> {
         weakest_col, weakest_col_acc, most_miss_col, most_miss_count,
         ln_sample_plays: ln_cnt, ln_head_avg_ms: ln_h, ln_tail_avg_ms: ln_t,
         avg_unmatched_pct: mash_sum / nf,
-        stamina_nudge_active: stam_delta <= -0.9,
+        stamina_nudge_active: !stam_deltas.is_empty() && stam_delta <= -0.9,
         ln_release_nudge_active: ln_cnt >= 10 && ln_t <= -5.0 && (ln_t - ln_h) <= -4.0,
         mashing_nudge_active: (mash_sum / nf) >= 1.5,
     })
