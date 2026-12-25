@@ -1036,11 +1036,21 @@ impl Database {
         .optional()
     }
 
+    pub(crate) fn merge_ranked_status_sql(current_col: &str, new_expr: &str) -> String {
+        format!(
+            "CASE \
+                WHEN TRIM({new_expr}) = '' THEN {current_col} \
+                WHEN LOWER(TRIM({current_col})) IN ('loved', '4') AND LOWER(TRIM({new_expr})) IN ('ranked', 'approved', '1', '2') THEN {current_col} \
+                ELSE LOWER(TRIM({new_expr})) \
+             END"
+        )
+    }
+
     pub fn save_cached_analysis(&self, item: &CachedMapAnalysis) -> SqlResult<()> {
         let profile_json = serde_json::to_string(&item.density_profile).unwrap_or_else(|_| "[]".into());
         let now = chrono::Utc::now().timestamp();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let status_expr = Self::merge_ranked_status_sql("beatmap_analysis_cache.status", "excluded.status");
+        let sql = format!(
             "INSERT INTO beatmap_analysis_cache (
                 beatmap_id, beatmapset_id, title, artist, version, creator, status, star_rating, bpm,
                 total_length, hit_length, genre_id, genre_name, language_id, language_name, tags,
@@ -1048,7 +1058,7 @@ impl Database {
                 speedjack_score, stream_score, tech_score, style_label, density_profile, analyzed_at, parser_version
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)
              ON CONFLICT(beatmap_id) DO UPDATE SET
-                status = excluded.status,
+                status = {status_expr},
                 star_rating = excluded.star_rating,
                 bpm = excluded.bpm,
                 genre_id = excluded.genre_id,
@@ -1068,7 +1078,11 @@ impl Database {
                 style_label = excluded.style_label,
                 density_profile = excluded.density_profile,
                 analyzed_at = excluded.analyzed_at,
-                parser_version = excluded.parser_version",
+                parser_version = excluded.parser_version"
+        );
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            &sql,
             params![
                 item.beatmap_id,
                 item.beatmapset_id,
@@ -1493,8 +1507,8 @@ impl Database {
     }
 
     pub fn upsert_beatmap(&self, rec: &BeatmapRecord) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let status_expr = Self::merge_ranked_status_sql("beatmaps.ranked_status", "excluded.ranked_status");
+        let sql = format!(
             "INSERT INTO beatmaps (
                 beatmap_id, beatmapset_id, key_count, ranked_status, total_notes, ln_count, ln_ratio,
                 drain_sec, bpm_mode, bpm_max, sv_change_count, sv_multiplier_std, has_bpm_gimmick,
@@ -1511,7 +1525,7 @@ impl Database {
             ON CONFLICT(beatmap_id) DO UPDATE SET
                 beatmapset_id = CASE WHEN excluded.beatmapset_id > 0 THEN excluded.beatmapset_id ELSE beatmaps.beatmapset_id END,
                 key_count = excluded.key_count,
-                ranked_status = CASE WHEN LOWER(beatmaps.ranked_status) IN ('loved', '4') AND LOWER(excluded.ranked_status) IN ('ranked', '1') THEN beatmaps.ranked_status WHEN excluded.ranked_status != '' THEN excluded.ranked_status ELSE beatmaps.ranked_status END,
+                ranked_status = {status_expr},
                 total_notes = excluded.total_notes,
                 ln_count = excluded.ln_count,
                 ln_ratio = excluded.ln_ratio,
@@ -1536,7 +1550,11 @@ impl Database {
                 sha256_hash = CASE WHEN excluded.sha256_hash != '' THEN excluded.sha256_hash ELSE beatmaps.sha256_hash END,
                 md5_hash = CASE WHEN excluded.md5_hash != '' THEN excluded.md5_hash ELSE beatmaps.md5_hash END,
                 osu_file_path = CASE WHEN excluded.osu_file_path != '' AND (excluded.in_lazer_library = 1 OR beatmaps.osu_file_path = '') THEN excluded.osu_file_path ELSE beatmaps.osu_file_path END,
-                indexed_at = excluded.indexed_at",
+                indexed_at = excluded.indexed_at"
+        );
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            &sql,
             params![
                 rec.beatmap_id,
                 rec.beatmapset_id,
@@ -1607,14 +1625,15 @@ impl Database {
         beatmapset_id: i64,
         ranked_status: &str,
     ) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let status_expr = Self::merge_ranked_status_sql("ranked_status", "?3");
+        let sql = format!(
             "UPDATE beatmaps
              SET beatmapset_id = CASE WHEN ?2 > 0 THEN ?2 ELSE beatmapset_id END,
-                 ranked_status = CASE WHEN ?3 != '' THEN ?3 ELSE ranked_status END
-             WHERE beatmap_id = ?1",
-            params![beatmap_id, beatmapset_id, ranked_status],
-        )?;
+                 ranked_status = {status_expr}
+             WHERE beatmap_id = ?1"
+        );
+        let conn = self.conn.lock().unwrap();
+        conn.execute(&sql, params![beatmap_id, beatmapset_id, ranked_status])?;
         Ok(())
     }
 
@@ -1669,15 +1688,19 @@ impl Database {
         let status_val = ranked_status.unwrap_or("");
 
         if canonical_exists {
-            tx.execute(
+            let status_expr = Self::merge_ranked_status_sql("ranked_status", "?4");
+            let update_sql = format!(
                 "UPDATE beatmaps
                  SET in_lazer_library = MAX(in_lazer_library, COALESCE((SELECT in_lazer_library FROM beatmaps WHERE beatmap_id = ?2), 0)),
                      beatmapset_id = CASE WHEN ?3 > 0 THEN ?3 ELSE beatmapset_id END,
-                     ranked_status = CASE WHEN ?4 != '' THEN ?4 ELSE ranked_status END,
+                     ranked_status = {status_expr},
                      sha256_hash = CASE WHEN sha256_hash = '' THEN COALESCE((SELECT sha256_hash FROM beatmaps WHERE beatmap_id = ?2), '') ELSE sha256_hash END,
                      md5_hash = CASE WHEN md5_hash = '' THEN ?5 ELSE md5_hash END,
                      osu_file_path = CASE WHEN osu_file_path = '' THEN COALESCE((SELECT osu_file_path FROM beatmaps WHERE beatmap_id = ?2), '') ELSE osu_file_path END
-                 WHERE beatmap_id = ?1",
+                 WHERE beatmap_id = ?1"
+            );
+            tx.execute(
+                &update_sql,
                 params![canonical_beatmap_id, old_id, set_id_val, status_val, md5_hash.trim()],
             )?;
             tx.execute(
@@ -1713,12 +1736,16 @@ impl Database {
                 params![old_id],
             )?;
         } else {
-            tx.execute(
+            let status_expr = Self::merge_ranked_status_sql("ranked_status", "?4");
+            let update_sql = format!(
                 "UPDATE beatmaps
                  SET beatmap_id = ?1,
                      beatmapset_id = CASE WHEN ?3 > 0 THEN ?3 ELSE beatmapset_id END,
-                     ranked_status = CASE WHEN ?4 != '' THEN ?4 ELSE ranked_status END
-                 WHERE beatmap_id = ?2",
+                     ranked_status = {status_expr}
+                 WHERE beatmap_id = ?2"
+            );
+            tx.execute(
+                &update_sql,
                 params![canonical_beatmap_id, old_id, set_id_val, status_val],
             )?;
             tx.execute(
@@ -1754,8 +1781,8 @@ impl Database {
     pub fn upsert_light_cache_meta(&self, item: &CachedMapAnalysis) -> SqlResult<()> {
         let profile_json = serde_json::to_string(&item.density_profile).unwrap_or_else(|_| "[]".into());
         let now = chrono::Utc::now().timestamp();
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let status_expr = Self::merge_ranked_status_sql("beatmap_analysis_cache.status", "excluded.status");
+        let sql = format!(
             "INSERT INTO beatmap_analysis_cache (
                 beatmap_id, beatmapset_id, title, artist, version, creator, status, star_rating, bpm,
                 total_length, hit_length, genre_id, genre_name, language_id, language_name, tags,
@@ -1768,7 +1795,7 @@ impl Database {
                 artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE beatmap_analysis_cache.artist END,
                 version = CASE WHEN excluded.version != '' THEN excluded.version ELSE beatmap_analysis_cache.version END,
                 creator = CASE WHEN excluded.creator != '' THEN excluded.creator ELSE beatmap_analysis_cache.creator END,
-                status = CASE WHEN excluded.status != '' THEN excluded.status ELSE beatmap_analysis_cache.status END,
+                status = {status_expr},
                 star_rating = CASE WHEN excluded.star_rating > 0.0 THEN excluded.star_rating ELSE beatmap_analysis_cache.star_rating END,
                 bpm = CASE WHEN excluded.bpm > 0.0 THEN excluded.bpm ELSE beatmap_analysis_cache.bpm END,
                 genre_name = CASE WHEN excluded.genre_name != '' THEN excluded.genre_name ELSE beatmap_analysis_cache.genre_name END,
@@ -1786,7 +1813,11 @@ impl Database {
                 style_label = excluded.style_label,
                 density_profile = excluded.density_profile,
                 analyzed_at = excluded.analyzed_at,
-                parser_version = excluded.parser_version",
+                parser_version = excluded.parser_version"
+        );
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            &sql,
             params![
                 item.beatmap_id,
                 item.beatmapset_id,
@@ -3387,5 +3418,111 @@ mod tests {
             .unwrap();
         assert!(preserved.in_lazer_library);
         assert_eq!(preserved.osu_file_path, "C:\\lazer\\custom.osu");
+    }
+
+    #[test]
+    fn loved_status_is_never_overwritten_by_ranked_approved_or_empty() {
+        let db = Database::open_in_memory().expect("mem");
+        let make_bm = |id: i64, status: &str, md5: &str| BeatmapRecord {
+            beatmap_id: id,
+            beatmapset_id: 1000,
+            key_count: 4,
+            ranked_status: status.to_string(),
+            total_notes: 500,
+            ln_count: 50,
+            ln_ratio: 0.1,
+            drain_sec: 120.0,
+            bpm_mode: 180.0,
+            bpm_max: 180.0,
+            sv_change_count: 0,
+            sv_multiplier_std: 0.0,
+            has_bpm_gimmick: false,
+            p50_nps: 8.0,
+            p90_nps: 12.0,
+            max_nps: 15.0,
+            active_drain_sec: 110.0,
+            active_drain_ratio: 0.9,
+            max_cont_sec: 30.0,
+            half_split_ratio: 1.0,
+            is_stamina_trap: false,
+            dominant_style: "stream".to_string(),
+            style_tags_json: "[]".to_string(),
+            is_vibro_base: false,
+            in_lazer_library: false,
+            sha256_hash: format!("sha-{id}"),
+            md5_hash: md5.to_string(),
+            osu_file_path: String::new(),
+            indexed_at: 1,
+        };
+        let make_meta = |id: i64, status: &str| CachedMapAnalysis {
+            beatmap_id: id,
+            beatmapset_id: 1000,
+            title: "T".to_string(),
+            artist: "A".to_string(),
+            version: "4K".to_string(),
+            creator: "C".to_string(),
+            status: status.to_string(),
+            star_rating: 4.5,
+            bpm: 180.0,
+            total_length: 120,
+            hit_length: 110,
+            genre_id: 0,
+            genre_name: String::new(),
+            language_id: 0,
+            language_name: String::new(),
+            tags: String::new(),
+            favourite_count: 0,
+            play_count: 0,
+            avg_nps: 8.0,
+            peak_nps: 12.0,
+            ln_percent: 10.0,
+            chordjack_score: 0.0,
+            speedjack_score: 0.0,
+            stream_score: 0.0,
+            tech_score: 0.0,
+            style_label: "Stream".to_string(),
+            density_profile: Vec::new(),
+        };
+
+        // 1. upsert_beatmap
+        db.upsert_beatmap(&make_bm(10, "loved", "md5-10")).unwrap();
+        for bad in ["ranked", "approved", "1", "2", "", "  "] {
+            db.upsert_beatmap(&make_bm(10, bad, "md5-10")).unwrap();
+            assert_eq!(db.get_beatmap(10).unwrap().unwrap().ranked_status, "loved");
+        }
+        // Numeric '4' is also protected
+        db.upsert_beatmap(&make_bm(11, "4", "md5-11")).unwrap();
+        db.upsert_beatmap(&make_bm(11, "approved", "md5-11")).unwrap();
+        assert_eq!(db.get_beatmap(11).unwrap().unwrap().ranked_status, "4");
+
+        // 2. update_beatmap_status_and_set
+        for bad in ["ranked", "approved", "1", "2", ""] {
+            db.update_beatmap_status_and_set(10, 2000, bad).unwrap();
+            assert_eq!(db.get_beatmap(10).unwrap().unwrap().ranked_status, "loved");
+        }
+        // Non-ranked real status change (e.g. graveyard) is allowed
+        db.update_beatmap_status_and_set(12, 2000, "ranked").unwrap();
+        db.upsert_beatmap(&make_bm(12, "ranked", "md5-12")).unwrap();
+        db.update_beatmap_status_and_set(12, 2000, "graveyard").unwrap();
+        assert_eq!(db.get_beatmap(12).unwrap().unwrap().ranked_status, "graveyard");
+
+        // 3. migrate_negative_beatmap_id_by_md5 (both branches)
+        db.upsert_beatmap(&make_bm(-20, "loved", "md5-mig-a")).unwrap();
+        db.migrate_negative_beatmap_id_by_md5("md5-mig-a", 20, Some(3000), Some("ranked")).unwrap();
+        assert_eq!(db.get_beatmap(20).unwrap().unwrap().ranked_status, "loved");
+
+        db.upsert_beatmap(&make_bm(-21, "ranked", "md5-mig-b")).unwrap();
+        db.upsert_beatmap(&make_bm(21, "loved", "md5-mig-b")).unwrap();
+        db.migrate_negative_beatmap_id_by_md5("md5-mig-b", 21, Some(3000), Some("approved")).unwrap();
+        assert_eq!(db.get_beatmap(21).unwrap().unwrap().ranked_status, "loved");
+
+        // 4. save_cached_analysis and 5. upsert_light_cache_meta
+        db.save_cached_analysis(&make_meta(10, "loved")).unwrap();
+        for bad in ["ranked", "approved", "1", "2", ""] {
+            db.save_cached_analysis(&make_meta(10, bad)).unwrap();
+            assert_eq!(db.get_cached_analysis(10).unwrap().unwrap().status, "loved");
+            db.upsert_light_cache_meta(&make_meta(10, bad)).unwrap();
+            assert_eq!(db.get_cached_analysis(10).unwrap().unwrap().status, "loved");
+        }
     }
 }

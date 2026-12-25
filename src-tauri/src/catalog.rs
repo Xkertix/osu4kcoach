@@ -38,6 +38,8 @@ pub struct CatalogMetaEntry {
 pub struct CatalogPayload {
     pub version: u32,
     pub generated_at: i64,
+    #[serde(default)]
+    pub statuses_verified: bool,
     pub beatmaps: Vec<BeatmapRecord>,
     pub rate_metrics: Vec<BeatmapRateMetricsRecord>,
     pub meta: Vec<CatalogMetaEntry>,
@@ -50,6 +52,8 @@ pub struct CatalogImportSummary {
     pub metrics_inserted: usize,
     pub meta_inserted: usize,
     pub dans_inserted: usize,
+    #[serde(default)]
+    pub statuses_updated: usize,
 }
 
 pub fn import_catalog_gz_bytes(db: &Database, gz_bytes: &[u8]) -> Result<CatalogImportSummary, String> {
@@ -70,6 +74,7 @@ pub fn import_catalog_gz_bytes(db: &Database, gz_bytes: &[u8]) -> Result<Catalog
     let mut metrics_inserted = 0usize;
     let mut meta_inserted = 0usize;
     let mut dans_inserted = 0usize;
+    let mut statuses_updated = 0usize;
 
     {
         let mut bm_stmt = tx
@@ -239,12 +244,68 @@ pub fn import_catalog_gz_bytes(db: &Database, gz_bytes: &[u8]) -> Result<Catalog
         }
     }
 
+    if payload.statuses_verified {
+        let bm_status_expr = Database::merge_ranked_status_sql("ranked_status", "?2");
+        let bm_set_sql = format!(
+            "UPDATE beatmaps
+             SET ranked_status = {bm_status_expr}
+             WHERE beatmap_id = ?1
+               AND LOWER(TRIM(ranked_status)) IN ('', 'ranked', 'approved', '1', '2')"
+        );
+        let mut bm_clear_stmt = tx
+            .prepare(
+                "UPDATE beatmaps
+                 SET ranked_status = ''
+                 WHERE beatmap_id = ?1
+                   AND LOWER(TRIM(ranked_status)) IN ('ranked', 'approved', '1', '2')",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut bm_set_stmt = tx.prepare(&bm_set_sql).map_err(|e| e.to_string())?;
+
+        for rec in &payload.beatmaps {
+            let st = rec.ranked_status.trim().to_ascii_lowercase();
+            let n = if st.is_empty() {
+                bm_clear_stmt.execute(params![rec.beatmap_id]).map_err(|e| e.to_string())?
+            } else {
+                bm_set_stmt.execute(params![rec.beatmap_id, st]).map_err(|e| e.to_string())?
+            };
+            statuses_updated += n;
+        }
+
+        let meta_status_expr = Database::merge_ranked_status_sql("status", "?2");
+        let meta_set_sql = format!(
+            "UPDATE beatmap_analysis_cache
+             SET status = {meta_status_expr}
+             WHERE beatmap_id = ?1
+               AND LOWER(TRIM(status)) IN ('', 'ranked', 'approved', '1', '2')"
+        );
+        let mut meta_clear_stmt = tx
+            .prepare(
+                "UPDATE beatmap_analysis_cache
+                 SET status = ''
+                 WHERE beatmap_id = ?1
+                   AND LOWER(TRIM(status)) IN ('ranked', 'approved', '1', '2')",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut meta_set_stmt = tx.prepare(&meta_set_sql).map_err(|e| e.to_string())?;
+
+        for c in &payload.meta {
+            let st = c.status.trim().to_ascii_lowercase();
+            if st.is_empty() {
+                meta_clear_stmt.execute(params![c.beatmap_id]).map_err(|e| e.to_string())?;
+            } else {
+                meta_set_stmt.execute(params![c.beatmap_id, st]).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
     tx.commit().map_err(|e| e.to_string())?;
     Ok(CatalogImportSummary {
         beatmaps_inserted,
         metrics_inserted,
         meta_inserted,
         dans_inserted,
+        statuses_updated,
     })
 }
 
@@ -274,4 +335,176 @@ pub fn auto_import_local_catalog_if_present(db: &Database, data_dir: &Path) -> O
     let sum = import_catalog_gz_bytes(db, &bytes).ok()?;
     let _ = std::fs::write(&stamp_file, stamp);
     Some(sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::CachedMapAnalysis;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    fn encode_gz(payload: &CatalogPayload) -> Vec<u8> {
+        let json = serde_json::to_vec(payload).unwrap();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&json).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn mk_bm(id: i64, status: &str) -> BeatmapRecord {
+        BeatmapRecord {
+            beatmap_id: id,
+            beatmapset_id: 5000 + id,
+            key_count: 4,
+            ranked_status: status.to_string(),
+            total_notes: 400,
+            ln_count: 0,
+            ln_ratio: 0.0,
+            drain_sec: 120.0,
+            bpm_mode: 180.0,
+            bpm_max: 180.0,
+            sv_change_count: 0,
+            sv_multiplier_std: 0.0,
+            has_bpm_gimmick: false,
+            p50_nps: 8.0,
+            p90_nps: 12.0,
+            max_nps: 15.0,
+            active_drain_sec: 110.0,
+            active_drain_ratio: 0.9,
+            max_cont_sec: 20.0,
+            half_split_ratio: 1.0,
+            is_stamina_trap: false,
+            dominant_style: "stream".to_string(),
+            style_tags_json: "[]".to_string(),
+            is_vibro_base: false,
+            in_lazer_library: false,
+            sha256_hash: format!("sha-{id}"),
+            md5_hash: format!("md5-{id}"),
+            osu_file_path: String::new(),
+            indexed_at: 1,
+        }
+    }
+
+    fn mk_meta(id: i64, status: &str) -> CatalogMetaEntry {
+        CatalogMetaEntry {
+            beatmap_id: id,
+            beatmapset_id: 5000 + id,
+            title: format!("Map {id}"),
+            artist: "A".to_string(),
+            version: "4K".to_string(),
+            creator: "C".to_string(),
+            status: status.to_string(),
+            star_rating: 4.5,
+            bpm: 180.0,
+            total_length: 120,
+            hit_length: 110,
+            avg_nps: 8.0,
+            peak_nps: 12.0,
+            ln_percent: 0.0,
+            chordjack_score: 0.0,
+            speedjack_score: 0.0,
+            stream_score: 0.0,
+            tech_score: 0.0,
+            style_label: "Stream".to_string(),
+            density_profile: Vec::new(),
+        }
+    }
+
+    fn mk_cached(id: i64, status: &str) -> CachedMapAnalysis {
+        CachedMapAnalysis {
+            beatmap_id: id,
+            beatmapset_id: 5000 + id,
+            title: format!("Map {id}"),
+            artist: "A".to_string(),
+            version: "4K".to_string(),
+            creator: "C".to_string(),
+            status: status.to_string(),
+            star_rating: 4.5,
+            bpm: 180.0,
+            total_length: 120,
+            hit_length: 110,
+            genre_id: 0,
+            genre_name: String::new(),
+            language_id: 0,
+            language_name: String::new(),
+            tags: String::new(),
+            favourite_count: 0,
+            play_count: 0,
+            avg_nps: 8.0,
+            peak_nps: 12.0,
+            ln_percent: 0.0,
+            chordjack_score: 0.0,
+            speedjack_score: 0.0,
+            stream_score: 0.0,
+            tech_score: 0.0,
+            style_label: "Stream".to_string(),
+            density_profile: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn verified_catalog_repairs_fake_ranked_without_clobbering_known_statuses() {
+        let db = Database::open_in_memory().unwrap();
+        // Existing DB rows from old broken catalog / API sync
+        db.upsert_beatmap(&mk_bm(1, "ranked")).unwrap(); // really loved
+        db.upsert_beatmap(&mk_bm(2, "ranked")).unwrap(); // deleted/unknown -> ""
+        db.upsert_beatmap(&mk_bm(3, "loved")).unwrap(); // already verified loved
+        db.upsert_beatmap(&mk_bm(4, "graveyard")).unwrap(); // already known graveyard
+        db.upsert_beatmap(&mk_bm(5, "pending")).unwrap(); // already known pending
+
+        db.save_cached_analysis(&mk_cached(1, "ranked")).unwrap();
+        db.save_cached_analysis(&mk_cached(2, "ranked")).unwrap();
+        db.save_cached_analysis(&mk_cached(3, "loved")).unwrap();
+        db.save_cached_analysis(&mk_cached(4, "graveyard")).unwrap();
+
+        // 1. Unverified catalog (statuses_verified = false) must NOT modify existing rows
+        let unverified = CatalogPayload {
+            version: 1,
+            generated_at: 100,
+            statuses_verified: false,
+            beatmaps: vec![mk_bm(1, "loved"), mk_bm(2, "")],
+            rate_metrics: vec![],
+            meta: vec![mk_meta(1, "loved"), mk_meta(2, "")],
+            dans: vec![],
+        };
+        let s1 = import_catalog_gz_bytes(&db, &encode_gz(&unverified)).unwrap();
+        assert_eq!(s1.statuses_updated, 0);
+        assert_eq!(db.get_beatmap(1).unwrap().unwrap().ranked_status, "ranked");
+        assert_eq!(db.get_beatmap(2).unwrap().unwrap().ranked_status, "ranked");
+
+        // 2. Verified catalog repairs fake ranked -> loved / "", keeps known loved / graveyard / pending
+        let verified = CatalogPayload {
+            version: 1,
+            generated_at: 200,
+            statuses_verified: true,
+            beatmaps: vec![
+                mk_bm(1, "loved"),
+                mk_bm(2, ""),
+                mk_bm(3, "ranked"),
+                mk_bm(4, ""),
+                mk_bm(5, "ranked"),
+            ],
+            rate_metrics: vec![],
+            meta: vec![
+                mk_meta(1, "loved"),
+                mk_meta(2, ""),
+                mk_meta(3, "ranked"),
+                mk_meta(4, ""),
+            ],
+            dans: vec![],
+        };
+        let s2 = import_catalog_gz_bytes(&db, &encode_gz(&verified)).unwrap();
+        assert_eq!(s2.statuses_updated, 2);
+        assert_eq!(db.get_beatmap(1).unwrap().unwrap().ranked_status, "loved");
+        assert_eq!(db.get_beatmap(2).unwrap().unwrap().ranked_status, "");
+        assert_eq!(db.get_beatmap(3).unwrap().unwrap().ranked_status, "loved");
+        assert_eq!(db.get_beatmap(4).unwrap().unwrap().ranked_status, "graveyard");
+        assert_eq!(db.get_beatmap(5).unwrap().unwrap().ranked_status, "pending");
+
+        assert_eq!(db.get_cached_analysis(1).unwrap().unwrap().status, "loved");
+        assert_eq!(db.get_cached_analysis(2).unwrap().unwrap().status, "");
+        assert_eq!(db.get_cached_analysis(3).unwrap().unwrap().status, "loved");
+        assert_eq!(db.get_cached_analysis(4).unwrap().unwrap().status, "graveyard");
+    }
 }

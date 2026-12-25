@@ -8,7 +8,7 @@ mod practice_plan;
 mod updater;
 pub mod hash_utils;
 mod lucky_map;
-mod osu_api;
+pub mod osu_api;
 pub mod osu_parser;
 pub mod player_profiler;
 mod pp_push;

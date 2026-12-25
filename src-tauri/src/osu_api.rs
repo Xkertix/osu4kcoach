@@ -799,6 +799,42 @@ impl OsuClient {
         Ok(out)
     }
 
+    /// Fetches real beatmap statuses for a single batch (up to 50 IDs) using long 429 backoff.
+    /// Returns a map `beatmap_id -> status` for maps found in the API response.
+    /// Returns `Err` if the HTTP request fails so callers never confuse network errors with deleted maps.
+    pub async fn fetch_beatmap_statuses_batch_with_backoff(
+        &self,
+        beatmap_ids: &[i64],
+    ) -> Result<HashMap<i64, String>, String> {
+        let mut out = HashMap::new();
+        let ids: Vec<i64> = beatmap_ids.iter().copied().filter(|&id| id > 0).take(50).collect();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let query = ids
+            .iter()
+            .map(|id| format!("ids[]={id}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let url = format!("https://osu.ppy.sh/api/v2/beatmaps?{query}");
+        let v = self.authed_get_json_internal(&url, true).await?;
+        if let Some(arr) = v.get("beatmaps").and_then(|x| x.as_array()) {
+            for bm in arr {
+                let bmid = bm.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+                let status = bm
+                    .get("status")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if bmid > 0 && !status.is_empty() {
+                    out.insert(bmid, status);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn fetch_user_taste_beatmapsets(&self, user_id: i64) -> Vec<ApiBeatmapset> {
         let mut sets = Vec::new();
         let fav_url = format!(

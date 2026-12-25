@@ -820,6 +820,22 @@ pub async fn sync_missing_top100_and_refresh_skills(
     let mut downloaded = 0usize;
     let now_utc = chrono::Utc::now().timestamp();
 
+    let all_missing_ids: Vec<i64> = missing_by_bmid.iter().map(|(id, _, _)| *id).collect();
+    let mut status_by_bmid: HashMap<i64, String> = HashMap::new();
+    let mut set_by_bmid: HashMap<i64, i64> = HashMap::new();
+    if !all_missing_ids.is_empty() {
+        if let Ok(statuses) = api.fetch_beatmap_statuses(&all_missing_ids).await {
+            for (bmid, sid, st) in statuses {
+                if !st.is_empty() {
+                    status_by_bmid.insert(bmid, st);
+                }
+                if sid > 0 {
+                    set_by_bmid.insert(bmid, sid);
+                }
+            }
+        }
+    }
+
     for (idx, (bmid, mut set_id, rates)) in missing_by_bmid.into_iter().enumerate() {
         if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
             break;
@@ -840,6 +856,10 @@ pub async fn sync_missing_top100_and_refresh_skills(
         // Fast path: already have .osu on disk -> just compute missing rate_pct metrics
         if let Ok(Some(existing)) = db.get_beatmap(bmid) {
             if !existing.osu_file_path.is_empty() && Path::new(&existing.osu_file_path).is_file() {
+                if let Some(st) = status_by_bmid.get(&bmid) {
+                    let sid = set_by_bmid.get(&bmid).copied().unwrap_or(set_id);
+                    let _ = db.update_beatmap_status_and_set(bmid, sid, st);
+                }
                 for r in rates {
                     let _ = ensure_rate_metrics_from_osu_path(db, bmid, &existing.osu_file_path, r);
                 }
@@ -848,6 +868,12 @@ pub async fn sync_missing_top100_and_refresh_skills(
         }
 
         if set_id <= 0 {
+            if let Some(&sid) = set_by_bmid.get(&bmid) {
+                set_id = sid;
+            }
+        }
+        let mut real_status = status_by_bmid.get(&bmid).cloned().unwrap_or_default();
+        if set_id <= 0 || real_status.is_empty() {
             if let Ok(bm) = api.fetch_beatmap_by_id(bmid).await {
                 if !bm.checksum.is_empty() {
                     let _ = db.migrate_negative_beatmap_id_by_md5(
@@ -857,7 +883,12 @@ pub async fn sync_missing_top100_and_refresh_skills(
                         Some(&bm.status),
                     );
                 }
-                set_id = bm.beatmapset_id;
+                if set_id <= 0 {
+                    set_id = bm.beatmapset_id;
+                }
+                if !bm.status.trim().is_empty() {
+                    real_status = bm.status.trim().to_ascii_lowercase();
+                }
             }
         }
 
@@ -870,7 +901,7 @@ pub async fn sync_missing_top100_and_refresh_skills(
             &osu_bytes,
             set_id,
             osu_cache_dir,
-            "ranked",
+            &real_status,
             &extra_rates,
             now_utc,
         )

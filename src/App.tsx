@@ -3360,9 +3360,13 @@ function InnerApp() {
                         {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAccAtRate(item.beatmap_id, item.rate_pct) !== undefined ? ` (${bestAccAtRate(item.beatmap_id, item.rate_pct)!.toFixed(1)}%)` : ""}</span> : (item.in_lazer_library || sessionOpenedIds.has(item.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
                         {typeof item.ln_ratio === "number" && <span className="badge ln">LN {Math.round(item.ln_ratio * 100)}%</span>}
                         {item.dan_label && <span className="badge">{item.dan_label}</span>}
-                        {item.is_ranked_pp === false && (
-                          <span className="badge">{item.rate_pct !== 100 ? "Custom Rate" : "Unranked"}</span>
-                        )}
+                        {item.is_ranked_pp === false && (() => {
+                          const st = statusLabel(item.ranked_status);
+                          if (st === "Loved") {
+                            return <span className="badge" style={{ color: "#f9a8d4" }}>Loved</span>;
+                          }
+                          return <span className="badge">{item.rate_pct !== 100 ? "Custom Rate" : "Unranked"}</span>;
+                        })()}
                         {item.stamina_warning && (
                           <span className="badge" style={{ color: "#ffd0ab" }}>Acc &lt; 93%</span>
                         )}
