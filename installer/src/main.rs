@@ -38,7 +38,7 @@ enum UserEvent {
     StartInstall { auto_launch: bool },
     Progress { pct: u8, title: String, detail: String },
     Error { title: String, detail: String },
-    Finished { launched: bool },
+    Finished,
     ExitNow,
 }
 
@@ -339,7 +339,7 @@ fn start_install_worker(
                 } else {
                     false
                 };
-                send(UserEvent::Finished { launched });
+                send(UserEvent::Finished);
                 if opts.update_mode || auto_launch {
                     thread::sleep(Duration::from_millis(if launched { 800 } else { 1400 }));
                     if opts.update_mode {
@@ -883,7 +883,7 @@ fn main() -> wry::Result<()> {
                     let js = format!("window.__setError({t},{d});");
                     let _ = webview.evaluate_script(&js);
                 }
-                UserEvent::Finished { .. } => {
+                UserEvent::Finished => {
                     let _ = webview.evaluate_script("window.__setFinished();");
                 }
                 UserEvent::ExitNow => {

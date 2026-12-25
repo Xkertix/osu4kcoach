@@ -284,6 +284,18 @@ pub fn generate_warmup_plan_with_options(
     for m in all_metrics {
         metrics_by_map.insert((m.beatmap_id, m.rate_pct), m);
     }
+    let mut dan_by_bmid: HashMap<(i64, i32), crate::db::DanEstimateRecord> = HashMap::new();
+    if let Ok(all_dans) = db.list_all_dan_estimates() {
+        for r in all_dans {
+            dan_by_bmid.insert((r.beatmap_id, r.rate_pct), r);
+        }
+    }
+    let eff_style = |bm_id: i64, bm_style: &str, ln_ratio: f64, rate_pct: i32| -> String {
+        let dan_opt = dan_by_bmid
+            .get(&(bm_id, rate_pct))
+            .or_else(|| dan_by_bmid.get(&(bm_id, 100)));
+        crate::dan_engine::resolve_display_style(bm_style, ln_ratio, dan_opt, false)
+    };
 
     let global_comfort = compute_global_comfort(&scores, &metrics_by_map);
     let player_comfort_bpm = resolve_player_comfort_bpm(db, &profiles);
@@ -315,8 +327,9 @@ pub fn generate_warmup_plan_with_options(
                 continue;
             }
             // Stage 1 hard locks (never relaxed): no cj, no stamina_trap, global hard locks
-            if bm.dominant_style.eq_ignore_ascii_case("cj")
-                || bm.dominant_style.eq_ignore_ascii_case("ln")
+            let s1_style = eff_style(bm.beatmap_id, &bm.dominant_style, bm.ln_ratio, 100);
+            if s1_style.eq_ignore_ascii_case("cj")
+                || s1_style.eq_ignore_ascii_case("ln")
                 || bm.ln_ratio >= 0.25
                 || bm.is_stamina_trap {
                 continue;
@@ -328,7 +341,7 @@ pub fn generate_warmup_plan_with_options(
                 continue;
             }
 
-            let raw_comfort = style_comfort_for_warmup(&bm.dominant_style, &profiles, global_comfort);
+            let raw_comfort = style_comfort_for_warmup(&eff_style(bm.beatmap_id, &bm.dominant_style, bm.ln_ratio, 100), &profiles, global_comfort);
             let mut comfort = if global_comfort > 0.0 { raw_comfort.min(global_comfort) } else { raw_comfort };
             if stage3_ref_comfort > 0.0 { comfort = comfort.min(stage3_ref_comfort); }
             let sr_lo = comfort * if pass == 2 { STAGE1_SR_MIN_MULT - 0.08 } else { STAGE1_SR_MIN_MULT };
@@ -386,7 +399,7 @@ pub fn generate_warmup_plan_with_options(
                     gate_acc: STAGE1_GATE_ACC,
                     beatmap_id: bm.beatmap_id,
                     beatmapset_id: bm.beatmapset_id,
-                    dominant_style: bm.dominant_style.clone(),
+                    dominant_style: eff_style(bm.beatmap_id, &bm.dominant_style, bm.ln_ratio, 100),
                     rate_pct: 100,
                     rosu_sr: m.rosu_sr,
                     target_comfort: comfort,
@@ -443,7 +456,7 @@ pub fn generate_warmup_plan_with_options(
             if bm.is_stamina_trap {
                 continue;
             }
-            if pass < 2 && stage2_styles.contains(&bm.dominant_style.to_ascii_lowercase()) {
+            if pass < 2 && stage2_styles.contains(&eff_style(bm.beatmap_id, &bm.dominant_style, bm.ln_ratio, 100).to_ascii_lowercase()) {
                 continue;
             }
             let Some(m) = lookup_metrics(db, bm, 100, &mut metrics_by_map) else {
@@ -453,7 +466,7 @@ pub fn generate_warmup_plan_with_options(
                 continue;
             }
 
-            let raw_comfort = style_comfort_for_warmup(&bm.dominant_style, &profiles, global_comfort);
+            let raw_comfort = style_comfort_for_warmup(&eff_style(bm.beatmap_id, &bm.dominant_style, bm.ln_ratio, 100), &profiles, global_comfort);
             let mut comfort = if global_comfort > 0.0 { raw_comfort.min(global_comfort) } else { raw_comfort };
             if stage3_ref_comfort > 0.0 { comfort = comfort.min(stage3_ref_comfort); }
             let sr_lo = comfort * if pass == 2 { STAGE2_SR_MIN_MULT - 0.06 } else { STAGE2_SR_MIN_MULT };
@@ -491,7 +504,7 @@ pub fn generate_warmup_plan_with_options(
                     gate_acc: STAGE2_GATE_ACC,
                     beatmap_id: bm.beatmap_id,
                     beatmapset_id: bm.beatmapset_id,
-                    dominant_style: bm.dominant_style.clone(),
+                    dominant_style: eff_style(bm.beatmap_id, &bm.dominant_style, bm.ln_ratio, 100),
                     rate_pct: 100,
                     rosu_sr: m.rosu_sr,
                     target_comfort: comfort,
@@ -545,10 +558,10 @@ pub fn generate_warmup_plan_with_options(
             {
                 continue;
             }
-            if pass == 0 && chosen_style != "all" && !warmup_style_matches(&bm.dominant_style, &chosen_style) {
+            if pass == 0 && chosen_style != "all" && !warmup_style_matches(&eff_style(bm.beatmap_id, &bm.dominant_style, bm.ln_ratio, 100), &chosen_style) {
                 continue;
             }
-            let raw_comfort = style_comfort_for_warmup(&bm.dominant_style, &profiles, global_comfort);
+            let raw_comfort = style_comfort_for_warmup(&eff_style(bm.beatmap_id, &bm.dominant_style, bm.ln_ratio, 100), &profiles, global_comfort);
             let comfort = if global_comfort > 0.0 { raw_comfort.min(global_comfort) } else { raw_comfort };
             let sr_lo = comfort * if pass == 2 { STAGE3_SR_MIN_MULT - 0.06 } else { STAGE3_SR_MIN_MULT };
             let sr_hi = comfort * if pass == 2 { STAGE3_SR_MAX_MULT + 0.06 } else { STAGE3_SR_MAX_MULT };
@@ -578,7 +591,7 @@ pub fn generate_warmup_plan_with_options(
                     continue;
                 }
                 let rate_pen = if rate_pct == 100 { 0.0 } else { 1.5 };
-                let style_pen = if chosen_style != "all" && !warmup_style_matches(&bm.dominant_style, &chosen_style) {
+                let style_pen = if chosen_style != "all" && !warmup_style_matches(&eff_style(bm.beatmap_id, &bm.dominant_style, bm.ln_ratio, rate_pct), &chosen_style) {
                     0.5
                 } else {
                     0.0
@@ -598,7 +611,7 @@ pub fn generate_warmup_plan_with_options(
                     gate_acc: STAGE3_GATE_ACC,
                     beatmap_id: bm.beatmap_id,
                     beatmapset_id: bm.beatmapset_id,
-                    dominant_style: bm.dominant_style.clone(),
+                    dominant_style: eff_style(bm.beatmap_id, &bm.dominant_style, bm.ln_ratio, rate_pct),
                     rate_pct,
                     rosu_sr: m.rosu_sr,
                     target_comfort: comfort,

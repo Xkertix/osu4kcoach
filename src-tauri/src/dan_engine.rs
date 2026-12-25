@@ -309,6 +309,19 @@ pub fn resolve_practice_style_override(
             return Some(m.top_non_jack());
         }
     }
+    let tile = d.primary_tile.trim().to_ascii_lowercase();
+    if tile == "jack" {
+        let best_nj = m.best_non_jack();
+        if raw_bm == "hs" && m.hs >= m.cj.max(m.sj) {
+            return Some("hs");
+        } else if m.cj.max(m.sj) < best_nj - 4.5 {
+            return None;
+        } else if m.sj > m.cj + 0.3 {
+            return Some("speedjack");
+        } else {
+            return Some("cj");
+        }
+    }
     if raw_bm != "cj" && raw_bm != "hs" && m.is_clear_hs() {
         return Some("hs");
     }
