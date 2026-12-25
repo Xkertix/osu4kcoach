@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import {
   CheckCircle2,
   ChevronDown,
@@ -84,6 +85,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [hiddenQuery, setHiddenQuery] = useState("");
   const [manualOnly, setManualOnly] = useState(false);
   const [restoringId, setRestoringId] = useState<number | null>(null);
+  const [appVersion, setAppVersion] = useState<string>("");
+  useEffect(() => { getVersion().then(setAppVersion).catch(() => {}); }, []);
 
   const en = lang === "en";
 
@@ -471,6 +474,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             ? t("saveAndConnectBtn")
             : (en ? "Save settings" : "Zapisz ustawienia")}
         </button>
+        {appVersion && (
+          <div style={{ textAlign: "center", fontSize: 11, color: "var(--text-dim)", marginTop: 2 }}>
+            {en ? `Version v${appVersion}` : `Wersja v${appVersion}`}
+          </div>
+        )}
       </form>
 
       {hiddenOpen && (

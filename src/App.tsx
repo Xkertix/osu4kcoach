@@ -3273,7 +3273,7 @@ function InnerApp() {
                         {typeof item.ln_ratio === "number" && <span className="badge ln">LN {Math.round(item.ln_ratio * 100)}%</span>}
                         {item.dan_label && <span className="badge">{item.dan_label}</span>}
                         {item.is_ranked_pp === false && (
-                          <span className="badge">Unranked / Practice</span>
+                          <span className="badge">{item.rate_pct !== 100 ? "Custom Rate" : "Unranked"}</span>
                         )}
                         {item.stamina_warning && (
                           <span className="badge" style={{ color: "#ffd0ab" }}>Acc &lt; 93%</span>
@@ -3640,7 +3640,7 @@ function InnerApp() {
                       <span>{formatLength(item.drain_sec)}</span>
                       <span className="stat-dot">•</span>
                       <span style={{ color: "var(--accent)" }}>
-                        {(item.all_tiles.length > 0 ? item.all_tiles.map((tl) => (tl.toLowerCase() === "jack" ? item.primary_tile : tl)) : [item.primary_tile]).filter((v, i, a) => v && a.indexOf(v) === i).join(" \u2022 ").toUpperCase()}
+                        {(item.all_tiles.length > 0 ? item.all_tiles.map((tl) => (tl.toLowerCase() === "jack" ? item.primary_tile : tl)) : [item.primary_tile]).filter((v, i, a) => v && a.indexOf(v) === i).map((v) => { const k = v.toLowerCase(); if (k === "lnhybrid") return "LN Hybrid"; if (k === "lnwalls") return "LN Walls"; if (k === "lntechnical" || k === "lntech") return "LN Tech"; if (k === "lnspeed") return "LN Speed"; if (k === "lnrelease") return "LN Release"; if (k === "lninverse" || k === "lninv") return "LN Inverse"; if (k === "lndensity") return "LN Density"; if (k === "lnpattern") return "LN Pattern"; return k.startsWith("ln") && k.length > 2 ? `LN ${v.slice(2).toUpperCase()}` : v.toUpperCase(); }).join(" \u2022 ")}
                       </span>
                     </div>
                     <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
