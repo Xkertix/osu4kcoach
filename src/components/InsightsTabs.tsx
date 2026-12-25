@@ -369,9 +369,9 @@ export interface QueueCardSeed {
 }
 
 export const WeeklyNewTab: React.FC<{
-  lang: string; openingMapIds: Record<number, boolean>; queueIds: Set<number>; playedBeatmapIds: Set<number>; playedIdsLoaded: boolean;
+  lang: string; openingMapIds: Record<number, boolean>; queueIds: Set<number>; playedBeatmapIds: Set<number>; playedIdsLoaded: boolean; openedIds?: Set<number>;
   onOpenBeatmap: (id: number, title?: string) => void; replayDiag?: ReplayDiagStatus; onOpenSimilar: (id: number) => void; onToggleQueueById: (id: number, seed?: QueueCardSeed) => void; onNotify: (m: string, t?: "info" | "success" | "error") => void;
-}> = ({ lang, openingMapIds, queueIds, playedBeatmapIds, playedIdsLoaded, onOpenBeatmap, onOpenSimilar, onToggleQueueById, onNotify }) => {
+}> = ({ lang, openingMapIds, queueIds, playedBeatmapIds, playedIdsLoaded, openedIds, onOpenBeatmap, onOpenSimilar, onToggleQueueById, onNotify }) => {
   const [days, setDays] = useState<number>(7);
   const [onlyUnplayed, setOnlyUnplayed] = useState<boolean>(true);
   const [showAllDiffs, setShowAllDiffs] = useState<boolean>(false);
@@ -431,18 +431,19 @@ export const WeeklyNewTab: React.FC<{
           {visible.map((item) => {
             const title = item.meta?.title || `Beatmap #${item.beatmap_id}`, inQueue = queueIds.has(item.beatmap_id);
             const isPlayed = playedIdsLoaded ? playedBeatmapIds.has(item.beatmap_id) : item.already_played;
+            const isInLazer = Boolean(item.in_lazer_library || openedIds?.has(item.beatmap_id));
             const cover = item.beatmapset_id > 0 ? `https://assets.ppy.sh/beatmaps/${item.beatmapset_id}/covers/card@2x.jpg` : "";
             return (
               <div key={item.beatmap_id} className="map-card" style={{ position: "relative", overflow: "hidden", padding: 14, display: "flex", flexDirection: "column", gap: 8, borderRadius: 12, border: "1px solid rgba(255,255,255,0.09)" }}>
                 {cover && (<><img src={cover} alt="" loading="lazy" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", opacity: 0.18, pointerEvents: "none" }} /><div style={{ position: "absolute", inset: 0, background: "linear-gradient(180deg, rgba(20,18,29,0.58) 0%, rgba(20,18,29,0.92) 72%)", pointerEvents: "none" }} /></>)}
                 <div style={{ position: "relative", display: "flex", flexDirection: "column", gap: 8, flex: 1 }}>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                    {isPlayed ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}</span> : <span className="badge new">{lang === "en" ? "NEW" : "NOWA"}</span>}
+                    {isPlayed ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}</span> : isInLazer ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{lang === "en" ? "NEW" : "NOWA"}</span>}
                     {item.dan_label && <span className="badge">{item.dan_label}</span>}
                     <span className="badge">{item.status ? item.status[0].toUpperCase() + item.status.slice(1) : ""}</span>
                     {item.ranked_at > 0 && <span className="badge">{fmtRelativeDays(item.ranked_at, lang)}</span>}
                     {item.drain_sec >= 270 && <span className="badge push">{lang === "en" ? "Marathon" : "Maraton"}</span>}
-                    {item.downloaded_now && <span className="badge done" title={lang === "en" ? ".osu file cached in the app for analysis" : "Plik .osu pobrany do analizy w aplikacji"}>{lang === "en" ? "auto-fetched" : "pobrano"}</span>}
+                    {item.downloaded_now && !isInLazer && <span className="badge done" title={lang === "en" ? ".osu file cached in the app for analysis" : "Plik .osu pobrany do analizy w aplikacji"}>{lang === "en" ? "auto-fetched" : "pobrano"}</span>}
                   </div>
                   <div className="card-title">{title}</div>
                   <div className="card-subtitle">{`${item.meta?.artist || ""}${DOT}[${item.meta?.version || "4K"}]`}</div>

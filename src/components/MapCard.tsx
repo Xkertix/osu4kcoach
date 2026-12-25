@@ -116,7 +116,18 @@ export const MapCard: React.FC<MapCardProps> = ({
             {card.recommendation_tag === "PP" && (
               <span className="badge pp">PP</span>
             )}
-            {card.is_new && <span className="badge new">{t("newBadge")}</span>}
+            {card.is_new && !isPassed && !card.warmup_done && (
+              <span className="badge new">{t("newBadge")}</span>
+            )}
+            {!card.is_new && !isPassed && !card.warmup_done && !card.warmup_stage && (
+              <span
+                className="badge done"
+                title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}
+              >
+                <Check size={11} style={{ display: "inline", marginRight: 3 }} />
+                {lang === "en" ? "Downloaded" : "Pobrana"}
+              </span>
+            )}
             {card.ln_percent >= 15 && (
               <span className="badge ln">LN {Math.round(card.ln_percent)}%</span>
             )}

@@ -368,6 +368,7 @@ function InnerApp() {
   const [ppFarmResult, setPpFarmResult] = useState<PpFarmResult | null>(null);
   const [pushResult, setPushResult] = useState<PushResult | null>(null);
   const [discoverItems, setDiscoverItems] = useState<BeatmapWithMetrics[]>([]);
+  const [sessionOpenedIds, setSessionOpenedIds] = useState<Set<number>>(() => new Set());
   const [queueCards, setQueueCards] = useState<MapCardData[]>([]);
   const [selectedSearchDiff, setSelectedSearchDiff] = useState<Record<string, number>>({});
   const [queueIds, setQueueIds] = useState<Set<number>>(() => new Set());
@@ -1156,11 +1157,44 @@ function InnerApp() {
     }
   };
 
+  const markBeatmapInLazerLocal = (beatmapId: number) => {
+    setSessionOpenedIds((prev) => {
+      if (prev.has(beatmapId)) return prev;
+      const next = new Set(prev);
+      next.add(beatmapId);
+      return next;
+    });
+    setDiscoverItems((prev) => {
+      const targetSetId = prev.find((x) => x.beatmap.beatmap_id === beatmapId)?.beatmap.beatmapset_id ?? 0;
+      return prev.map((x) =>
+        x.beatmap.beatmap_id === beatmapId || (targetSetId > 0 && x.beatmap.beatmapset_id === targetSetId)
+          ? { ...x, beatmap: { ...x.beatmap, in_lazer_library: true } }
+          : x
+      );
+    });
+    setPpFarmResult((prev) =>
+      prev
+        ? { ...prev, items: prev.items.map((x) => (x.beatmap_id === beatmapId ? { ...x, in_lazer_library: true } : x)) }
+        : prev
+    );
+    setPushResult((prev) =>
+      prev
+        ? { ...prev, items: prev.items.map((x) => (x.beatmap_id === beatmapId ? { ...x, in_lazer_library: true } : x)) }
+        : prev
+    );
+    setDanResult((prev) =>
+      prev
+        ? { ...prev, items: prev.items.map((x) => (x.beatmap_id === beatmapId ? { ...x, in_lazer_library: true } : x)) }
+        : prev
+    );
+  };
+
   const handleOpenBeatmap = async (beatmapId: number, title?: string) => {
     activateFastPoll();
     setOpeningMapIds((prev) => ({ ...prev, [beatmapId]: true }));
     try {
       await invoke("open_beatmap_in_lazer", { beatmapId });
+      markBeatmapInLazerLocal(beatmapId);
       pushToast(
         title
           ? `${t("toastOpeningNamedPrefix")} "${title}" ${t("toastOpeningNamedSuffix")}`
@@ -2592,7 +2626,7 @@ function InnerApp() {
                     <div className="card-top-badges">
                       <div className="badge-row">
                         <span className="badge">{statusLabel(row.beatmap.ranked_status)}</span>
-                        {playedIdsLoaded && playedBeatmapIds.has(row.beatmap.beatmap_id) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}</span> : (playedIdsLoaded ? !playedBeatmapIds.has(row.beatmap.beatmap_id) : !row.beatmap.in_lazer_library) && <span className="badge new">{t("newBadge")}</span>}
+                        {playedIdsLoaded && playedBeatmapIds.has(row.beatmap.beatmap_id) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}</span> : (row.beatmap.in_lazer_library || sessionOpenedIds.has(row.beatmap.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
                         {row.beatmap.is_stamina_trap && <span className="badge push">Stamina</span>}
                         <span className="badge ln">LN {Math.round(row.beatmap.ln_ratio * 100)}%</span>
                         {(row.peer_count ?? 0) >= 2 && (
@@ -3157,7 +3191,7 @@ function InnerApp() {
                           {item.rate_pct !== 100 && (
                             <span className="badge rate">{item.rate_pct === 150 ? "DT 1.50x" : "HT 0.75x"}</span>
                           )}
-                          {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAccAtRate(item.beatmap_id, item.rate_pct) !== undefined ? ` (${bestAccAtRate(item.beatmap_id, item.rate_pct)!.toFixed(1)}%)` : ""}</span> : (playedIdsLoaded ? !hasPassedAtRate(item.beatmap_id, item.rate_pct) : item.is_new_unplayed) && <span className="badge new">{t("newBadge")}</span>}
+                          {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAccAtRate(item.beatmap_id, item.rate_pct) !== undefined ? ` (${bestAccAtRate(item.beatmap_id, item.rate_pct)!.toFixed(1)}%)` : ""}</span> : (item.in_lazer_library || sessionOpenedIds.has(item.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
                           <span className="badge ln" title={lang === "en" ? "Share of hold (long) notes" : "Udział nut typu hold (przytrzymywanych)"}>LN {Math.round(item.ln_ratio * 100)}%</span>
                           {(() => {
                             const dl = (item as PpFarmItem & { dan_label?: string | null }).dan_label;
@@ -3280,7 +3314,7 @@ function InnerApp() {
                       <div className="badge-row">
                         <span className="badge push">{item.push_direction.toUpperCase()}</span>
                         <span className="badge rate">Rate {(item.rate_pct / 100).toFixed(2)}x</span>
-                        {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAccAtRate(item.beatmap_id, item.rate_pct) !== undefined ? ` (${bestAccAtRate(item.beatmap_id, item.rate_pct)!.toFixed(1)}%)` : ""}</span> : (playedIdsLoaded ? !hasPassedAtRate(item.beatmap_id, item.rate_pct) : Boolean(item.is_new_unplayed)) && <span className="badge new">{t("newBadge")}</span>}
+                        {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAccAtRate(item.beatmap_id, item.rate_pct) !== undefined ? ` (${bestAccAtRate(item.beatmap_id, item.rate_pct)!.toFixed(1)}%)` : ""}</span> : (item.in_lazer_library || sessionOpenedIds.has(item.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
                         {typeof item.ln_ratio === "number" && <span className="badge ln">LN {Math.round(item.ln_ratio * 100)}%</span>}
                         {item.dan_label && <span className="badge">{item.dan_label}</span>}
                         {item.is_ranked_pp === false && (
@@ -3587,7 +3621,7 @@ function InnerApp() {
                         {item.rate_pct !== 100 && (
                           <span className="badge rate">{item.rate_pct === 150 ? "DT 1.50x" : "HT 0.75x"}</span>
                         )}
-                        {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAccAtRate(item.beatmap_id, item.rate_pct) !== undefined ? ` (${bestAccAtRate(item.beatmap_id, item.rate_pct)!.toFixed(1)}%)` : ""}</span> : (playedIdsLoaded ? !hasPassedAtRate(item.beatmap_id, item.rate_pct) : item.is_new_unplayed) && <span className="badge new">{t("newBadge")}</span>}
+                        {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAccAtRate(item.beatmap_id, item.rate_pct) !== undefined ? ` (${bestAccAtRate(item.beatmap_id, item.rate_pct)!.toFixed(1)}%)` : ""}</span> : (item.in_lazer_library || sessionOpenedIds.has(item.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
                         <span className="badge ln">LN {Math.round(item.ln_ratio * 100)}%</span>
                         {item.peer_count >= 2 && (
                           <span className="badge peers" title={t("peerBadgeTitle")}>
@@ -3691,6 +3725,7 @@ function InnerApp() {
           queueIds={queueIds}
           playedBeatmapIds={playedBeatmapIds}
           playedIdsLoaded={playedIdsLoaded}
+          openedIds={sessionOpenedIds}
           onOpenBeatmap={(id, title) => void handleOpenBeatmap(id, title)}
           onOpenSimilar={(id) => setSimilarTargetId(id)}
           onToggleQueueById={(_id, seed) => {
