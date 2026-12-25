@@ -1525,6 +1525,23 @@ fn is_valid_zip_file(path: &Path) -> bool {
     tail.windows(4).any(|w| w == b"PK\x05\x06")
 }
 
+fn is_osu_lazer_running() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq osu!.exe", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            return txt.contains("osu!.exe");
+        }
+    }
+    true
+}
+
 fn spawn_delayed_diff_jump(app: &AppHandle, beatmap_id: i64) {
     if beatmap_id <= 0 {
         return;
@@ -1573,9 +1590,12 @@ pub async fn open_beatmap_in_lazer(
                     ) {
                         if canon_osz.starts_with(&canon_dir) && canon_osz.is_file() {
                             if is_valid_zip_file(&canon_osz) {
+                                let was_running = is_osu_lazer_running();
                                 if open_local_path_windows(app, &canon_osz, false).is_ok() {
                                     let _ = db.mark_beatmapset_in_lazer(bm.beatmapset_id, beatmap_id);
-                                    spawn_delayed_diff_jump(app, beatmap_id);
+                                    if was_running {
+                                        spawn_delayed_diff_jump(app, beatmap_id);
+                                    }
                                     return Ok(());
                                 }
                             } else {
@@ -1597,13 +1617,16 @@ pub async fn open_beatmap_in_lazer(
                                 fs::canonicalize(osz_cache_dir),
                                 fs::canonicalize(&dest_osz),
                             ) {
+                                let was_running = is_osu_lazer_running();
                                 if canon_osz.starts_with(&canon_dir)
                                     && canon_osz.is_file()
                                     && is_valid_zip_file(&canon_osz)
                                     && open_local_path_windows(app, &canon_osz, false).is_ok()
                                 {
                                     let _ = db.mark_beatmapset_in_lazer(bm.beatmapset_id, beatmap_id);
-                                    spawn_delayed_diff_jump(app, beatmap_id);
+                                    if was_running {
+                                        spawn_delayed_diff_jump(app, beatmap_id);
+                                    }
                                     return Ok(());
                                 }
                             }

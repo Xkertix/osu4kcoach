@@ -2032,14 +2032,15 @@ pub fn recommend_pp_farm_with_mode(
         let mut seen_fam: HashMap<bool, usize> = HashMap::new();
         let mut consec_ln = 0usize;
         while !remaining.is_empty() && picked.len() < max_out {
+            let min_rc_delta = if !use_recent_form { 0.0 } else { 1.0 };
             let force_rc_break = allow_fam_balance
                 && consec_ln >= 2
-                && remaining.iter().any(|x| !is_ln_item(x) && x.delta_pp >= 1.0);
+                && remaining.iter().any(|x| !is_ln_item(x) && x.delta_pp >= min_rc_delta);
             let mut best_idx = 0usize;
             let mut best_eff = f64::NEG_INFINITY;
             for (idx, it) in remaining.iter().enumerate() {
                 let ln_flag = is_ln_item(it);
-                if force_rc_break && (ln_flag || it.delta_pp < 1.0) {
+                if force_rc_break && (ln_flag || it.delta_pp < min_rc_delta) {
                     continue;
                 }
                 let r_cnt = seen_rate.get(&it.rate_pct).copied().unwrap_or(0);
@@ -2049,7 +2050,7 @@ pub fn recommend_pp_farm_with_mode(
                     0
                 };
                 let eff = it.rank_score
-                    / ((1.0 + 0.12 * r_cnt as f64) * (1.0 + 0.18 * f_cnt as f64));
+                    / ((1.0 + 0.12 * r_cnt as f64) * (1.0 + 0.45 * f_cnt as f64));
                 if eff > best_eff {
                     best_eff = eff;
                     best_idx = idx;
@@ -3027,7 +3028,13 @@ pub fn query_dan_browser(
     let half_span = if wide_range { 1.0 } else { 0.5 };
     let total_analyzed = dan_cache
         .values()
-        .filter(|d| d.family == target_family)
+        .filter(|d| {
+            let eff_ln = bms_by_id
+                .get(&d.beatmap_id)
+                .map(|bm| bm.ln_ratio.max(d.ln_ratio))
+                .unwrap_or(d.ln_ratio);
+            if want_ln { eff_ln >= 0.45 } else { eff_ln < 0.45 }
+        })
         .count();
 
     let mut matches: Vec<(u8, u8, f64, i64, DanBrowserItem)> = Vec::new();
@@ -3047,18 +3054,24 @@ pub fn query_dan_browser(
             continue;
         }
 
-        if !want_ln && bm.ln_ratio >= 0.45 { continue; }
-        let (matched_raw, matched_disp) = if want_ln && bm.ln_ratio >= 0.45 && d.ln_raw_dan.is_some() {
-            (d.ln_raw_dan.unwrap_or(d.raw_dan), d.ln_display_name.clone().unwrap_or_else(|| d.display_name.clone()))
-        } else if d.family == target_family {
-            (d.raw_dan, d.display_name.clone())
-        } else if d.is_hybrid {
-            if want_ln {
-                match (d.ln_raw_dan, d.ln_display_name.clone()) { (Some(r), Some(n)) => (r, n), _ => continue }
+        let eff_ln = bm.ln_ratio.max(d.ln_ratio);
+        let is_ln_chart = eff_ln >= 0.45;
+        if want_ln != is_ln_chart { continue; }
+        let (matched_raw, matched_disp) = if want_ln {
+            if let (Some(r), Some(n)) = (d.ln_raw_dan, d.ln_display_name.clone()) {
+                (r, n)
+            } else if d.family == "ln" {
+                (d.raw_dan, d.display_name.clone())
             } else {
-                match (d.rice_raw_dan, d.rice_display_name.clone()) { (Some(r), Some(n)) => (r, n), _ => continue }
+                continue;
             }
-        } else { continue; };
+        } else if let (Some(r), Some(n)) = (d.rice_raw_dan, d.rice_display_name.clone()) {
+            (r, n)
+        } else if d.family == "rice" {
+            (d.raw_dan, d.display_name.clone())
+        } else {
+            continue;
+        };
 
         if matched_raw < target_dan - half_span || matched_raw >= target_dan + half_span {
             continue;

@@ -1157,6 +1157,23 @@ fn pick_fs_budget(
     min_len: i64, max_len: i64, max_est_secs: Option<f64>, ideal_est_secs: Option<f64>,
     statuses: &HashMap<i64, String>, stamina_nudge: bool,
 ) -> Option<FullSessionItem> {
+    let empty_sd: HashMap<String, f64> = HashMap::new();
+    pick_fs_budget_with_skills(
+        blk, role, tacc, rp, req_sk, want_ln, tdan, fb_sr, excl, used, dism, blocked,
+        meta, styles, sr100, dans, lazer, rows, seed, min_len, max_len, max_est_secs, ideal_est_secs,
+        statuses, stamina_nudge, &empty_sd,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_fs_budget_with_skills(
+    blk: &str, role: &str, tacc: f64, rp: i32, req_sk: Option<&str>, want_ln: bool, tdan: f64, fb_sr: f64,
+    excl: Option<i64>, used: &HashSet<i64>, dism: &HashSet<i64>, blocked: &HashSet<i64>,
+    meta: &[CachedMapAnalysis], styles: &HashMap<i64, String>, sr100: &HashMap<i64, f64>,
+    dans: &HashMap<(i64, i32), DanEstimateRecord>, lazer: &HashSet<i64>, rows: &[(i64, i32, f64)], seed: usize,
+    min_len: i64, max_len: i64, max_est_secs: Option<f64>, ideal_est_secs: Option<f64>,
+    statuses: &HashMap<i64, String>, stamina_nudge: bool, skill_dans: &HashMap<String, f64>,
+) -> Option<FullSessionItem> {
     let mut pool: Vec<(f64, FullSessionItem)> = Vec::new();
     for w in [0.0_f64, 0.50, 1.05, 1.75] {
         for c in meta {
@@ -1182,9 +1199,22 @@ fn pick_fs_budget(
             let rsh = if rp > 100 { ((rp - 100) as f64) * 0.055 } else { 0.0 };
             let di = dans.get(&(c.beatmap_id, 100)).map(|d| resolve_dan_entry(d, c.ln_percent));
             let (dv_o, is_ln, dlbl) = match di { Some((v, l, n)) => (Some(v + rsh), l, Some(n)), None => (None, sk == "ln", None) };
+            let eff_tdan = if blk == "push" && req_sk.is_none() {
+                skill_dans
+                    .get(&sk)
+                    .map(|&sk_c| (sk_c + 0.75).min(tdan))
+                    .unwrap_or(tdan)
+            } else {
+                tdan
+            };
             let pen = if let Some(dv) = dv_o {
-                if (want_ln && !is_ln && c.ln_percent < 45.0) || (!want_ln && is_ln && c.ln_percent >= 45.0) || (dv - tdan).abs() > 0.45 + w { continue; }
-                (dv - tdan).abs() * 22.0
+                if blk == "push" && req_sk.is_none() {
+                    if let Some(&sk_c) = skill_dans.get(&sk) {
+                        if dv > sk_c + 1.15 { continue; }
+                    }
+                }
+                if (want_ln && !is_ln && c.ln_percent < 45.0) || (!want_ln && is_ln && c.ln_percent >= 45.0) || (dv - eff_tdan).abs() > 0.45 + w { continue; }
+                (dv - eff_tdan).abs() * 22.0
             } else {
                 let adj = sr * ((rp as f64) / 100.0).powf(0.85);
                 if (adj - fb_sr).abs() > 0.65 + w { continue; }
@@ -1345,20 +1375,21 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
             .or_else(|| pick_fs_budget("weakness", "focus", w_tacc, 100, Some(&fsk), wln, wt, sk_sr, None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, base_max_len, max_e, ideal, &statuses, stamina_nudge));
         if let Some(it) = picked { sec_w += fs_est_secs(it.total_length, it.target_rate_pct); if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); } items.push(it); cnt_w += 1; } else { break; }
     }
+    let skill_dans: HashMap<String, f64> = dp.priorities.iter().map(|p| (p.skill.clone(), p.comfort_dan)).collect();
     let (mut sec_p, mut cnt_p, mut has_rate_push) = (0.0_f64, 0usize, false);
     while cnt_p < max_p && (cnt_p < min_p || sec_p + 75.0 < target_p) {
         let rem = target_p - sec_p;
         let must = cnt_p < min_p;
         let want_rate = !has_rate_push && (cnt_p + 1 == max_p || (cnt_p + 1 >= min_p && rem <= 280.0));
         let rp = if want_rate { if mode == "long" { 110 } else { 105 } } else { 100 };
-        let ps = if cnt_p == 0 || wln { Some(fsk.as_str()) } else { None };
+        let ps = Some(fsk.as_str());
         let max_e = if must { None } else { Some((rem + 150.0).max(90.0)) };
         let ideal = if must { Some((rem / ((min_p - cnt_p) as f64)).clamp(115.0, 270.0)) } else if rem <= 300.0 { Some(rem.max(115.0)) } else { None };
         let (sd1, sd2) = (seed.wrapping_add(100 + cnt_p * 17), seed.wrapping_add(200 + cnt_p * 19));
-        let picked = pick_fs_budget("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge)
-            .or_else(|| pick_fs_budget("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, 90, base_max_len, max_e, ideal, &statuses, stamina_nudge))
-            .or_else(|| pick_fs_budget("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge))
-            .or_else(|| pick_fs_budget("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, 65, base_max_len, max_e, ideal, &statuses, stamina_nudge));
+        let picked = pick_fs_budget_with_skills("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans)
+            .or_else(|| pick_fs_budget_with_skills("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, 90, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans))
+            .or_else(|| pick_fs_budget_with_skills("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans))
+            .or_else(|| pick_fs_budget_with_skills("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans));
         if let Some(it) = picked { if it.target_rate_pct > 100 { has_rate_push = true; } sec_p += fs_est_secs(it.total_length, it.target_rate_pct); if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); } items.push(it); cnt_p += 1; } else { break; }
     }
     let target_f = (target_total - (sec_w + sec_p)).max(target_total * 0.15).min(target_total * 0.30);

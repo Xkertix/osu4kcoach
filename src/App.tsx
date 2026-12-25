@@ -1692,12 +1692,12 @@ function InnerApp() {
     : 3.0;
 
   const displayedSkillPills = (() => {
-    const core = ["tech", "stamina", "speed", "cj", "stream", "js"];
+    const core = ["tech", "stamina", "speed", "cj", "ln", "stream", "js"];
     const byName = new Map(skillProfiles.map((s) => [s.skill_name.toLowerCase(), s]));
     const picked = core
       .map((k) => byName.get(k))
       .filter((x): x is SkillProfileRecord => Boolean(x));
-    if (picked.length >= 4) return picked.slice(0, 4);
+    if (picked.length >= 4) return picked.slice(0, 5);
     if (profile) {
       return [
         { skill_name: "tech", comfort_level: profile.skills.tech / 12, comfort_bpm: profile.comfort_bpm, median_acc_305: 96, misses_per_1k: 0, sample_count: 0, is_estimated: true, updated_at: 0 },
@@ -2462,7 +2462,7 @@ function InnerApp() {
                 <span>
                   {t("maxDurationLabel")}{" "}
                   <strong>
-                    {discoverMaxDurationSec <= 0 ? t("noLimitLabel") : formatLength(discoverMaxDurationSec)}
+                    {discoverMaxDurationSec <= 0 ? "\u221e" : formatLength(discoverMaxDurationSec)}
                   </strong>
                 </span>
                 <input
@@ -2863,7 +2863,7 @@ function InnerApp() {
                     {t("maxDurationLabel")}{" "}
                     <strong>
                       {(pushSubTab === "pp_farm" ? ppMaxDurationSec : pushMaxDurationSec) <= 0
-                        ? t("noLimitLabel")
+                        ? "\u221e"
                         : formatLength(pushSubTab === "pp_farm" ? ppMaxDurationSec : pushMaxDurationSec)}
                     </strong>
                   </span>
@@ -3075,6 +3075,17 @@ function InnerApp() {
                 <strong style={{ color: "var(--text)" }}>
                   {ppFarmResult.windows.nomod_sr_min.toFixed(2)}–{ppFarmResult.windows.nomod_sr_max.toFixed(2)}★
                 </strong>
+                {(() => {
+                  const effMax = (ppFarmResult.windows as typeof ppFarmResult.windows & { eff_sr_max?: number }).eff_sr_max;
+                  if (typeof effMax !== "number" || !Number.isFinite(effMax)) return null;
+                  const bufMax = effMax + 0.85;
+                  if (bufMax <= ppFarmResult.windows.nomod_sr_max + 0.05) return null;
+                  return (
+                    <span style={{ color: "var(--text-dim)", fontSize: 11.5 }}>
+                      {" "}({lang === "en" ? `Dan buffer up to ${bufMax.toFixed(2)}\u2605` : `bufor Dan do ${bufMax.toFixed(2)}\u2605`})
+                    </span>
+                  );
+                })()}
                 {" • "}
                 <strong style={{ color: "var(--text)" }}>
                   {ppFarmResult.windows.target_pp_min.toFixed(0)}–{ppFarmResult.windows.target_pp_max.toFixed(0)} PP

@@ -459,9 +459,11 @@ fn refresh_weekly_flags(db: &Database, resp: &mut WeeklyNewResponse) {
         .collect();
     for it in &mut resp.items {
         it.already_played = played.contains(&it.beatmap_id);
-        it.downloaded_now = false;
         if let Ok(Some(bm)) = db.get_beatmap(it.beatmap_id) {
             it.in_lazer_library = bm.in_lazer_library;
+            it.downloaded_now = !bm.in_lazer_library;
+        } else {
+            it.downloaded_now = false;
         }
     }
 }
@@ -646,7 +648,12 @@ pub async fn sync_weekly_new_maps(
                 .filter(|v| *v > 0.0)
                 .unwrap_or(diff.difficulty_rating);
             let (bpm, ln_ratio, dominant_style, drain_sec, in_lazer_library) = match bm_after {
-                Some(b) => (b.bpm_mode, b.ln_ratio, b.dominant_style, b.drain_sec, b.in_lazer_library),
+                Some(b) => {
+                    if !b.in_lazer_library {
+                        downloaded_now = true;
+                    }
+                    (b.bpm_mode, b.ln_ratio, b.dominant_style, b.drain_sec, b.in_lazer_library)
+                }
                 None => (
                     diff.bpm,
                     if diff.count_circles + diff.count_sliders > 0 {

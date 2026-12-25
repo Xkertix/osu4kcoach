@@ -442,7 +442,7 @@ export const WeeklyNewTab: React.FC<{
                     <span className="badge">{item.status ? item.status[0].toUpperCase() + item.status.slice(1) : ""}</span>
                     {item.ranked_at > 0 && <span className="badge">{fmtRelativeDays(item.ranked_at, lang)}</span>}
                     {item.drain_sec >= 270 && <span className="badge push">{lang === "en" ? "Marathon" : "Maraton"}</span>}
-                    {item.downloaded_now && <span className="badge done">{lang === "en" ? "auto-fetched" : "pobrano"}</span>}
+                    {item.downloaded_now && <span className="badge done" title={lang === "en" ? ".osu file cached in the app for analysis" : "Plik .osu pobrany do analizy w aplikacji"}>{lang === "en" ? "auto-fetched" : "pobrano"}</span>}
                   </div>
                   <div className="card-title">{title}</div>
                   <div className="card-subtitle">{`${item.meta?.artist || ""}${DOT}[${item.meta?.version || "4K"}]`}</div>
