@@ -83,6 +83,7 @@ pub async fn check_for_update(current_version: &str) -> Result<UpdateInfo, Strin
         .to_string();
 
     let mut exe_url: Option<String> = None;
+    let mut best_prio: u8 = 0;
     if let Some(assets) = v.get("assets").and_then(|x| x.as_array()) {
         for a in assets {
             let name = a
@@ -95,10 +96,17 @@ pub async fn check_for_update(current_version: &str) -> Result<UpdateInfo, Strin
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
             if name.ends_with(".exe") && !dl.is_empty() {
-                let is_setup = name.contains("setup");
-                if is_setup || exe_url.is_none() {
+                let prio: u8 = if name.contains("installer") {
+                    3
+                } else if name.contains("setup") {
+                    2
+                } else {
+                    1
+                };
+                if prio > best_prio {
+                    best_prio = prio;
                     exe_url = Some(dl.to_string());
-                    if is_setup {
+                    if prio == 3 {
                         break;
                     }
                 }
@@ -117,7 +125,7 @@ pub async fn check_for_update(current_version: &str) -> Result<UpdateInfo, Strin
     })
 }
 
-pub async fn download_and_launch_installer(url: &str, version: &str) -> Result<String, String> {
+pub async fn download_and_launch_installer(url: &str, version: &str) -> Result<(String, bool), String> {
     let trimmed = url.trim();
     let allowed_prefix = format!("https://github.com/{GITHUB_REPO}/");
     if !trimmed.starts_with(&allowed_prefix)
@@ -152,7 +160,14 @@ pub async fn download_and_launch_installer(url: &str, version: &str) -> Result<S
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
         .collect();
-    let filename = if safe_ver.is_empty() {
+    let is_custom_installer = trimmed.to_ascii_lowercase().contains("installer");
+    let filename = if is_custom_installer {
+        if safe_ver.is_empty() {
+            "osu4kcoach-installer-update.exe".to_string()
+        } else {
+            format!("osu4kcoach-installer-{safe_ver}.exe")
+        }
+    } else if safe_ver.is_empty() {
         "osu-mania-4k-coach-update-setup.exe".to_string()
     } else {
         format!("osu-mania-4k-coach-{safe_ver}-setup.exe")
@@ -161,12 +176,25 @@ pub async fn download_and_launch_installer(url: &str, version: &str) -> Result<S
     std::fs::write(&dest, &bytes).map_err(|e| format!("Błąd zapisu instalatora: {e}"))?;
 
     let dest_str = dest.to_string_lossy().to_string();
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", &dest_str])
-        .spawn()
-        .map_err(|e| format!("Nie udało się uruchomić instalatora: {e}"))?;
+    if is_custom_installer {
+        let mut cmd = std::process::Command::new(&dest);
+        cmd.args([
+            "--update",
+            "--pid",
+            &std::process::id().to_string(),
+            "--version",
+            &safe_ver,
+        ]);
+        cmd.spawn()
+            .map_err(|e| format!("Nie udało się uruchomić aktualizatora: {e}"))?;
+    } else {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &dest_str])
+            .spawn()
+            .map_err(|e| format!("Nie udało się uruchomić instalatora: {e}"))?;
+    }
 
-    Ok(dest_str)
+    Ok((dest_str, is_custom_installer))
 }
 
 pub async fn sync_remote_catalog_if_newer(db: &Database, data_dir: &Path) -> Option<usize> {

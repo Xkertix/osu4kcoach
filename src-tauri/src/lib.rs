@@ -1815,8 +1815,16 @@ async fn check_app_update(app: AppHandle) -> Result<updater::UpdateInfo, String>
 }
 
 #[tauri::command]
-async fn download_app_update(url: String, version: String) -> Result<String, String> {
-    updater::download_and_launch_installer(&url, &version).await
+async fn download_app_update(app: AppHandle, url: String, version: String) -> Result<String, String> {
+    let (dest, is_custom) = updater::download_and_launch_installer(&url, &version).await?;
+    if is_custom {
+        let app_handle = app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            app_handle.exit(0);
+        });
+    }
+    Ok(dest)
 }
 
 async fn get_or_load_profile(state: &State<'_, AppState>) -> Result<PlayerProfile, String> {

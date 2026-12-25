@@ -1981,8 +1981,8 @@ function InnerApp() {
                     .then(() => {
                       pushToast(
                         lang === "en"
-                          ? "Installer downloaded and launched!"
-                          : "Instalator pobrany i uruchomiony!",
+                          ? "Updater launched — installing & restarting..."
+                          : "Aktualizator uruchomiony — instaluję i restartuję...",
                         "success"
                       );
                     })
