@@ -88,6 +88,7 @@ jobs:
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
           $OutputEncoding = [System.Text.Encoding]::UTF8
           $tag = "${{ github.ref_name }}"
+          git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"
           $rawNotes = (git tag -l --format='%(contents)' $tag) -join "`n"
           if ([string]::IsNullOrWhiteSpace($rawNotes) -or $rawNotes.Trim() -eq $tag) {
             $prevTag = git describe --tags --abbrev=0 "$tag^" 2>$null
@@ -96,19 +97,22 @@ jobs:
             } else {
               $commits = (git log -n 20 --format="- %s") -join "`n"
             }
-            $body = "## $tag`n`n$commits"
+            $body = "## osu!mania 4K Coach $tag`n`n### Najważniejsze zmiany`n$commits"
           } else {
             $body = $rawNotes.Trim()
           }
-          $filesSection = @(
-            '',
-            '---',
-            '### Pliki wydania / Release files',
-            '- `osu4kcoach-installer-*.exe` — instalator Windows (zalecany; automatyczne aktualizacje od v0.8.0)',
-            '- `SHA256SUMS.txt` — sumy kontrolne SHA-256 instalatora',
-            '- `catalog_4k.json.gz` — katalog map 4K (pobierany automatycznie w tle)'
-          ) -join "`n"
-          $final = "$body`n$filesSection`n"
+          if ($body -notmatch 'Pliki wydania') {
+            $filesSection = @(
+              '',
+              '### Pliki wydania',
+              '- `osu4kcoach-installer.exe` — zalecany instalator (ciemny, minimalistyczny).',
+              '- `osu!mania 4K Coach_X.Y.Z_x64-setup.exe` — tylko dla starszego updatera (można zignorować).',
+              '- `catalog_4k.json.gz` — automatycznie pobierany przez aplikację (można zignorować).'
+            ) -join "`n"
+            $final = "$body`n$filesSection`n"
+          } else {
+            $final = "$body`n"
+          }
           [System.IO.File]::WriteAllText((Join-Path $PWD "release-notes.md"), $final, (New-Object System.Text.UTF8Encoding($false)))
           Write-Host "Prepared release-notes.md ($((Get-Item release-notes.md).Length) bytes)"
 
