@@ -1754,6 +1754,31 @@ function InnerApp() {
     return [...positive, ...zeroOrNegative];
   }, [ppFarmResult?.items]);
 
+  // Must stay above any conditional returns to preserve React hook call order.
+  const displayedDiscoverItems = useMemo(() => {
+    if (!discoverOnlyNew) return discoverItems;
+    const blockedSets = new Set<number>();
+    for (const row of discoverItems) {
+      const bmid = row.beatmap.beatmap_id;
+      const setId = row.beatmap.beatmapset_id;
+      const isOwnedOrPlayed =
+        row.beatmap.in_lazer_library ||
+        sessionOpenedIds.has(bmid) ||
+        (playedIdsLoaded && playedBeatmapIds.has(bmid));
+      if (setId > 0 && isOwnedOrPlayed) {
+        blockedSets.add(setId);
+      }
+    }
+    return discoverItems.filter((row) => {
+      const bmid = row.beatmap.beatmap_id;
+      const setId = row.beatmap.beatmapset_id;
+      if (row.beatmap.in_lazer_library || sessionOpenedIds.has(bmid)) return false;
+      if (playedIdsLoaded && playedBeatmapIds.has(bmid)) return false;
+      if (setId > 0 && blockedSets.has(setId)) return false;
+      return true;
+    });
+  }, [discoverItems, discoverOnlyNew, sessionOpenedIds, playedIdsLoaded, playedBeatmapIds]);
+
   useEffect(() => {
     const syncDay = () => {
       const cur = todayLocalKey();
@@ -1859,30 +1884,6 @@ function InnerApp() {
     return true;
   });
   const pushVisibleItems: PushItem[] = pushBaseFiltered;
-
-  const displayedDiscoverItems = useMemo(() => {
-    if (!discoverOnlyNew) return discoverItems;
-    const blockedSets = new Set<number>();
-    for (const row of discoverItems) {
-      const bmid = row.beatmap.beatmap_id;
-      const setId = row.beatmap.beatmapset_id;
-      const isOwnedOrPlayed =
-        row.beatmap.in_lazer_library ||
-        sessionOpenedIds.has(bmid) ||
-        (playedIdsLoaded && playedBeatmapIds.has(bmid));
-      if (setId > 0 && isOwnedOrPlayed) {
-        blockedSets.add(setId);
-      }
-    }
-    return discoverItems.filter((row) => {
-      const bmid = row.beatmap.beatmap_id;
-      const setId = row.beatmap.beatmapset_id;
-      if (row.beatmap.in_lazer_library || sessionOpenedIds.has(bmid)) return false;
-      if (playedIdsLoaded && playedBeatmapIds.has(bmid)) return false;
-      if (setId > 0 && blockedSets.has(setId)) return false;
-      return true;
-    });
-  }, [discoverItems, discoverOnlyNew, sessionOpenedIds, playedIdsLoaded, playedBeatmapIds]);
 
   const coreSkillsAllZero =
     displayedSkillPills.length > 0 &&
