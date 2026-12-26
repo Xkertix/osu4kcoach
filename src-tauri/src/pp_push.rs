@@ -1564,6 +1564,11 @@ pub fn recommend_pp_farm_with_mode(
     let style_req = style_filter
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && s != "all");
+    let blocked_new_sets: HashSet<i64> = if only_new_unplayed {
+        db.get_owned_or_played_beatmapset_ids().unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
 
     let mut items: Vec<PpFarmItem> = Vec::new();
     let mut pre_pp_filter_count = 0usize;
@@ -1574,6 +1579,7 @@ pub fn recommend_pp_farm_with_mode(
         // Hard safety & separation checks
         if bm.key_count != 4
             || !is_ranked_or_approved_status(&bm.ranked_status)
+            || bm.dominant_style.eq_ignore_ascii_case("sv")
             || !PP_FARM_ALLOWED_RATES.contains(&m.rate_pct)
             || bm.is_vibro_base
             || m.is_vibro_at_rate
@@ -1582,7 +1588,11 @@ pub fn recommend_pp_farm_with_mode(
         {
             continue;
         }
-        if only_new_unplayed && (bm.in_lazer_library || played_bmids.contains(&bm.beatmap_id)) {
+        if only_new_unplayed
+            && (bm.in_lazer_library
+                || played_bmids.contains(&bm.beatmap_id)
+                || (bm.beatmapset_id > 0 && blocked_new_sets.contains(&bm.beatmapset_id)))
+        {
             continue;
         }
         // rosu-pp 4.0 severely underestimates SR on LN + DT (e.g. 6.80* vs 7.94* in osu!lazer).
@@ -1641,12 +1651,7 @@ pub fn recommend_pp_farm_with_mode(
         style_comfort = (style_comfort + style_form_shift).max(0.5);
         let rate_mult = m.rate_pct as f64 / 100.0;
         let eff_drain = bm.drain_sec / rate_mult;
-        let eff_max_d = if is_records_mode && max_duration_sec == Some(DEFAULT_MAX_DURATION_SEC) {
-            Some(300)
-        } else {
-            max_duration_sec
-        };
-        if let Some(max_d) = eff_max_d {
+        if let Some(max_d) = max_duration_sec {
             if max_d > 0 && eff_drain > max_d as f64 {
                 continue;
             }
@@ -2046,13 +2051,14 @@ pub fn recommend_pp_farm_with_mode(
                     continue;
                 }
                 let r_cnt = seen_rate.get(&it.rate_pct).copied().unwrap_or(0);
+                let rate_decay = if it.rate_pct == 150 { 0.35 } else { 0.12 };
                 let f_cnt = if allow_fam_balance {
                     seen_fam.get(&ln_flag).copied().unwrap_or(0)
                 } else {
                     0
                 };
                 let eff = it.rank_score
-                    / ((1.0 + 0.12 * r_cnt as f64) * (1.0 + 0.45 * f_cnt as f64));
+                    / ((1.0 + rate_decay * r_cnt as f64) * (1.0 + 0.45 * f_cnt as f64));
                 if eff > best_eff {
                     best_eff = eff;
                     best_idx = idx;
@@ -2249,6 +2255,52 @@ pub fn query_discover_cached_with_duration(
     .map_err(|e| format!("Błąd zapytania Odkrywaj: {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn query_discover_cached_advanced(
+    db: &Database,
+    only_new_unplayed: bool,
+    status_filter: &str,
+    style_filter: &str,
+    jack_type: Option<&str>,
+    sr_min: f64,
+    sr_max: f64,
+    bpm_min: f64,
+    bpm_max: f64,
+    length_min: i64,
+    length_max: i64,
+    min_ln_percent: Option<f64>,
+    max_ln_percent: Option<f64>,
+    min_chordjack: Option<f64>,
+    max_chordjack: Option<f64>,
+    only_popular: bool,
+    max_duration_sec: Option<i32>,
+    limit: usize,
+) -> Result<Vec<BeatmapWithMetrics>, String> {
+    let eff_len_max = match max_duration_sec {
+        Some(d) if d > 0 => length_max.min(d as i64),
+        _ => length_max.max(600),
+    };
+    db.query_discover_candidates_advanced(
+        only_new_unplayed,
+        status_filter,
+        style_filter,
+        jack_type,
+        sr_min,
+        sr_max,
+        bpm_min,
+        bpm_max,
+        length_min,
+        eff_len_max,
+        min_ln_percent,
+        max_ln_percent,
+        min_chordjack,
+        max_chordjack,
+        only_popular,
+        limit,
+    )
+    .map_err(|e| format!("Błąd zapytania Odkrywaj: {e}"))
+}
+
 fn push_skill_bucket(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "stream" | "speed" | "stamina" => Some("stream"),
@@ -2393,6 +2445,11 @@ pub fn recommend_push_with_mode(
         scores_by_bmid.entry(s.beatmap_id).or_default().push(s);
     }
     let played_bmids: HashSet<i64> = scores.iter().map(|s| s.beatmap_id).collect();
+    let blocked_new_sets: HashSet<i64> = if only_new_unplayed {
+        db.get_owned_or_played_beatmapset_ids().unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
     let dismissed_bmids = db.get_dismissed_beatmap_ids().unwrap_or_default();
     let push_peers = db.get_peer_count_map_for_tier("push").unwrap_or_default();
 
@@ -2457,7 +2514,11 @@ pub fn recommend_push_with_mode(
         if !style_ok {
             continue;
         }
-        if only_new_unplayed && (bm.in_lazer_library || played_bmids.contains(&bm.beatmap_id)) {
+        if only_new_unplayed
+            && (bm.in_lazer_library
+                || played_bmids.contains(&bm.beatmap_id)
+                || (bm.beatmapset_id > 0 && blocked_new_sets.contains(&bm.beatmapset_id)))
+        {
             continue;
         }
 
@@ -2943,6 +3004,11 @@ pub fn query_dan_browser(
 
     let scores = db.list_player_scores().unwrap_or_default();
     let played_bmids: HashSet<i64> = scores.iter().map(|s| s.beatmap_id).collect();
+    let blocked_new_sets: HashSet<i64> = if only_new_unplayed {
+        db.get_owned_or_played_beatmapset_ids().unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
     let dismissed = db.get_dismissed_beatmap_ids().unwrap_or_default();
     let peers = db.get_peer_count_map_any_tier().unwrap_or_default();
 
@@ -2971,7 +3037,11 @@ pub fn query_dan_browser(
         if analyze_budget == 0 || dismissed.contains(&bm.beatmap_id) {
             continue;
         }
-        if only_new_unplayed && (bm.in_lazer_library || played_bmids.contains(&bm.beatmap_id)) {
+        if only_new_unplayed
+            && (bm.in_lazer_library
+                || played_bmids.contains(&bm.beatmap_id)
+                || (bm.beatmapset_id > 0 && blocked_new_sets.contains(&bm.beatmapset_id)))
+        {
             continue;
         }
         if dan_cache.contains_key(&(bm.beatmap_id, target_rate_for_scan)) {
@@ -3052,7 +3122,11 @@ pub fn query_dan_browser(
         let Some(bm) = bms_by_id.get(&d.beatmap_id) else {
             continue;
         };
-        if only_new_unplayed && (bm.in_lazer_library || played_bmids.contains(&d.beatmap_id)) {
+        if only_new_unplayed
+            && (bm.in_lazer_library
+                || played_bmids.contains(&d.beatmap_id)
+                || (bm.beatmapset_id > 0 && blocked_new_sets.contains(&bm.beatmapset_id)))
+        {
             continue;
         }
 
@@ -3446,8 +3520,9 @@ mod tests {
             2,
         )
         .unwrap();
-        assert_eq!(only_new_disc.len(), 2);
-        assert!(only_new_disc.iter().all(|x| x.beatmap.beatmap_id != 1));
+        assert_eq!(only_new_disc.len(), 1);
+        assert_eq!(only_new_disc[0].beatmap.beatmap_id, 999);
+        assert!(!only_new_disc[0].beatmap.in_lazer_library);
     }
 
     #[test]
@@ -3887,6 +3962,147 @@ mod tests {
         )
         .unwrap();
         assert!(res_restored.items.iter().any(|x| x.beatmap_id == 901));
+    }
+
+    #[test]
+    fn discover_only_new_filters_library_and_whole_beatmapset() {
+        let db = Database::open_in_memory().unwrap();
+        let insert_bm = |id: i64, set_id: i64, in_lib: bool| {
+            let mut bm = make_bm(id, "ranked", "stream", false, in_lib);
+            bm.beatmapset_id = set_id;
+            db.upsert_beatmap(&bm).unwrap();
+            db.upsert_beatmap_rate_metrics(&make_rate_metrics(id, 100, 4.5, 250.0))
+                .unwrap();
+        };
+
+        // 1. Direct in_lazer_library=true (never played) -> hidden when only_new=true
+        insert_bm(1001, 5001, true);
+        // 2. Sibling diff in beatmapset 5002 where another diff is in_lazer_library=true -> whole set hidden
+        insert_bm(1002, 5002, true);
+        insert_bm(1003, 5002, false);
+        // 3. Sibling diff in beatmapset 5003 where another diff has a score with beatmapset_id=0 (joined via beatmaps)
+        insert_bm(1004, 5003, false);
+        insert_bm(1005, 5003, false);
+        let mut fail_ht = make_score(8001, 1004, 88.0, None, false);
+        fail_ht.passed = false;
+        fail_ht.rate_pct = 75;
+        db.upsert_recent_scores(&[fail_ht]).unwrap();
+        // 4. Sibling diff in beatmapset 5004 where player_scores has beatmapset_id=5004 directly (even without bm row)
+        insert_bm(1006, 5004, false);
+        let ext_score = make_score(8002, 99999, 95.0, None, false);
+        db.upsert_recent_scores(&[ext_score]).unwrap();
+        db.update_player_score_beatmapset_ids(&[(8002, 5004)]).unwrap();
+        // 5. Sibling diff in beatmapset 5005 where another diff is in played_or_dismissed as played_recent -> whole set hidden
+        insert_bm(1007, 5005, false);
+        insert_bm(1008, 5005, false);
+        db.add_played_or_dismissed(1007, 5005, "played_recent").unwrap();
+        // 6. Sibling diff in beatmapset 5006 where another diff was only manual_skip -> sibling 1010 stays visible
+        insert_bm(1009, 5006, false);
+        insert_bm(1010, 5006, false);
+        db.add_played_or_dismissed(1009, 5006, "manual_skip").unwrap();
+        // 7. Unknown beatmapset_id=0 must NOT collide with another beatmapset_id=0 in library
+        insert_bm(1011, 0, true);
+        insert_bm(1012, 0, false);
+        // 8. Completely new beatmapset
+        insert_bm(1013, 5007, false);
+
+        let only_new = query_discover_cached_with_duration(
+            &db, true, "ranked", "all", 1.0, 10.0, 100.0, 250.0, 30, 300, None, None, 20,
+        )
+        .unwrap();
+        let ids: Vec<i64> = only_new.iter().map(|x| x.beatmap.beatmap_id).collect();
+        assert_eq!(ids, vec![1010, 1012, 1013]);
+        assert!(only_new.iter().all(|x| !x.beatmap.in_lazer_library));
+
+        // When only_new=false, downloaded/played sets (except explicitly dismissed ids 1007/1009) come back
+        let all_maps = query_discover_cached_with_duration(
+            &db, false, "ranked", "all", 1.0, 10.0, 100.0, 250.0, 30, 300, None, None, 20,
+        )
+        .unwrap();
+        let all_ids: std::collections::HashSet<i64> =
+            all_maps.iter().map(|x| x.beatmap.beatmap_id).collect();
+        for expected in [1001, 1002, 1003, 1004, 1005, 1006, 1008, 1010, 1011, 1012, 1013] {
+            assert!(all_ids.contains(&expected), "missing {expected} when only_new=false");
+        }
+        assert!(!all_ids.contains(&1007));
+        assert!(!all_ids.contains(&1009));
+
+        // Filtering happens BEFORE LIMIT: even with limit=1 and blocked maps sorted before 1013,
+        // we still get an unplayed/un-downloaded map.
+        let limited = query_discover_cached_with_duration(
+            &db, true, "ranked", "all", 1.0, 10.0, 100.0, 250.0, 30, 300, None, None, 1,
+        )
+        .unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].beatmap.beatmap_id, 1010);
+    }
+
+    #[test]
+    fn discover_advanced_filters_max_chordjack_and_jack_subtypes() {
+        let db = Database::open_in_memory().unwrap();
+        let insert_cached = |id: i64, style: &str, cj_score: f64, favs: i64, plays: i64| {
+            let mut bm = make_bm(id, "ranked", style, false, false);
+            bm.beatmapset_id = 7000 + id;
+            db.upsert_beatmap(&bm).unwrap();
+            db.upsert_beatmap_rate_metrics(&make_rate_metrics(id, 100, 4.5, 250.0))
+                .unwrap();
+            let meta = crate::db::CachedMapAnalysis {
+                beatmap_id: id,
+                beatmapset_id: 7000 + id,
+                title: format!("Map {id}"),
+                artist: "A".to_string(),
+                version: "4K".to_string(),
+                creator: "C".to_string(),
+                status: "ranked".to_string(),
+                star_rating: 4.5,
+                bpm: 180.0,
+                total_length: 120,
+                hit_length: 115,
+                genre_id: 0,
+                genre_name: String::new(),
+                language_id: 0,
+                language_name: String::new(),
+                tags: String::new(),
+                favourite_count: favs,
+                play_count: plays,
+                avg_nps: 12.0,
+                peak_nps: 16.0,
+                ln_percent: 10.0,
+                chordjack_score: cj_score,
+                speedjack_score: 20.0,
+                stream_score: 10.0,
+                tech_score: 10.0,
+                style_label: style.to_string(),
+                density_profile: Vec::new(),
+            };
+            db.upsert_light_cache_meta(&meta).unwrap();
+        };
+
+        insert_cached(2001, "cj", 80.0, 100, 60_000);
+        insert_cached(2002, "cj", 35.0, 10, 5_000);
+        insert_cached(2003, "speedjack", 25.0, 50, 50_000);
+
+        let cj_capped = query_discover_cached_advanced(
+            &db, false, "ranked", "all", None, 1.0, 10.0, 100.0, 250.0, 30, 300,
+            None, None, None, Some(40.0), false, None, 20,
+        ).unwrap();
+        let ids_cap: Vec<i64> = cj_capped.iter().map(|x| x.beatmap.beatmap_id).collect();
+        assert!(ids_cap.contains(&2002) && ids_cap.contains(&2003));
+        assert!(!ids_cap.contains(&2001));
+
+        let only_cj = query_discover_cached_advanced(
+            &db, false, "ranked", "all", Some("chordjack"), 1.0, 10.0, 100.0, 250.0, 30, 300,
+            None, None, None, None, false, None, 20,
+        ).unwrap();
+        assert_eq!(only_cj.len(), 2);
+        assert!(only_cj.iter().all(|x| x.beatmap.dominant_style == "cj"));
+
+        let only_sj_pop = query_discover_cached_advanced(
+            &db, false, "ranked", "all", Some("speedjack"), 1.0, 10.0, 100.0, 250.0, 30, 300,
+            None, None, None, None, true, None, 20,
+        ).unwrap();
+        assert_eq!(only_sj_pop.len(), 1);
+        assert_eq!(only_sj_pop[0].beatmap.beatmap_id, 2003);
     }
 }
 

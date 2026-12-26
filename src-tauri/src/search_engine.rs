@@ -573,7 +573,9 @@ pub async fn search_and_fetch_maps(
             let version = bm.get("version").and_then(|x| x.as_str()).unwrap_or("4K").to_string();
 
             let osu_path = osu_cache_dir.join(format!("{bmid}.osu"));
-            let bytes = if osu_path.is_file() {
+            let was_on_disk = osu_path.is_file();
+            let was_in_db = db.get_beatmap(bmid).ok().flatten().is_some();
+            let bytes = if was_on_disk {
                 std::fs::read(&osu_path).unwrap_or_default()
             } else {
                 match api.fetch_osu_file_bytes(bmid).await {
@@ -665,6 +667,18 @@ pub async fn search_and_fetch_maps(
             );
             let sim = similarity_score(&norm_q, &title, &artist, &version, &creator, &tags);
 
+            let actual_in_lib = db
+                .get_beatmap(bmid)
+                .ok()
+                .flatten()
+                .map(|x| x.in_lazer_library)
+                .unwrap_or(false);
+            let item_source = if was_on_disk || was_in_db {
+                "local".to_string()
+            } else {
+                "downloaded".to_string()
+            };
+
             downloaded_items.push(SearchResultItem {
                 beatmap_id: bmid,
                 beatmapset_id: set_id,
@@ -680,9 +694,9 @@ pub async fn search_and_fetch_maps(
                 style,
                 dan_label,
                 density_profile: wave,
-                source: "downloaded".to_string(),
+                source: item_source,
                 similarity: sim,
-                in_lazer_library: false,
+                in_lazer_library: actual_in_lib,
                 peer_count: 0,
                 genre_name: genre_name.clone(),
                 language_name: language_name.clone(),
@@ -695,7 +709,10 @@ pub async fn search_and_fetch_maps(
         }
     }
 
-    let downloaded_count = downloaded_items.len();
+    let downloaded_count = downloaded_items
+        .iter()
+        .filter(|x| x.source == "downloaded")
+        .count();
     items.extend(downloaded_items);
     items.sort_by(|a, b| {
         (b.source == "downloaded")

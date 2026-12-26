@@ -454,7 +454,11 @@ pub fn scan_lazer_library_cancellable(
             };
             let file_sha = sha256_hex(&bytes);
             if let Ok(Some(existing)) = db.get_beatmap_by_sha256(&file_sha) {
-                if existing.in_lazer_library && !existing.osu_file_path.is_empty() {
+                if existing.in_lazer_library
+                    && !existing.osu_file_path.is_empty()
+                    && Path::new(&existing.osu_file_path).is_file()
+                    && db.has_beatmap_with_metrics(existing.beatmap_id, 100).unwrap_or(false)
+                {
                     known_lazer_paths.insert(path_str);
                     skipped_cached += 1;
                     continue;
@@ -1269,10 +1273,12 @@ pub async fn run_pp_farm_shard_scan(
                         }
                         Err(e) => {
                             if e.contains("429") {
+                                shard_finished_cleanly = false;
                                 set_scan_progress(progress, |st| {
                                     st.is_rate_limited = true;
                                     st.last_error = Some(e.clone());
                                 });
+                                break;
                             }
                         }
                     }
@@ -1288,9 +1294,12 @@ pub async fn run_pp_farm_shard_scan(
                         st.indexed_4k += set_indexed_records.len();
                     });
                 }
+                if !shard_finished_cleanly {
+                    break;
+                }
             }
 
-            if was_cancelled || stopped_early {
+            if was_cancelled || stopped_early || !shard_finished_cleanly {
                 break;
             }
             cursor = next_cursor;
@@ -1303,7 +1312,7 @@ pub async fn run_pp_farm_shard_scan(
             shard_state.completed_keys.insert(shard_task_key(&task));
             save_shard_state(&state_path, &shard_state);
         }
-        if was_cancelled || stopped_early {
+        if was_cancelled || stopped_early || !shard_finished_cleanly {
             break;
         }
     }
@@ -1313,6 +1322,10 @@ pub async fn run_pp_farm_shard_scan(
         st.message = if was_cancelled {
             format!(
                 "Skan zatrzymany (zindeksowano {total_downloaded_maps} map z {downloaded_sets_count} mapsetów)."
+            )
+        } else if st.is_rate_limited {
+            format!(
+                "Limit API (429) — przerwano shard (zindeksowano {total_downloaded_maps} map z {downloaded_sets_count} mapsetów). Spróbuj ponownie później."
             )
         } else if stopped_early {
             format!(

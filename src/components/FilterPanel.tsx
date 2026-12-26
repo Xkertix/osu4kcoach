@@ -1,5 +1,5 @@
 import React from "react";
-import { FilterParams, JackType, MusicVibe } from "../types";
+import { FilterParams, JackType } from "../types";
 import { useI18n } from "../i18n";
 
 interface FilterPanelProps {
@@ -44,23 +44,6 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
 
       <div className="filter-field">
         <div className="filter-label">
-          <span>{t("filterMusicVibe")}</span>
-        </div>
-        <select
-          className="filter-select"
-          value={filters.music_vibe}
-          onChange={(e) => update("music_vibe", e.target.value as MusicVibe)}
-        >
-          <option value="all">{t("filterVibeAll")}</option>
-          <option value="electronic">{t("filterVibeElectronic")}</option>
-          <option value="anime">{t("filterVibeAnime")}</option>
-          <option value="rock">{t("filterVibeRock")}</option>
-          <option value="instrumental">{t("filterVibeInstrumental")}</option>
-        </select>
-      </div>
-
-      <div className="filter-field">
-        <div className="filter-label">
           <span>{t("filterJackSubtype")}</span>
         </div>
         <select
@@ -71,7 +54,12 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
             onChange({
               ...filters,
               jack_type: jt,
-              style: jt !== "all" ? "Jack" : filters.style,
+              style:
+                jt === "chordjack"
+                  ? "cj"
+                  : jt === "speedjack"
+                    ? "speedjack"
+                    : filters.style,
             });
           }}
         >

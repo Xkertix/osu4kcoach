@@ -803,6 +803,7 @@ impl Database {
              CREATE INDEX IF NOT EXISTS idx_beatmaps_sha256 ON beatmaps(sha256_hash);
              CREATE INDEX IF NOT EXISTS idx_beatmaps_md5 ON beatmaps(md5_hash);
              CREATE INDEX IF NOT EXISTS idx_player_scores_bmid ON player_scores(beatmap_id);
+             CREATE INDEX IF NOT EXISTS idx_player_scores_set ON player_scores(beatmapset_id);
              CREATE INDEX IF NOT EXISTS idx_player_scores_played_at ON player_scores(played_at DESC);",
         )?;
 
@@ -1724,11 +1725,37 @@ impl Database {
                 params![old_id],
             )?;
             tx.execute(
+                "INSERT OR IGNORE INTO played_or_dismissed (beatmap_id, beatmapset_id, reason, created_at)
+                 SELECT ?1, beatmapset_id, reason, created_at FROM played_or_dismissed WHERE beatmap_id = ?2",
+                params![canonical_beatmap_id, old_id],
+            )?;
+            tx.execute(
                 "DELETE FROM played_or_dismissed WHERE beatmap_id = ?1",
                 params![old_id],
             )?;
             tx.execute(
+                "INSERT OR IGNORE INTO saved_queue (beatmap_id, beatmapset_id, map_json, added_at)
+                 SELECT ?1, beatmapset_id, map_json, added_at FROM saved_queue WHERE beatmap_id = ?2",
+                params![canonical_beatmap_id, old_id],
+            )?;
+            tx.execute(
                 "DELETE FROM saved_queue WHERE beatmap_id = ?1",
+                params![old_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO dan_estimates_cache (
+                    beatmap_id, rate_pct, family, display_name, raw_dan, confidence,
+                    rice_raw_dan, rice_display_name, ln_raw_dan, ln_display_name,
+                    is_hybrid, primary_tile, tiles_json, msd_json, ln_ratio
+                 )
+                 SELECT ?1, rate_pct, family, display_name, raw_dan, confidence,
+                        rice_raw_dan, rice_display_name, ln_raw_dan, ln_display_name,
+                        is_hybrid, primary_tile, tiles_json, msd_json, ln_ratio
+                 FROM dan_estimates_cache WHERE beatmap_id = ?2",
+                params![canonical_beatmap_id, old_id],
+            )?;
+            tx.execute(
+                "DELETE FROM dan_estimates_cache WHERE beatmap_id = ?1",
                 params![old_id],
             )?;
             tx.execute(
@@ -1757,12 +1784,38 @@ impl Database {
                 params![canonical_beatmap_id, old_id],
             )?;
             tx.execute(
-                "UPDATE played_or_dismissed SET beatmap_id = ?1 WHERE beatmap_id = ?2",
+                "INSERT OR IGNORE INTO played_or_dismissed (beatmap_id, beatmapset_id, reason, created_at)
+                 SELECT ?1, beatmapset_id, reason, created_at FROM played_or_dismissed WHERE beatmap_id = ?2",
                 params![canonical_beatmap_id, old_id],
             )?;
             tx.execute(
-                "UPDATE saved_queue SET beatmap_id = ?1 WHERE beatmap_id = ?2",
+                "DELETE FROM played_or_dismissed WHERE beatmap_id = ?1",
+                params![old_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO saved_queue (beatmap_id, beatmapset_id, map_json, added_at)
+                 SELECT ?1, beatmapset_id, map_json, added_at FROM saved_queue WHERE beatmap_id = ?2",
                 params![canonical_beatmap_id, old_id],
+            )?;
+            tx.execute(
+                "DELETE FROM saved_queue WHERE beatmap_id = ?1",
+                params![old_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO dan_estimates_cache (
+                    beatmap_id, rate_pct, family, display_name, raw_dan, confidence,
+                    rice_raw_dan, rice_display_name, ln_raw_dan, ln_display_name,
+                    is_hybrid, primary_tile, tiles_json, msd_json, ln_ratio
+                 )
+                 SELECT ?1, rate_pct, family, display_name, raw_dan, confidence,
+                        rice_raw_dan, rice_display_name, ln_raw_dan, ln_display_name,
+                        is_hybrid, primary_tile, tiles_json, msd_json, ln_ratio
+                 FROM dan_estimates_cache WHERE beatmap_id = ?2",
+                params![canonical_beatmap_id, old_id],
+            )?;
+            tx.execute(
+                "DELETE FROM dan_estimates_cache WHERE beatmap_id = ?1",
+                params![old_id],
             )?;
         }
 
@@ -2518,6 +2571,58 @@ impl Database {
         )
     }
 
+    /// Reusable SQL predicate (uses table alias `b`) excluding downloaded, played,
+    /// and any sibling diff belonging to the same `beatmapset_id > 0` (excluding `manual_skip`).
+    const NOT_OWNED_OR_PLAYED_SQL: &'static str = "(
+        b.in_lazer_library = 0
+        AND NOT EXISTS (
+            SELECT 1 FROM player_scores ps WHERE ps.beatmap_id = b.beatmap_id
+        )
+        AND (
+            b.beatmapset_id <= 0 OR (
+                NOT EXISTS (
+                    SELECT 1 FROM beatmaps b2
+                    WHERE b2.beatmapset_id = b.beatmapset_id
+                      AND b2.in_lazer_library = 1
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM player_scores ps2
+                    WHERE ps2.beatmapset_id = b.beatmapset_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM player_scores ps3
+                    JOIN beatmaps b3 ON b3.beatmap_id = ps3.beatmap_id
+                    WHERE b3.beatmapset_id = b.beatmapset_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM played_or_dismissed pod2
+                    WHERE pod2.beatmapset_id = b.beatmapset_id
+                      AND pod2.reason != 'manual_skip'
+                )
+            )
+        )
+    )";
+
+    /// Returns all `beatmapset_id > 0` where the player already owns, played, or
+    /// auto-excluded (non-`manual_skip`) any difficulty in that set.
+    pub fn get_owned_or_played_beatmapset_ids(&self) -> SqlResult<HashSet<i64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT beatmapset_id FROM beatmaps WHERE beatmapset_id > 0 AND in_lazer_library = 1
+             UNION
+             SELECT DISTINCT beatmapset_id FROM player_scores WHERE beatmapset_id > 0
+             UNION
+             SELECT DISTINCT b.beatmapset_id FROM player_scores ps
+             JOIN beatmaps b ON b.beatmap_id = ps.beatmap_id
+             WHERE b.beatmapset_id > 0
+             UNION
+             SELECT DISTINCT beatmapset_id FROM played_or_dismissed
+             WHERE beatmapset_id > 0 AND reason != 'manual_skip'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     pub fn query_pp_farm_candidates_in_window(
         &self,
         only_new_unplayed: bool,
@@ -2532,6 +2637,7 @@ impl Database {
             "{}
              WHERE b.key_count = 4
                AND LOWER(b.ranked_status) IN ('ranked', 'approved', '1', '2')
+               AND LOWER(b.dominant_style) != 'sv'
                AND m.rate_pct IN (75, 100, 150)
                AND m.is_vibro_at_rate = 0
                AND b.has_bpm_gimmick = 0
@@ -2542,12 +2648,11 @@ impl Database {
                AND NOT EXISTS (
                    SELECT 1 FROM played_or_dismissed pod WHERE pod.beatmap_id = b.beatmap_id
                )
-               AND (?2 = 0 OR (b.in_lazer_library = 0 AND NOT EXISTS (
-                   SELECT 1 FROM player_scores ps WHERE ps.beatmap_id = b.beatmap_id AND ps.passed = 1 AND ps.rate_pct >= m.rate_pct
-               )))
+               AND (?2 = 0 OR {})
              ORDER BY m.rosu_pp_96 DESC, b.beatmap_id ASC
              LIMIT ?3",
-            Self::JOINED_BEATMAP_SELECT
+            Self::JOINED_BEATMAP_SELECT,
+            Self::NOT_OWNED_OR_PLAYED_SQL
         );
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&sql)?;
@@ -2608,6 +2713,47 @@ impl Database {
         max_ln_percent: Option<f64>,
         limit: usize,
     ) -> SqlResult<Vec<BeatmapWithMetrics>> {
+        self.query_discover_candidates_advanced(
+            only_new_unplayed,
+            status_filter,
+            style_filter,
+            None,
+            sr_min,
+            sr_max,
+            bpm_min,
+            bpm_max,
+            length_min,
+            length_max,
+            None,
+            max_ln_percent,
+            None,
+            None,
+            false,
+            limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_discover_candidates_advanced(
+        &self,
+        only_new_unplayed: bool,
+        status_filter: &str,
+        style_filter: &str,
+        jack_type: Option<&str>,
+        sr_min: f64,
+        sr_max: f64,
+        bpm_min: f64,
+        bpm_max: f64,
+        length_min: i64,
+        length_max: i64,
+        min_ln_percent: Option<f64>,
+        max_ln_percent: Option<f64>,
+        min_chordjack: Option<f64>,
+        max_chordjack: Option<f64>,
+        only_popular: bool,
+        limit: usize,
+    ) -> SqlResult<Vec<BeatmapWithMetrics>> {
+        let min_ln_ratio = min_ln_percent.map(|p| (p / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0);
         let max_ln_ratio = max_ln_percent.map(|p| (p / 100.0).clamp(0.0, 1.0)).unwrap_or(1.01);
         let status_clause = match status_filter.to_lowercase().as_str() {
             "ranked" => "LOWER(b.ranked_status) IN ('ranked', 'approved', '1', '2')",
@@ -2616,11 +2762,20 @@ impl Database {
             "unranked" => "LOWER(b.ranked_status) IN ('pending', 'wip', 'graveyard', 'unranked', '0', '-1', '-2')",
             _ => "1 = 1",
         };
-        let style_lower = style_filter.trim().to_lowercase();
+        let jt_lower = jack_type.unwrap_or("").trim().to_lowercase();
+        let raw_style = style_filter.trim().to_lowercase();
+        let style_lower = match jt_lower.as_str() {
+            "chordjack" => "cj".to_string(),
+            "speedjack" => "speedjack".to_string(),
+            _ if raw_style == "jack" => "jack".to_string(),
+            _ => raw_style,
+        };
         let style_clause = if style_lower.is_empty() || style_lower == "all" {
             "LOWER(b.dominant_style) != 'sv' AND (?7 = ?7)"
         } else if style_lower == "stream" {
             "LOWER(b.dominant_style) IN ('stream', 'speed', 'stamina') AND (?7 = ?7)"
+        } else if style_lower == "jack" {
+            "LOWER(b.dominant_style) IN ('cj', 'speedjack') AND (?7 = ?7)"
         } else {
             "LOWER(b.dominant_style) = ?7"
         };
@@ -2631,18 +2786,26 @@ impl Database {
                AND m.rosu_sr BETWEEN ?1 AND ?2
                AND b.bpm_mode BETWEEN ?3 AND ?4
                AND b.drain_sec BETWEEN ?5 AND ?6
-               AND b.ln_ratio <= ?10
+               AND b.ln_ratio BETWEEN ?11 AND ?10
+               AND (?12 IS NULL OR COALESCE(c.chordjack_score, 0.0) >= ?12)
+               AND (?13 IS NULL OR COALESCE(c.chordjack_score, 0.0) <= ?13)
+               AND (?14 = 0 OR COALESCE(c.favourite_count, 0) >= 40 OR COALESCE(c.play_count, 0) >= 45000)
                AND ({status_clause})
                AND ({style_clause})
                AND NOT EXISTS (
                    SELECT 1 FROM played_or_dismissed pod WHERE pod.beatmap_id = b.beatmap_id
                )
-               AND (?8 = 0 OR (NOT EXISTS (
-                   SELECT 1 FROM player_scores ps WHERE ps.beatmap_id = b.beatmap_id AND ps.passed = 1 AND ps.rate_pct >= 100
-               )))
-             ORDER BY (peer_count > 0) DESC, (peer_count * 20 + COALESCE(c.favourite_count, 0) / 25) DESC, b.indexed_at DESC, b.beatmap_id ASC
+               AND (?8 = 0 OR {})
+             ORDER BY (peer_count > 0) DESC,
+                      (CASE WHEN LOWER(b.ranked_status) IN ('ranked', 'approved', '1', '2') THEN 25 ELSE 0 END
+                       + peer_count * 20
+                       + MIN(COALESCE(c.favourite_count, 0) / 30, 40)) DESC,
+                      COALESCE(c.play_count, 0) DESC,
+                      b.indexed_at DESC,
+                      b.beatmap_id ASC
              LIMIT ?9",
-            Self::JOINED_BEATMAP_SELECT
+            Self::JOINED_BEATMAP_SELECT,
+            Self::NOT_OWNED_OR_PLAYED_SQL
         );
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&sql)?;
@@ -2657,7 +2820,11 @@ impl Database {
                 style_lower,
                 if only_new_unplayed { 1 } else { 0 },
                 limit as i64,
-                max_ln_ratio
+                max_ln_ratio,
+                min_ln_ratio,
+                min_chordjack,
+                max_chordjack,
+                if only_popular { 1 } else { 0 },
             ],
             Self::map_joined_beatmap_metrics_row,
         )?;

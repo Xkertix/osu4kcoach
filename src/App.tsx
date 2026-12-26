@@ -330,6 +330,9 @@ function InnerApp() {
   const prevLuckyStatusRef = useRef<string | null>(null);
   const [autoWeakestStyle, setAutoWeakestStyle] = useState<string>("");
   const danReqSeqRef = useRef<number>(0);
+  const discoverReqSeqRef = useRef<number>(0);
+  const ppReqSeqRef = useRef<number>(0);
+  const pushReqSeqRef = useRef<number>(0);
   const [danFamily, setDanFamily] = useState<"rice" | "ln">("rice");
   const [danTier, setDanTier] = useState<number>(11);
   const [danWide, setDanWide] = useState<boolean>(false);
@@ -346,8 +349,10 @@ function InnerApp() {
   const [filters, setFilters] = useState<FilterParams>(DEFAULT_FILTERS);
   const [filtersDirty, setFiltersDirty] = useState(false);
 
-  // Etap C filters & controls
-  const [onlyNewUnplayed, setOnlyNewUnplayed] = useState(false);
+  // Etap C filters & controls (separate onlyNew state per tab)
+  const [discoverOnlyNew, setDiscoverOnlyNew] = useState(false);
+  const [ppOnlyNew, setPpOnlyNew] = useState(false);
+  const [pushOnlyNew, setPushOnlyNew] = useState(false);
   const [includeStaminaTraps, setIncludeStaminaTraps] = useState(false);
   const [maxLnPercent, setMaxLnPercent] = useState<number>(100);
   const [ppStyleFilter, setPpStyleFilter] = useState<string>("all");
@@ -632,7 +637,7 @@ function InnerApp() {
 
   const loadPpFarm = useCallback(
     async (
-      onlyNew = onlyNewUnplayed,
+      onlyNew = ppOnlyNew,
       withTraps = includeStaminaTraps,
       style = ppStyleFilter,
       lnMax = maxLnPercent,
@@ -644,6 +649,7 @@ function InnerApp() {
       formArg: "recent" | "top100" = formMode,
       moodArg: MoodMode = mood
     ) => {
+      const reqId = ++ppReqSeqRef.current;
       setLoadingPush(true);
       setTabError(null);
       try {
@@ -659,6 +665,7 @@ function InnerApp() {
           formMode: formArg,
           mood: moodArg,
         });
+        if (reqId !== ppReqSeqRef.current) return;
         setPpFarmResult(res);
 
         if (
@@ -681,17 +688,21 @@ function InnerApp() {
             formMode: formArg,
             mood: moodArg,
           });
+          if (reqId !== ppReqSeqRef.current) return;
           setPpFarmResult(refreshed);
         }
       } catch (err) {
+        if (reqId !== ppReqSeqRef.current) return;
         const msg = typeof err === "string" ? translateBackend(err) : t("toastPpFarmError");
         setTabError(msg);
       } finally {
-        setLoadingPush(false);
+        if (reqId === ppReqSeqRef.current) {
+          setLoadingPush(false);
+        }
       }
     },
     [
-      onlyNewUnplayed,
+      ppOnlyNew,
       includeStaminaTraps,
       ppStyleFilter,
       maxLnPercent,
@@ -710,12 +721,13 @@ function InnerApp() {
 
   const loadPushMode = useCallback(
     async (
-      onlyNew = onlyNewUnplayed,
+      onlyNew = pushOnlyNew,
       style = pushTargetStyle,
       maxDurArg: number = pushMaxDurationSec,
       limitArg: number = mapsLimit,
       nomodOnlyArg: boolean = pushSubTab === "push"
     ) => {
+      const reqId = ++pushReqSeqRef.current;
       setLoadingPush(true);
       setTabError(null);
       try {
@@ -726,30 +738,42 @@ function InnerApp() {
           limit: limitArg,
           nomodOnly: nomodOnlyArg,
         });
+        if (reqId !== pushReqSeqRef.current) return;
         setPushResult(res);
         if (!style && res.target_style) setAutoWeakestStyle(res.target_style);
       } catch (err) {
+        if (reqId !== pushReqSeqRef.current) return;
         const msg = typeof err === "string" ? translateBackend(err) : t("toastPushError");
         setTabError(msg);
       } finally {
-        setLoadingPush(false);
+        if (reqId === pushReqSeqRef.current) {
+          setLoadingPush(false);
+        }
       }
     },
-    [onlyNewUnplayed, pushTargetStyle, pushMaxDurationSec, mapsLimit, pushSubTab, t, translateBackend]
+    [pushOnlyNew, pushTargetStyle, pushMaxDurationSec, mapsLimit, pushSubTab, t, translateBackend]
   );
 
   const loadDiscoverCached = useCallback(
     async (
       f = filters,
       nextMood = mood,
-      onlyNew = onlyNewUnplayed,
+      onlyNew = discoverOnlyNew,
       maxDurArg: number = discoverMaxDurationSec,
       limitArg: number = mapsLimit
     ) => {
+      const reqId = ++discoverReqSeqRef.current;
       setLoadingDiscover(true);
       setTabError(null);
       try {
-        const srBase = profile?.comfort_sr && profile.comfort_sr > 0 ? profile.comfort_sr : 4.5;
+        // Prefer non-LN (RC) comfort SR for mixed/RC Discover so LN ratings don't skew SR window upward.
+        const rcLevels = skillProfiles
+          .filter((s) => !s.is_estimated && s.comfort_level > 0 && s.skill_name.toLowerCase() !== "ln")
+          .map((s) => s.comfort_level);
+        rcLevels.sort((a, b) => a - b);
+        const rcComfortSr = rcLevels.length >= 2 ? rcLevels[Math.floor(rcLevels.length / 2)] : null;
+        const fallbackSr = profile?.comfort_sr && profile.comfort_sr > 0 ? profile.comfort_sr : 4.5;
+        const srBase = f.style.toLowerCase() === "ln" ? fallbackSr : (rcComfortSr ?? fallbackSr);
         const moodAdj = nextMood === "chill" ? -0.3 : nextMood === "tryhard" ? 0.25 : 0;
         const srMin = Math.max(0.5, srBase + moodAdj - 1.2);
         const srMax = srBase + moodAdj + 1.2;
@@ -757,26 +781,36 @@ function InnerApp() {
           onlyNewUnplayed: onlyNew,
           statusFilter: f.status,
           styleFilter: f.style,
+          jackType: f.jack_type !== "all" ? f.jack_type : null,
           srMin,
           srMax,
           bpmMin: f.bpm_min,
           bpmMax: f.bpm_max,
           lengthMin: f.length_min,
           lengthMax: f.length_max,
+          minLnPercent: f.min_ln_percent > 0 ? f.min_ln_percent : null,
           maxLnPercent: f.max_ln_percent < 100 ? f.max_ln_percent : null,
+          minChordjack: f.min_chordjack > 0 ? f.min_chordjack : null,
+          maxChordjack: f.max_chordjack < 100 ? f.max_chordjack : null,
+          onlyPopular: f.only_popular,
+          mood: nextMood,
           maxDurationSec: maxDurArg > 0 ? maxDurArg : null,
           limit: limitArg,
         });
+        if (reqId !== discoverReqSeqRef.current) return;
         setDiscoverItems(rows);
         setFiltersDirty(false);
       } catch (err) {
+        if (reqId !== discoverReqSeqRef.current) return;
         const msg = typeof err === "string" ? translateBackend(err) : t("toastDiscoverError");
         setTabError(msg);
       } finally {
-        setLoadingDiscover(false);
+        if (reqId === discoverReqSeqRef.current) {
+          setLoadingDiscover(false);
+        }
       }
     },
-    [filters, mood, onlyNewUnplayed, discoverMaxDurationSec, mapsLimit, profile, t, translateBackend]
+    [filters, mood, discoverOnlyNew, discoverMaxDurationSec, mapsLimit, profile, skillProfiles, t, translateBackend]
   );
 
   // Poll shard / scan progress (focus-aware to keep CPU at ~0% while playing osu!)
@@ -1207,27 +1241,56 @@ function InnerApp() {
       next.add(beatmapId);
       return next;
     });
-    setDiscoverItems((prev) => {
-      const targetSetId = prev.find((x) => x.beatmap.beatmap_id === beatmapId)?.beatmap.beatmapset_id ?? 0;
-      return prev.map((x) =>
-        x.beatmap.beatmap_id === beatmapId || (targetSetId > 0 && x.beatmap.beatmapset_id === targetSetId)
+    const knownSetId =
+      discoverItems.find((x) => x.beatmap.beatmap_id === beatmapId)?.beatmap.beatmapset_id ||
+      ppFarmResult?.items.find((x) => x.beatmap_id === beatmapId)?.beatmapset_id ||
+      pushResult?.items.find((x) => x.beatmap_id === beatmapId)?.beatmapset_id ||
+      danResult?.items.find((x) => x.beatmap_id === beatmapId)?.beatmapset_id ||
+      0;
+    const matchesTarget = (bmid: number, setId: number) =>
+      bmid === beatmapId || (knownSetId > 0 && setId === knownSetId);
+
+    setDiscoverItems((prev) =>
+      prev.map((x) =>
+        matchesTarget(x.beatmap.beatmap_id, x.beatmap.beatmapset_id)
           ? { ...x, beatmap: { ...x.beatmap, in_lazer_library: true } }
           : x
-      );
-    });
+      )
+    );
     setPpFarmResult((prev) =>
       prev
-        ? { ...prev, items: prev.items.map((x) => (x.beatmap_id === beatmapId ? { ...x, in_lazer_library: true } : x)) }
+        ? {
+            ...prev,
+            items: prev.items.map((x) =>
+              matchesTarget(x.beatmap_id, x.beatmapset_id)
+                ? { ...x, in_lazer_library: true }
+                : x
+            ),
+          }
         : prev
     );
     setPushResult((prev) =>
       prev
-        ? { ...prev, items: prev.items.map((x) => (x.beatmap_id === beatmapId ? { ...x, in_lazer_library: true } : x)) }
+        ? {
+            ...prev,
+            items: prev.items.map((x) =>
+              matchesTarget(x.beatmap_id, x.beatmapset_id)
+                ? { ...x, in_lazer_library: true }
+                : x
+            ),
+          }
         : prev
     );
     setDanResult((prev) =>
       prev
-        ? { ...prev, items: prev.items.map((x) => (x.beatmap_id === beatmapId ? { ...x, in_lazer_library: true } : x)) }
+        ? {
+            ...prev,
+            items: prev.items.map((x) =>
+              matchesTarget(x.beatmap_id, x.beatmapset_id)
+                ? { ...x, in_lazer_library: true }
+                : x
+            ),
+          }
         : prev
     );
   };
@@ -1446,7 +1509,7 @@ function InnerApp() {
       } else if (activeTab === "push") {
         if (pushSubTab === "pp_farm") {
           await loadPpFarm(
-            onlyNewUnplayed,
+            ppOnlyNew,
             includeStaminaTraps,
             ppStyleFilter,
             maxLnPercent,
@@ -1499,9 +1562,9 @@ function InnerApp() {
       try {
         await invoke<number>("refresh_recent_scores");
         if (subTab === "pp_farm") {
-          await loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false);
+          await loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false);
         } else {
-          await loadPushMode(onlyNewUnplayed, pushTargetStyle);
+          await loadPushMode(pushOnlyNew, pushTargetStyle);
         }
       } catch {
         // silent fallback if offline/rate-limited on auto-refresh
@@ -1514,7 +1577,8 @@ function InnerApp() {
       loadPpFarm,
       loadPushMode,
       maxLnPercent,
-      onlyNewUnplayed,
+      ppOnlyNew,
+      pushOnlyNew,
       ppStyleFilter,
       pushSubTab,
       pushTargetStyle,
@@ -1597,14 +1661,14 @@ function InnerApp() {
     const next = { ...filters, style: skillName, page_offset: 0 };
     setFilters(next);
     setActiveTab("discover");
-    void loadDiscoverCached(next, mood, onlyNewUnplayed);
+    void loadDiscoverCached(next, mood, discoverOnlyNew);
   };
 
   const handleDeepSearch = async () => {
     const lnOverride = activeTab === "discover" ? filters.max_ln_percent : maxLnPercent;
     await runShardScan(true, lnOverride);
     if (activeTab === "push") {
-      if (pushSubTab === "pp_farm") await loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false);
+      if (pushSubTab === "pp_farm") await loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false);
       else await loadPushMode();
     } else if (activeTab === "discover") {
       await loadDiscoverCached();
@@ -1654,7 +1718,7 @@ function InnerApp() {
         await loadDiscoverCached();
       } else if (activeTab === "push") {
         if (pushSubTab === "pp_farm") {
-          await loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false);
+          await loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false);
         } else {
           await loadPushMode();
         }
@@ -1796,6 +1860,30 @@ function InnerApp() {
   });
   const pushVisibleItems: PushItem[] = pushBaseFiltered;
 
+  const displayedDiscoverItems = useMemo(() => {
+    if (!discoverOnlyNew) return discoverItems;
+    const blockedSets = new Set<number>();
+    for (const row of discoverItems) {
+      const bmid = row.beatmap.beatmap_id;
+      const setId = row.beatmap.beatmapset_id;
+      const isOwnedOrPlayed =
+        row.beatmap.in_lazer_library ||
+        sessionOpenedIds.has(bmid) ||
+        (playedIdsLoaded && playedBeatmapIds.has(bmid));
+      if (setId > 0 && isOwnedOrPlayed) {
+        blockedSets.add(setId);
+      }
+    }
+    return discoverItems.filter((row) => {
+      const bmid = row.beatmap.beatmap_id;
+      const setId = row.beatmap.beatmapset_id;
+      if (row.beatmap.in_lazer_library || sessionOpenedIds.has(bmid)) return false;
+      if (playedIdsLoaded && playedBeatmapIds.has(bmid)) return false;
+      if (setId > 0 && blockedSets.has(setId)) return false;
+      return true;
+    });
+  }, [discoverItems, discoverOnlyNew, sessionOpenedIds, playedIdsLoaded, playedBeatmapIds]);
+
   const coreSkillsAllZero =
     displayedSkillPills.length > 0 &&
     displayedSkillPills.every((s) => s.comfort_level <= 0.001);
@@ -1805,7 +1893,7 @@ function InnerApp() {
     noWarmupStages ||
     Boolean(warmupPlan?.library_too_small) ||
     coreSkillsAllZero ||
-    (activeTab === "discover" && !loadingDiscover && discoverItems.length > 0 && discoverItems.length <= 3);
+    (activeTab === "discover" && !loadingDiscover && displayedDiscoverItems.length > 0 && displayedDiscoverItems.length <= 3);
   const showOnboardingGuide =
     (activeTab === "warmup" || activeTab === "discover" || activeTab === "push") &&
     (isCompletelyEmptyDb || (!guideDismissed && isSmallDb));
@@ -2496,7 +2584,7 @@ function InnerApp() {
                   onClick={() => {
                     const next = { ...filters, style: s.id, page_offset: 0 };
                     setFilters(next);
-                    void loadDiscoverCached(next, mood, onlyNewUnplayed);
+                    void loadDiscoverCached(next, mood, discoverOnlyNew);
                   }}
                 >
                   {s.label}
@@ -2509,10 +2597,10 @@ function InnerApp() {
                 <input
                   type="checkbox"
                   className="dark-checkbox"
-                  checked={onlyNewUnplayed}
+                  checked={discoverOnlyNew}
                   onChange={(e) => {
                     const nextNew = e.target.checked;
-                    setOnlyNewUnplayed(nextNew);
+                    setDiscoverOnlyNew(nextNew);
                     void loadDiscoverCached(filters, mood, nextNew);
                   }}
                 />
@@ -2527,7 +2615,7 @@ function InnerApp() {
                     className={`pill-btn ${mood === m.id ? "active" : ""}`}
                     onClick={() => {
                       setMood(m.id);
-                      void loadDiscoverCached(filters, m.id, onlyNewUnplayed);
+                      void loadDiscoverCached(filters, m.id, discoverOnlyNew);
                     }}
                   >
                     {m.label}
@@ -2552,7 +2640,7 @@ function InnerApp() {
                   onChange={(e) => {
                     const dur = Number(e.target.value);
                     setDiscoverMaxDurationSec(dur);
-                    void loadDiscoverCached(filters, mood, onlyNewUnplayed, dur);
+                    void loadDiscoverCached(filters, mood, discoverOnlyNew, dur);
                   }}
                 />
                 <button
@@ -2561,7 +2649,7 @@ function InnerApp() {
                   onClick={() => {
                     const nextDur = discoverMaxDurationSec <= 0 ? 195 : 0;
                     setDiscoverMaxDurationSec(nextDur);
-                    void loadDiscoverCached(filters, mood, onlyNewUnplayed, nextDur);
+                    void loadDiscoverCached(filters, mood, discoverOnlyNew, nextDur);
                   }}
                 >
                   {t("noLimitLabel")}
@@ -2585,7 +2673,7 @@ function InnerApp() {
                     void loadDiscoverCached(
                       filters,
                       mood,
-                      onlyNewUnplayed,
+                      discoverOnlyNew,
                       discoverMaxDurationSec,
                       nextLimit
                     );
@@ -2633,7 +2721,7 @@ function InnerApp() {
                 setFilters(next);
                 setFiltersDirty(true);
               }}
-              onApply={() => void loadDiscoverCached(filters, mood, onlyNewUnplayed)}
+              onApply={() => void loadDiscoverCached(filters, mood, discoverOnlyNew)}
             />
           )}
 
@@ -2643,7 +2731,7 @@ function InnerApp() {
               <div className="skeleton-card" />
               <div className="skeleton-card" />
             </div>
-          ) : discoverItems.length === 0 ? (
+          ) : displayedDiscoverItems.length === 0 ? (
             <div className="empty-state">
               <p>{t("discoverEmptyText")}</p>
               <button type="button" className="btn-secondary" onClick={() => void handleDeepSearch()}>
@@ -2653,7 +2741,7 @@ function InnerApp() {
             </div>
           ) : (
             <div className="cards-grid">
-              {discoverItems.map((row) => (
+              {displayedDiscoverItems.map((row) => (
                 <div key={row.beatmap.beatmap_id} className="map-card">
                   {row.beatmap.beatmapset_id > 0 && (
                     <div className="card-bg">
@@ -2781,7 +2869,7 @@ function InnerApp() {
                     if (sub.id === "pp_farm") {
                       void loadPpFarm();
                     } else {
-                      void loadPushMode(onlyNewUnplayed, pushTargetStyle, pushMaxDurationSec, mapsLimit, sub.id === "push");
+                      void loadPushMode(pushOnlyNew, pushTargetStyle, pushMaxDurationSec, mapsLimit, sub.id === "push");
                     }
                   }}
                 >
@@ -2799,7 +2887,9 @@ function InnerApp() {
                       className={`pill-btn ${formMode === "recent" ? "active" : ""}`}
                       onClick={() => {
                         setFormMode("recent");
-                        void loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, ppMaxDurationSec, mapsLimit, "recent", mood);
+                        const nextDur = ppMaxDurationSec === 300 ? 195 : ppMaxDurationSec;
+                        if (nextDur !== ppMaxDurationSec) setPpMaxDurationSec(nextDur);
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur, mapsLimit, "recent", mood);
                       }}
                     >
                       {lang === "en" ? "Current form" : "Aktualna forma"}
@@ -2809,7 +2899,9 @@ function InnerApp() {
                       className={`pill-btn ${formMode === "top100" ? "active" : ""}`}
                       onClick={() => {
                         setFormMode("top100");
-                        void loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, ppMaxDurationSec, mapsLimit, "top100", mood);
+                        const nextDur = ppMaxDurationSec === 195 ? 300 : ppMaxDurationSec;
+                        if (nextDur !== ppMaxDurationSec) setPpMaxDurationSec(nextDur);
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur, mapsLimit, "top100", mood);
                       }}
                     >
                       {lang === "en" ? "Top 100" : "Rekordy"}
@@ -2824,7 +2916,7 @@ function InnerApp() {
                         className={`pill-btn ${mood === m.id ? "active" : ""}`}
                         onClick={() => {
                           setMood(m.id);
-                          void loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, ppMaxDurationSec, mapsLimit, formMode, m.id);
+                          void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, ppMaxDurationSec, mapsLimit, formMode, m.id);
                         }}
                       >
                         {m.label}
@@ -2838,13 +2930,14 @@ function InnerApp() {
                 <input
                   type="checkbox"
                   className="dark-checkbox"
-                  checked={onlyNewUnplayed}
+                  checked={pushSubTab === "pp_farm" ? ppOnlyNew : pushOnlyNew}
                   onChange={(e) => {
                     const nextNew = e.target.checked;
-                    setOnlyNewUnplayed(nextNew);
                     if (pushSubTab === "pp_farm") {
+                      setPpOnlyNew(nextNew);
                       void loadPpFarm(nextNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false);
                     } else {
+                      setPushOnlyNew(nextNew);
                       void loadPushMode(nextNew, pushTargetStyle);
                     }
                   }}
@@ -2859,7 +2952,7 @@ function InnerApp() {
                   onChange={(e) => {
                     const st = e.target.value;
                     setPpStyleFilter(st);
-                    void loadPpFarm(onlyNewUnplayed, includeStaminaTraps, st, maxLnPercent, false);
+                    void loadPpFarm(ppOnlyNew, includeStaminaTraps, st, maxLnPercent, false);
                   }}
                 >
                   {styleOptions.map((s) => (
@@ -2875,7 +2968,7 @@ function InnerApp() {
                   onChange={(e) => {
                     const st = e.target.value;
                     setPushTargetStyle(st);
-                    void loadPushMode(onlyNewUnplayed, st);
+                    void loadPushMode(pushOnlyNew, st);
                   }}
                 >
                   <option value="">{t("weakestStyleOption")} ({autoWeakestStyle || pushResult?.target_style || "auto"})</option>
@@ -2929,7 +3022,7 @@ function InnerApp() {
                       onChange={(e) => {
                         const ln = Number(e.target.value);
                         setMaxLnPercent(ln);
-                        void loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, ln, false);
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, ln, false);
                       }}
                     />
                   </label>
@@ -2955,10 +3048,10 @@ function InnerApp() {
                       const dur = Number(e.target.value);
                       if (pushSubTab === "pp_farm") {
                         setPpMaxDurationSec(dur);
-                        void loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, dur);
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, dur);
                       } else {
                         setPushMaxDurationSec(dur);
-                        void loadPushMode(onlyNewUnplayed, pushTargetStyle, dur);
+                        void loadPushMode(pushOnlyNew, pushTargetStyle, dur);
                       }
                     }}
                   />
@@ -2969,11 +3062,11 @@ function InnerApp() {
                       if (pushSubTab === "pp_farm") {
                         const nextDur = ppMaxDurationSec <= 0 ? 195 : 0;
                         setPpMaxDurationSec(nextDur);
-                        void loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur);
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur);
                       } else {
                         const nextDur = pushMaxDurationSec <= 0 ? 195 : 0;
                         setPushMaxDurationSec(nextDur);
-                        void loadPushMode(onlyNewUnplayed, pushTargetStyle, nextDur);
+                        void loadPushMode(pushOnlyNew, pushTargetStyle, nextDur);
                       }
                     }}
                   >
@@ -2994,7 +3087,7 @@ function InnerApp() {
                       const val = e.target.value;
                       setPpMinInput(val);
                       if (pushSubTab === "pp_farm") {
-                        void loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parseOptionalPp(val), parsedMaxPp, ppMaxDurationSec);
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parseOptionalPp(val), parsedMaxPp, ppMaxDurationSec);
                       }
                     }}
                   />
@@ -3010,7 +3103,7 @@ function InnerApp() {
                       const val = e.target.value;
                       setPpMaxInput(val);
                       if (pushSubTab === "pp_farm") {
-                        void loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parseOptionalPp(val), ppMaxDurationSec);
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parseOptionalPp(val), ppMaxDurationSec);
                       }
                     }}
                   />
@@ -3021,7 +3114,7 @@ function InnerApp() {
                       setPpMinInput("");
                       setPpMaxInput("");
                       if (pushSubTab === "pp_farm") {
-                        void loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, null, null, ppMaxDurationSec);
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, null, null, ppMaxDurationSec);
                       }
                     }}
                   >
@@ -3042,9 +3135,9 @@ function InnerApp() {
                       const nextLimit = Number(e.target.value);
                       updateMapsLimit(nextLimit);
                       if (pushSubTab === "pp_farm") {
-                        void loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, ppMaxDurationSec, nextLimit);
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, ppMaxDurationSec, nextLimit);
                       } else {
-                        void loadPushMode(onlyNewUnplayed, pushTargetStyle, pushMaxDurationSec, nextLimit);
+                        void loadPushMode(pushOnlyNew, pushTargetStyle, pushMaxDurationSec, nextLimit);
                       }
                     }}
                   />
@@ -3059,7 +3152,7 @@ function InnerApp() {
                       onChange={(e) => {
                         const nextTrap = e.target.checked;
                         setIncludeStaminaTraps(nextTrap);
-                        void loadPpFarm(onlyNewUnplayed, nextTrap, ppStyleFilter, maxLnPercent, false);
+                        void loadPpFarm(ppOnlyNew, nextTrap, ppStyleFilter, maxLnPercent, false);
                       }}
                     />
                     <span>{lang === "en" ? "Include long stamina maps" : "Pokaż długie mapy stamina"}</span>
@@ -3196,7 +3289,7 @@ function InnerApp() {
                       ppFarmResult.empty_reason.includes("Min/Max PP")
                       ? t("ppFarmEmptyMinMax")
                       : t("ppFarmEmptyFilters")
-                    : onlyNewUnplayed
+                    : ppOnlyNew
                       ? t("ppFarmEmptyOnlyNewHint")
                       : t("ppFarmEmptyText")}
                 </p>
@@ -4196,7 +4289,7 @@ function InnerApp() {
               await loadDiscoverCached();
             } else if (activeTab === "push") {
               if (pushSubTab === "pp_farm") {
-                await loadPpFarm(onlyNewUnplayed, includeStaminaTraps, ppStyleFilter, maxLnPercent, false);
+                await loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false);
               } else {
                 await loadPushMode();
               }

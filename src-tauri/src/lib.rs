@@ -21,7 +21,7 @@ use lucky_map::{check_lucky_run_live, get_lucky_state, LuckyStatePayload};
 use osu_api::OsuClient;
 use player_profiler::{recompute_skill_profiles, sync_player_scores, sync_recent_scores_only};
 use pp_push::{
-    query_dan_browser, query_discover_cached_with_duration, recommend_pp_farm_with_mode, recover_meta_from_osu_file, DanBrowserResult,
+    query_dan_browser, query_discover_cached_advanced, recommend_pp_farm_with_mode, recover_meta_from_osu_file, DanBrowserResult,
     recommend_push_with_mode, PpFarmResult, PushResult, DEFAULT_MAX_DURATION_SEC,
 };
 use recommender::{
@@ -733,43 +733,167 @@ async fn get_discover_cached_recommendations(
     only_new_unplayed: Option<bool>,
     status_filter: String,
     style_filter: String,
+    jack_type: Option<String>,
     sr_min: f64,
     sr_max: f64,
     bpm_min: f64,
     bpm_max: f64,
     length_min: i64,
     length_max: i64,
+    min_ln_percent: Option<f64>,
     max_ln_percent: Option<f64>,
+    min_chordjack: Option<f64>,
+    max_chordjack: Option<f64>,
+    only_popular: Option<bool>,
+    mood: Option<String>,
     max_duration_sec: Option<i32>,
     limit: Option<usize>,
 ) -> Result<Vec<BeatmapWithMetrics>, String> {
     let target_limit = limit.unwrap_or(24).max(1);
-    let mut raw_rows = query_discover_cached_with_duration(
+    let pool_limit = target_limit.saturating_mul(8).max(200);
+    let raw_rows = query_discover_cached_advanced(
         &state.db,
         only_new_unplayed.unwrap_or(false),
         &status_filter,
         &style_filter,
+        jack_type.as_deref(),
         sr_min,
         sr_max,
         bpm_min,
         bpm_max,
         length_min,
         length_max,
+        min_ln_percent,
         max_ln_percent,
+        min_chordjack,
+        max_chordjack,
+        only_popular.unwrap_or(false),
         max_duration_sec.filter(|&v| v > 0),
-        target_limit.saturating_mul(3).max(target_limit),
+        pool_limit,
     )?;
+
+    let style_is_all = {
+        let st = style_filter.trim().to_ascii_lowercase();
+        let jt = jack_type.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+        (st.is_empty() || st == "all") && (jt.is_empty() || jt == "all")
+    };
+    let want_balance_status = {
+        let st = status_filter.trim().to_ascii_lowercase();
+        st == "ranked_loved" || st == "all"
+    };
+
+    // Per-style Dan ceiling when showing mixed styles in Odkrywaj.
+    let mut dan100: std::collections::HashMap<i64, db::DanEstimateRecord> = std::collections::HashMap::new();
+    let (mut rc_ref_dan, mut ln_ref_dan): (Option<f64>, Option<f64>) = (None, None);
+    if style_is_all {
+        if let Ok(all_d) = state.db.list_all_dan_estimates() {
+            for d in all_d {
+                if d.rate_pct == 100 {
+                    dan100.insert(d.beatmap_id, d);
+                }
+            }
+        }
+        if !dan100.is_empty() {
+            let mut rc_vals: Vec<f64> = Vec::new();
+            let mut ln_vals: Vec<f64> = Vec::new();
+            if let Ok(scores) = state.db.list_player_scores() {
+                for s in scores.iter().filter(|s| s.passed && s.is_top100) {
+                    if let Some(d) = dan100.get(&s.beatmap_id) {
+                        let dv = d.raw_dan + if s.rate_pct != d.rate_pct { (s.rate_pct - d.rate_pct) as f64 * 0.055 } else { 0.0 };
+                        if dv.is_finite() && dv > 0.0 {
+                            if d.family == "ln" || d.ln_ratio >= 0.45 {
+                                ln_vals.push(dv);
+                            } else {
+                                rc_vals.push(dv);
+                            }
+                        }
+                    }
+                }
+            }
+            if rc_vals.len() >= 3 {
+                rc_vals.sort_by(|a, b| a.total_cmp(b));
+                rc_ref_dan = Some(rc_vals[(rc_vals.len() * 65) / 100]);
+            }
+            if ln_vals.len() >= 3 {
+                ln_vals.sort_by(|a, b| a.total_cmp(b));
+                ln_ref_dan = Some(ln_vals[(ln_vals.len() * 65) / 100]);
+            }
+        }
+    }
+    let dan_over_cap = match mood.as_deref().map(str::trim) {
+        Some("chill") => 0.75,
+        Some("tryhard") => 2.00,
+        _ => 1.35,
+    };
+
+    let mut deduped: Vec<BeatmapWithMetrics> = Vec::with_capacity(raw_rows.len());
     let mut seen_sets = std::collections::HashSet::new();
-    let mut rows = Vec::with_capacity(target_limit.min(raw_rows.len()));
-    for r in raw_rows.drain(..) {
+    for r in raw_rows {
         if r.beatmap.beatmapset_id > 0 && !seen_sets.insert(r.beatmap.beatmapset_id) {
             continue;
         }
-        rows.push(r);
+        if style_is_all {
+            if let Some(d) = dan100.get(&r.beatmap.beatmap_id) {
+                let is_ln = r.beatmap.ln_ratio >= 0.45 || d.family == "ln";
+                let ref_d = if is_ln { ln_ref_dan } else { rc_ref_dan };
+                if let Some(rd) = ref_d {
+                    if d.raw_dan > rd + dan_over_cap {
+                        continue;
+                    }
+                }
+            }
+        }
+        deduped.push(r);
+    }
+
+    let is_ranked_row = |r: &BeatmapWithMetrics| -> bool {
+        matches!(
+            r.beatmap.ranked_status.trim().to_ascii_lowercase().as_str(),
+            "ranked" | "approved" | "1" | "2"
+        )
+    };
+    let max_loved = if want_balance_status { (target_limit + 1) / 2 } else { target_limit };
+    let max_per_style = if style_is_all { ((target_limit + 3) / 4).max(3) } else { target_limit };
+
+    let mut rows: Vec<BeatmapWithMetrics> = Vec::with_capacity(target_limit.min(deduped.len()));
+    let mut used_indices = vec![false; deduped.len()];
+    let mut style_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut loved_count = 0usize;
+
+    // Pass 1: respect both style diversity and Ranked/Loved balance caps.
+    for (idx, r) in deduped.iter().enumerate() {
         if rows.len() >= target_limit {
             break;
         }
+        let ranked = is_ranked_row(r);
+        if !ranked && loved_count >= max_loved {
+            continue;
+        }
+        let st_key = r.beatmap.dominant_style.to_ascii_lowercase();
+        let sc = style_counts.get(&st_key).copied().unwrap_or(0);
+        if sc >= max_per_style {
+            continue;
+        }
+        used_indices[idx] = true;
+        *style_counts.entry(st_key).or_insert(0) += 1;
+        if !ranked {
+            loved_count += 1;
+        }
+        rows.push(r.clone());
     }
+
+    // Pass 2: fill remaining slots without dropping maps unnecessarily if pool is narrow.
+    if rows.len() < target_limit {
+        for (idx, r) in deduped.into_iter().enumerate() {
+            if rows.len() >= target_limit {
+                break;
+            }
+            if !used_indices[idx] {
+                rows.push(r);
+            }
+        }
+    }
+
     let osu_cache_dir = state.data_dir.join("osu_cache");
     for row in &mut rows {
         if row.meta.is_none() {
