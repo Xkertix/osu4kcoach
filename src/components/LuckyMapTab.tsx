@@ -502,7 +502,18 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
               <span className="stat-dot">•</span>
               <span>{`${Math.floor(Math.max(0, Math.round(bm.drain_sec)) / 60)}:${String(Math.max(0, Math.round(bm.drain_sec)) % 60).padStart(2, "0")}`}</span>
               <span className="stat-dot">•</span>
-              <span style={{ color: "var(--accent)" }}>
+              <span
+                className="style-badge"
+                data-style={
+                  bm.dominant_style.toLowerCase() === "jumpstream"
+                    ? "js"
+                    : bm.dominant_style.toLowerCase() === "handstream"
+                      ? "hs"
+                      : bm.dominant_style.toLowerCase() === "chordjack"
+                        ? "cj"
+                        : bm.dominant_style.toLowerCase()
+                }
+              >
                 {bm.dominant_style.toUpperCase()}
                 {bm.is_stamina_trap ? " \u2022 Stamina" : ""}
               </span>
@@ -518,10 +529,11 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
                   style={{
                     flex: 1,
                     height: `${b.pct}%`,
-                    borderRadius: 2,
-                    background: b.heavy
-                      ? "rgba(224, 122, 182, 0.72)"
-                      : "rgba(255, 255, 255, 0.16)",
+                    background: b.pct >= 72
+                      ? "linear-gradient(180deg, #f472b6 0%, #c084fc 100%)"
+                      : b.pct >= 45
+                        ? "linear-gradient(180deg, rgba(244, 114, 182, 0.62) 0%, rgba(139, 92, 246, 0.68) 100%)"
+                        : "linear-gradient(180deg, rgba(167, 139, 250, 0.36) 0%, rgba(139, 92, 246, 0.24) 100%)",
                   }}
                 />
               ))}

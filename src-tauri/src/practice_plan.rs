@@ -1095,6 +1095,8 @@ pub struct FullSessionPlan {
     pub global_avg_acc: f64,
     #[serde(default)]
     pub replay_cue: Option<ReplayCoachCue>,
+    #[serde(default)]
+    pub focus_backfill_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1233,7 +1235,57 @@ fn fs_target_secs(m: &str) -> f64 {
     match m { "short" => 20.0 * 60.0, "long" => 60.0 * 60.0, _ => 40.0 * 60.0 }
 }
 fn fs_block_limits(m: &str) -> ((usize, usize), (usize, usize), (usize, usize)) {
-    match m { "short" => ((2, 5), (1, 4), (1, 3)), "long" => ((5, 12), (4, 10), (2, 6)), _ => ((4, 9), (3, 7), (2, 5)) }
+    match m {
+        "short" => ((2, 5), (1, 3), (1, 2)),
+        "long" => ((5, 9), (3, 4), (2, 3)),
+        _ => ((4, 7), (2, 4), (2, 3)),
+    }
+}
+
+fn related_skills_for(skill: &str) -> &'static [&'static str] {
+    match skill {
+        "speedjack" => &["cj", "js", "tech"],
+        "cj" => &["speedjack", "hs", "js"],
+        "js" => &["stream", "hs", "tech"],
+        "hs" => &["js", "stream", "cj"],
+        "stream" => &["js", "hs", "tech"],
+        "tech" => &["js", "stream", "cj"],
+        "ln" => &["tech", "js", "stream"],
+        _ => &["js", "stream", "tech"],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_weakness_with_related(
+    fsk: &str, wln: bool, w_tacc: f64, wt: f64, sk_sr: f64,
+    used_hist: &HashSet<i64>, used_cur: &HashSet<i64>,
+    dism: &HashSet<i64>, blocked: &HashSet<i64>,
+    meta: &[CachedMapAnalysis], styles: &HashMap<i64, String>, sr100: &HashMap<i64, f64>,
+    dans: &HashMap<(i64, i32), DanEstimateRecord>, lazer: &HashSet<i64>,
+    rows: &[(i64, i32, f64)], sd: usize, min_len: i64, max_len: i64,
+    max_e: Option<f64>, ideal: Option<f64>, statuses: &HashMap<i64, String>,
+    stamina_nudge: bool, skill_dans: &HashMap<String, f64>, skill_srs: &HashMap<String, f64>,
+) -> Option<(FullSessionItem, bool)> {
+    // 1. Exact focus skill (respecting 14d history, then relaxing length, then relaxing 14d history)
+    if let Some(it) = pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(fsk), wln, wt, sk_sr, None, used_hist, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, min_len, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs)
+        .or_else(|| if min_len > 65 { pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(fsk), wln, wt, sk_sr, None, used_hist, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs) } else { None })
+        .or_else(|| pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(fsk), wln, (wt - 0.35).max(1.0), (sk_sr - 0.20).max(1.2), None, used_cur, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs))
+    {
+        return Some((it, false));
+    }
+    // 2. Related-style fallback within the same TRENING Dan window (avoids dumping rare styles into Finisher)
+    for (ri, &rel) in related_skills_for(fsk).iter().enumerate() {
+        let rel_ln = rel == "ln";
+        let rel_d = skill_dans.get(rel).copied().unwrap_or(wt).min(wt + 0.10);
+        let rel_sr = skill_srs.get(rel).copied().unwrap_or(sk_sr);
+        let rsd = sd.wrapping_add(53 * (ri + 1));
+        if let Some(it) = pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(rel), rel_ln, rel_d, rel_sr, None, used_hist, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs)
+            .or_else(|| pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(rel), rel_ln, rel_d, rel_sr, None, used_cur, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs))
+        {
+            return Some((it, true));
+        }
+    }
+    None
 }
 
 fn refresh_fs(db: &Database, plan: &mut FullSessionPlan) {
@@ -1561,7 +1613,7 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as usize).unwrap_or(now as usize);
     let wt = if wln { sk_d } else { sk_d.max(((if wln { dp.ln_dan } else { dp.rc_dan }) - 0.35).max(1.5)) };
 
-    let (mut sec_w, mut cnt_w) = (0.0_f64, 0usize);
+    let (mut sec_w, mut cnt_w, mut related_w_cnt) = (0.0_f64, 0usize, 0usize);
     while cnt_w < max_w && (cnt_w < min_w || sec_w + 75.0 < target_w) {
         let rem = target_w - sec_w;
         let must = cnt_w < min_w;
@@ -1569,10 +1621,18 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
         let ideal = if must { Some((rem / ((min_w - cnt_w) as f64)).clamp(90.0, 270.0)) } else if rem <= 300.0 { Some(rem.max(90.0)) } else { None };
         let min_len = if must { base_min_len } else { 65 };
         let sd = seed.wrapping_add(cnt_w * 13);
-        let picked = pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(&fsk), wln, wt, sk_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
-            .or_else(|| if min_len > 65 { pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(&fsk), wln, wt, sk_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs) } else { None })
-            .or_else(|| pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(&fsk), wln, (wt - 0.35).max(1.0), (sk_sr - 0.20).max(1.2), None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs));
-        if let Some(it) = picked { sec_w += fs_est_secs(it.total_length, it.target_rate_pct); if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); } items.push(it); cnt_w += 1; } else { break; }
+        let picked = pick_weakness_with_related(
+            &fsk, wln, w_tacc, wt, sk_sr, &used_hist, &used_cur, &dism, &blocked,
+            &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, base_max_len,
+            max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs,
+        );
+        if let Some((it, is_rel)) = picked {
+            if is_rel { related_w_cnt += 1; }
+            sec_w += fs_est_secs(it.total_length, it.target_rate_pct);
+            if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); }
+            items.push(it);
+            cnt_w += 1;
+        } else { break; }
     }
     let (mut sec_p, mut cnt_p, mut has_rate_push) = (0.0_f64, 0usize, false);
     while cnt_p < max_p && (cnt_p < min_p || sec_p + 75.0 < target_p) {
@@ -1606,19 +1666,47 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
             .or_else(|| pick_fs_budget_with_skills("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs));
         if let Some(it) = picked { sec_f += fs_est_secs(it.total_length, it.target_rate_pct); if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); } items.push(it); cnt_f += 1; } else { break; }
     }
+    // Hard caps so backfill never inflates Finisher past 3 or Push past 4 cards.
+    let hard_max_p = max_p.min(4);
+    let hard_max_f = max_f.min(3);
     let (mut total_est, mut bf) = (sec_w + sec_p + sec_f, 0usize);
     while bf < 4 && total_est + 150.0 < target_total {
         let rem = target_total - total_est;
         let (max_e, ideal, sd) = (Some((rem + 120.0).max(90.0)), Some(rem.max(90.0)), seed.wrapping_add(fin_seed_salt).wrapping_add(400 + bf * 29));
-        let extra = pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(&fsk), wln, wt, sk_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
-            .or_else(|| pick_fs_budget_with_skills("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(7), 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs));
-        if let Some(it) = extra {
+        let cur_w = items.iter().filter(|x| x.block == "weakness").count();
+        let cur_p = items.iter().filter(|x| x.block == "push").count();
+        let cur_f = items.iter().filter(|x| x.block == "finisher").count();
+
+        let extra: Option<(FullSessionItem, bool)> = if cur_w < max_w {
+            pick_weakness_with_related(
+                &fsk, wln, w_tacc, wt, sk_sr, &used_hist, &used_cur, &dism, &blocked,
+                &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, base_max_len,
+                max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs,
+            )
+        } else if cur_p < hard_max_p {
+            pick_fs_budget_with_skills("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(5), 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
+                .map(|it| (it, false))
+        } else if cur_f < hard_max_f {
+            pick_fs_budget_with_skills("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(7), 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
+                .map(|it| (it, false))
+        } else {
+            None
+        };
+        if let Some((it, is_rel)) = extra {
+            if is_rel { related_w_cnt += 1; }
             total_est += fs_est_secs(it.total_length, it.target_rate_pct);
             if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); }
-            if it.block == "weakness" { let pos = items.iter().rposition(|x| x.block == "weakness").map(|p| p + 1).unwrap_or(0); items.insert(pos, it); } else { items.push(it); }
+            if it.block == "weakness" { let pos = items.iter().rposition(|x| x.block == "weakness").map(|p| p + 1).unwrap_or(0); items.insert(pos, it); }
+            else if it.block == "push" { let pos = items.iter().rposition(|x| x.block == "push" || x.block == "weakness").map(|p| p + 1).unwrap_or(items.len()); items.insert(pos, it); }
+            else { items.push(it); }
             bf += 1;
         } else { break; }
     }
+    let focus_backfill_note = if related_w_cnt > 0 {
+        Some(format!("+{related_w_cnt} uzup. pokrewnym stylem"))
+    } else {
+        None
+    };
     if ov.is_none() {
         adaptive.last_fs_skills.push(fsk.clone());
         if adaptive.last_fs_skills.len() > 4 { let d = adaptive.last_fs_skills.len() - 4; adaptive.last_fs_skills.drain(0..d); }
@@ -1627,7 +1715,7 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
     adaptive.fs_created_at = now; adaptive.fs_created_date = today.clone(); adaptive.last_updated_at = now;
     save_adaptive(&state.data_dir, &adaptive);
     let adaptive_active = !adaptive.skill_dan_offset.is_empty() || !adaptive.auto_score_ts.is_empty();
-    let mut pl = FullSessionPlan { created_date: today, length_mode: mode.to_string(), focus_override: ov, focus_label: skill_pretty_label(&fsk).to_string(), focus_skill: fsk, rc_dan: dp.rc_dan, rc_dan_label: dp.rc_dan_label, ln_dan: dp.ln_dan, ln_dan_label: dp.ln_dan_label, est_minutes: 0, items, manual_done_ids: Vec::new(), completed_count: 0, total_count: 0, priorities: dp.priorities, rotated_reason, adaptive_active, global_avg_acc: dp.global_avg_acc, replay_cue };
+    let mut pl = FullSessionPlan { created_date: today, length_mode: mode.to_string(), focus_override: ov, focus_label: skill_pretty_label(&fsk).to_string(), focus_skill: fsk, rc_dan: dp.rc_dan, rc_dan_label: dp.rc_dan_label, ln_dan: dp.ln_dan, ln_dan_label: dp.ln_dan_label, est_minutes: 0, items, manual_done_ids: Vec::new(), completed_count: 0, total_count: 0, priorities: dp.priorities, rotated_reason, adaptive_active, global_avg_acc: dp.global_avg_acc, replay_cue, focus_backfill_note };
     refresh_fs(&state.db, &mut pl); pl.replay_cue = load_replay_coach_cue(&state.db); save_fs(&path, &pl); Ok(pl)
 }
 pub fn toggle_full_session_done(state: &AppState, beatmap_id: i64) -> Result<FullSessionPlan, String> {
@@ -1909,5 +1997,55 @@ mod tests {
         ).expect("should pick normal SR Push map");
 
         assert_eq!(picked.beatmap_id, 41);
+    }
+
+    #[test]
+    fn rare_style_backfills_weakness_with_related_and_caps_finisher() {
+        // Only 1 Speedjack map available, plus CJ/JS/Tech maps in the same TRENING Dan window.
+        let meta = vec![
+            mk_meta(100, "SJ Only", "4K", "ranked", 5.50, 175.0, 130, "speedjack"),
+            mk_meta(101, "Rel CJ", "4K", "ranked", 5.55, 170.0, 130, "cj"),
+            mk_meta(102, "Rel JS", "4K", "ranked", 5.52, 180.0, 130, "js"),
+            mk_meta(103, "Rel Tech", "4K", "ranked", 5.48, 172.0, 130, "tech"),
+        ];
+        let mut styles = HashMap::new();
+        let mut dans = HashMap::new();
+        for (id, st) in [(100, "speedjack"), (101, "cj"), (102, "js"), (103, "tech")] {
+            styles.insert(id, st.to_string());
+            dans.insert((id, 100), mk_dan_rec(id, 10.60, "10++"));
+        }
+        let mut skill_dans = HashMap::new();
+        let mut skill_srs = HashMap::new();
+        for st in ["speedjack", "cj", "js", "tech"] {
+            skill_dans.insert(st.to_string(), 10.60);
+            skill_srs.insert(st.to_string(), 5.50);
+        }
+
+        let ((_, max_p_norm), (_, max_f_norm)) = {
+            let (_w, p, f) = fs_block_limits("normal");
+            (p, f)
+        };
+        let (_w_long, (_mp_l, max_p_long), (_mf_l, max_f_long)) = fs_block_limits("long");
+        assert!(max_p_norm <= 4 && max_p_long <= 4);
+        assert!(max_f_norm <= 3 && max_f_long <= 3);
+
+        let mut used = HashSet::new();
+        let mut weakness = Vec::new();
+        let mut related_cnt = 0usize;
+        for i in 0..4 {
+            let res = pick_weakness_with_related(
+                "speedjack", false, 96.0, 10.60, 5.50, &used, &used, &HashSet::new(), &HashSet::new(),
+                &meta, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], i * 13, 65, 290,
+                None, None, &HashMap::new(), false, &skill_dans, &skill_srs,
+            );
+            if let Some((it, is_rel)) = res {
+                used.insert(it.beatmapset_id);
+                if is_rel { related_cnt += 1; }
+                weakness.push(it);
+            }
+        }
+        assert!(weakness.len() >= 3, "expected weakness >= 3, got {}", weakness.len());
+        assert_eq!(weakness[0].beatmap_id, 100);
+        assert!(related_cnt >= 2);
     }
 }

@@ -267,6 +267,43 @@ function statusLabel(status: string): string {
   return "Unranked";
 }
 
+const RC_TIER_NAMES = [
+  "", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
+  "Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa",
+];
+const LN_TIER_NAMES = [
+  "", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
+  "Yoake", "Yuugure", "Yoru", "Yami", "Yume", "Yokaze",
+];
+function getDanTierProgress(rawLvl: number, isLn = false) {
+  const maxTier = isLn ? 16 : 20;
+  const clamped = Math.max(1, Math.min(maxTier + 0.499, rawLvl));
+  const tier = Math.max(1, Math.min(maxTier, Math.round(clamped)));
+  const names = isLn ? LN_TIER_NAMES : RC_TIER_NAMES;
+  const frac = clamped - tier; // [-0.5, +0.5)
+  const pct = Math.max(2, Math.min(100, Math.round((frac + 0.5) * 100)));
+  const suf = frac >= 0.30 ? "++" : frac >= 0.09 ? "+" : frac <= -0.30 ? "--" : frac <= -0.09 ? "-" : "";
+  const prefix = isLn ? "LN" : "RC";
+  const curName = names[tier] ?? String(tier);
+  const nextName = tier < maxTier ? (names[tier + 1] ?? String(tier + 1)) : curName;
+  return {
+    tier,
+    label: `${prefix} ${curName}${suf}`,
+    startLabel: `${curName}--`,
+    endLabel: tier < maxTier ? `${nextName}--` : `${curName}++`,
+    pct,
+    raw: rawLvl,
+  };
+}
+
+function normStyleKey(s?: string | null): string {
+  const v = (s || "").trim().toLowerCase();
+  if (v === "jumpstream") return "js";
+  if (v === "handstream") return "hs";
+  if (v === "chordjack") return "cj";
+  return v || "hybrid";
+}
+
 function MiniWave({ profile, title }: { profile?: number[] | null; title?: string }) {
   const pts = profile && profile.length > 0 ? profile : [2, 4, 3, 5, 4, 6, 4, 3];
   const maxVal = Math.max(...pts, 1);
@@ -274,15 +311,20 @@ function MiniWave({ profile, title }: { profile?: number[] | null; title?: strin
     <div className="sparkline-wrap" title={title}>
       {pts.map((val, i) => {
         const pct = Math.max(12, Math.round((val / maxVal) * 100));
-        const heavy = val >= maxVal * 0.78;
+        const ratio = val / maxVal;
+        const background =
+          ratio >= 0.72
+            ? "linear-gradient(180deg, #f472b6 0%, #c084fc 100%)"
+            : ratio >= 0.45
+              ? "linear-gradient(180deg, rgba(244, 114, 182, 0.62) 0%, rgba(139, 92, 246, 0.68) 100%)"
+              : "linear-gradient(180deg, rgba(167, 139, 250, 0.36) 0%, rgba(139, 92, 246, 0.24) 100%)";
         return (
           <div
             key={i}
             style={{
               flex: 1,
               height: `${pct}%`,
-              borderRadius: 2,
-              background: heavy ? "rgba(224, 122, 182, 0.72)" : "rgba(255, 255, 255, 0.16)",
+              background,
             }}
           />
         );
@@ -370,6 +412,7 @@ function InnerApp() {
   // Etap B+C payloads
   const [warmupPlan, setWarmupPlan] = useState<WarmupPlan | null>(null);
   const [warmupProgress, setWarmupProgress] = useState<DailyWarmupState | null>(null);
+  const [danSummary, setDanSummary] = useState<{ rc_dan: number; rc_dan_label: string; ln_dan: number; ln_dan_label: string } | null>(null);
   const [ppFarmResult, setPpFarmResult] = useState<PpFarmResult | null>(null);
   const [pushResult, setPushResult] = useState<PushResult | null>(null);
   const [discoverItems, setDiscoverItems] = useState<BeatmapWithMetrics[]>([]);
@@ -1094,6 +1137,26 @@ function InnerApp() {
   }, [configured, loadPlayedIds, pollLiveProgress]);
 
   const autoScanLazerEnabled = config?.auto_scan_lazer ?? true;
+  useEffect(() => {
+    if (!configured) return;
+    void invoke<{ rc_dan: number; rc_dan_label: string; ln_dan: number; ln_dan_label: string }>("get_full_session_plan", {
+      lengthMode: "normal",
+      focusSkill: null,
+      forceNew: false,
+    })
+      .then((res) => {
+        if (res && Number.isFinite(res.rc_dan) && res.rc_dan > 0) {
+          setDanSummary({
+            rc_dan: res.rc_dan,
+            rc_dan_label: res.rc_dan_label,
+            ln_dan: res.ln_dan,
+            ln_dan_label: res.ln_dan_label,
+          });
+        }
+      })
+      .catch(() => {});
+  }, [configured, liveSyncVersion]);
+
   useEffect(() => {
     if (!configured || !autoScanLazerEnabled) return;
     const timer = window.setInterval(() => {
@@ -2276,30 +2339,67 @@ function InnerApp() {
         <>
           {profile && (
             <section className="level-strip">
-              <div className="level-summary">
-                {avatarSrc ? (
-                  <img
-                    className="avatar-img"
-                    src={avatarSrc}
-                    alt={profile.username}
-                    onError={handleAvatarError}
-                  />
-                ) : (
-                  <div className="avatar-fallback" title={profile.username}>
-                    {profile.username.slice(0, 1).toUpperCase()}
-                  </div>
-                )}
-                <div>
-                  <div
-                    style={{ display: "flex", alignItems: "center", gap: 6 }}
-                    title={`${t("comfortTooltipPrefix")} (${profile.recent_valid_count} ${t("comfortTooltipMaps")}: ${profile.recent_median_sr.toFixed(2)}★) + Top 100 (${profile.top_mid_sr.toFixed(2)}★). ${t("comfortTooltipPeak")}: ${profile.top_peak_sr.toFixed(2)}★.`}
-                  >
-                    <span className="comfort-value">★ {effectiveComfort.toFixed(2)}</span>
-                    <Info size={14} style={{ color: "var(--text-dim)" }} />
+              <div className="level-summary" style={{ flex: "1 1 320px", minWidth: 260 }}>
+                <div className="avatar-ring">
+                  {avatarSrc ? (
+                    <img
+                      className="avatar-img"
+                      src={avatarSrc}
+                      alt={profile.username}
+                      onError={handleAvatarError}
+                    />
+                  ) : (
+                    <div className="avatar-fallback" title={profile.username}>
+                      {profile.username.slice(0, 1).toUpperCase()}
+                    </div>
+                  )}
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                    <div
+                      style={{ display: "flex", alignItems: "center", gap: 6 }}
+                      title={`${t("comfortTooltipPrefix")} (${profile.recent_valid_count} ${t("comfortTooltipMaps")}: ${profile.recent_median_sr.toFixed(2)}★) + Top 100 (${profile.top_mid_sr.toFixed(2)}★). ${t("comfortTooltipPeak")}: ${profile.top_peak_sr.toFixed(2)}★.`}
+                    >
+                      <span className="comfort-value">★ {effectiveComfort.toFixed(2)}</span>
+                      <Info size={14} style={{ color: "var(--text-dim)" }} />
+                    </div>
+                    {danSummary && (() => {
+                      const dp = getDanTierProgress(danSummary.rc_dan, false);
+                      return (
+                        <span
+                          className="dan-badge"
+                          title={`RC: ${danSummary.rc_dan_label} (${danSummary.rc_dan.toFixed(2)})${danSummary.ln_dan > 0 ? ` · LN: ${danSummary.ln_dan_label} (${danSummary.ln_dan.toFixed(2)})` : ""}`}
+                        >
+                          {danSummary.rc_dan_label || dp.label}
+                        </span>
+                      );
+                    })()}
                   </div>
                   <div className="comfort-sub">
                     {t("comfortLevelLabel")} · {profile.username} · {Math.round(profile.comfort_bpm)} BPM
                   </div>
+                  {danSummary && (() => {
+                    const dp = getDanTierProgress(danSummary.rc_dan, false);
+                    return (
+                      <div
+                        className="dan-progress-wrap"
+                        title={
+                          lang === "en"
+                            ? `Current Dan progress: ${dp.label} (${dp.raw.toFixed(2)} / ${dp.pct}% of tier)${danSummary.ln_dan > 0 ? ` · LN: ${danSummary.ln_dan_label} (${danSummary.ln_dan.toFixed(2)})` : ""}`
+                            : `Post\u0119p w aktualnym Dan: ${dp.label} (${dp.raw.toFixed(2)} / ${dp.pct}% tieru)${danSummary.ln_dan > 0 ? ` · LN: ${danSummary.ln_dan_label} (${danSummary.ln_dan.toFixed(2)})` : ""}`
+                        }
+                      >
+                        <div className="dan-track">
+                          <div className="dan-fill" style={{ width: `${dp.pct}%` }} />
+                        </div>
+                        <div className="dan-labels">
+                          <span>{dp.startLabel}</span>
+                          <span style={{ color: "var(--text-muted)", fontWeight: 600 }}>{dp.raw.toFixed(2)}</span>
+                          <span>{dp.endLabel}</span>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -2309,6 +2409,7 @@ function InnerApp() {
                     key={s.skill_name}
                     type="button"
                     className="skill-pill"
+                    data-style={normStyleKey(s.skill_name)}
                     onClick={() => handleSkillClick(s.skill_name)}
                     title={`${t("skillTooltipComfort")} ${s.skill_name}: ★${s.comfort_level.toFixed(2)} · ${Math.round(s.comfort_bpm)} BPM${s.is_estimated ? ` ${t("skillTooltipEstimated")}` : ""}`}
                   >
@@ -2459,7 +2560,7 @@ function InnerApp() {
                         </span>
                       )}
                     </div>
-                    <div className="cards-grid three">
+                    <div className={`cards-grid ${items.length === 2 ? "two" : "three"}`}>
                       {items.map((item) => {
                         const cardDone = Boolean(
                           warmupProgress?.completed_map_ids?.includes(item.beatmap_id)
@@ -2481,6 +2582,9 @@ function InnerApp() {
                               />
                               <div className="card-bg-gradient" />
                             </div>
+                          )}
+                          {stageLocked && (
+                            <Lock size={54} strokeWidth={1.6} className="locked-watermark" aria-hidden="true" />
                           )}
                           <div className="card-content">
                             <div className="card-top-badges">
@@ -2511,7 +2615,7 @@ function InnerApp() {
                               <span className="stat-dot">•</span>
                               <span>{formatLength(item.effective_drain_sec)}</span>
                               <span className="stat-dot">•</span>
-                              <span style={{ color: "var(--accent)" }}>{item.dominant_style.toUpperCase()}</span>
+                              <span className="style-badge" data-style={normStyleKey(item.dominant_style)}>{item.dominant_style.toUpperCase()}</span>
                             </div>
                             <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
                             {cardDone && achievedAcc !== undefined ? (
@@ -2817,7 +2921,7 @@ function InnerApp() {
                       <span className="stat-dot">•</span>
                       <span>{formatLength(row.beatmap.drain_sec)}</span>
                       <span className="stat-dot">•</span>
-                      <span style={{ color: "var(--accent)" }}>
+                      <span className="style-badge" data-style={normStyleKey(row.beatmap.dominant_style)}>
                         {row.beatmap.dominant_style.toUpperCase()}
                         {row.beatmap.is_stamina_trap && row.beatmap.dominant_style.toLowerCase() !== "stamina" ? " \u2022 Stamina" : ""}
                       </span>
@@ -3391,12 +3495,12 @@ function InnerApp() {
                         <span className="stat-dot">•</span>
                         <span>Exp. {item.expected_acc.toFixed(1)}%</span>
                         <span className="stat-dot">•</span>
-                        <span style={{ color: "var(--accent)" }}>
+                        <span className="style-badge" data-style={normStyleKey(item.dominant_style)}>
                           {item.dominant_style.toUpperCase()}
-                          {item.is_stamina_trap && (
-                            <span className="badge push" style={{ marginLeft: 6 }}>Stamina</span>
-                          )}
                         </span>
+                        {item.is_stamina_trap && (
+                          <span className="badge push">Stamina</span>
+                        )}
                       </div>
                       <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
                       <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
@@ -3521,12 +3625,12 @@ function InnerApp() {
                       <span className="stat-dot">•</span>
                       <span>{t("goalLabel")} {item.expected_acc.toFixed(1)}%</span>
                       <span className="stat-dot">•</span>
-                      <span style={{ color: "var(--accent)" }}>
+                      <span className="style-badge" data-style={normStyleKey(item.dominant_style)}>
                         {item.dominant_style.toUpperCase()}
-                        {item.is_stamina_trap && item.dominant_style.toLowerCase() !== "stamina" && (
-                          <span className="badge push" style={{ marginLeft: 6 }}>Stamina</span>
-                        )}
                       </span>
+                      {item.is_stamina_trap && item.dominant_style.toLowerCase() !== "stamina" && (
+                        <span className="badge push">Stamina</span>
+                      )}
                     </div>
                     <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
                     <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
@@ -3825,7 +3929,7 @@ function InnerApp() {
                       <span className="stat-dot">•</span>
                       <span>{formatLength(item.drain_sec)}</span>
                       <span className="stat-dot">•</span>
-                      <span style={{ color: "var(--accent)" }}>
+                      <span className="style-badge" data-style={normStyleKey(item.primary_tile)}>
                         {(item.all_tiles.length > 0 ? item.all_tiles.map((tl) => (tl.toLowerCase() === "jack" ? item.primary_tile : tl)) : [item.primary_tile]).filter((v, i, a) => v && a.indexOf(v) === i).map((v) => { const k = v.toLowerCase(); if (k === "lnhybrid") return "LN Hybrid"; if (k === "lnwalls") return "LN Walls"; if (k === "lntechnical" || k === "lntech") return "LN Tech"; if (k === "lnspeed") return "LN Speed"; if (k === "lnrelease") return "LN Release"; if (k === "lninverse" || k === "lninv") return "LN Inverse"; if (k === "lndensity") return "LN Density"; if (k === "lnpattern") return "LN Pattern"; return k.startsWith("ln") && k.length > 2 ? `LN ${v.slice(2).toUpperCase()}` : v.toUpperCase(); }).join(" \u2022 ")}
                       </span>
                     </div>
@@ -4179,7 +4283,7 @@ function InnerApp() {
                               <span className="stat-dot">•</span>
                               <span>{formatLength(item.drain_sec)}</span>
                               <span className="stat-dot">•</span>
-                              <span style={{ color: "var(--accent)" }}>{item.style.toUpperCase()}</span>
+                              <span className="style-badge" data-style={normStyleKey(item.style)}>{item.style.toUpperCase()}</span>
                             </div>
                             <MiniWave profile={item.density_profile} title={t("densityWaveTooltip")} />
                             <div className="card-actions" style={{ display: "flex", gap: 8, marginTop: "auto" }}>

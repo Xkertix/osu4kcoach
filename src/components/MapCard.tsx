@@ -187,7 +187,20 @@ export const MapCard: React.FC<MapCardProps> = ({
           <span className="stat-dot">•</span>
           <span>{formatLength(card.hit_length || card.total_length)}</span>
           <span className="stat-dot">•</span>
-          <span style={{ color: "var(--accent)" }}>{card.style_label}</span>
+          <span
+            className="style-badge"
+            data-style={
+              card.style_label.toLowerCase() === "jumpstream"
+                ? "js"
+                : card.style_label.toLowerCase() === "handstream"
+                  ? "hs"
+                  : card.style_label.toLowerCase() === "chordjack"
+                    ? "cj"
+                    : card.style_label.toLowerCase()
+            }
+          >
+            {card.style_label}
+          </span>
         </div>
 
         <div className="sparkline-wrap" title={densityTooltip}>
@@ -197,10 +210,11 @@ export const MapCard: React.FC<MapCardProps> = ({
               style={{
                 flex: 1,
                 height: `${b.pct}%`,
-                borderRadius: 2,
-                background: b.heavy
-                  ? "rgba(224, 122, 182, 0.72)"
-                  : "rgba(255, 255, 255, 0.16)",
+                background: b.pct >= 72
+                  ? "linear-gradient(180deg, #f472b6 0%, #c084fc 100%)"
+                  : b.pct >= 45
+                    ? "linear-gradient(180deg, rgba(244, 114, 182, 0.62) 0%, rgba(139, 92, 246, 0.68) 100%)"
+                    : "linear-gradient(180deg, rgba(167, 139, 250, 0.36) 0%, rgba(139, 92, 246, 0.24) 100%)",
               }}
             />
           ))}

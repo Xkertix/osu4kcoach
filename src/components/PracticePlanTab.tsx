@@ -22,7 +22,7 @@ interface ReplayCoachCue {
   ln_release_nudge_active: boolean;
   mashing_nudge_active: boolean;
 }
-interface FullSessionPlan { created_date: string; length_mode: string; focus_override: string | null; focus_skill: string; focus_label: string; rc_dan: number; rc_dan_label: string; ln_dan: number; ln_dan_label: string; est_minutes: number; items: FullSessionItem[]; manual_done_ids: number[]; completed_count: number; total_count: number; priorities?: SkillDiagnosis[]; rotated_reason?: string | null; adaptive_active?: boolean; global_avg_acc?: number; replay_cue?: ReplayCoachCue | null; }
+interface FullSessionPlan { created_date: string; length_mode: string; focus_override: string | null; focus_skill: string; focus_label: string; rc_dan: number; rc_dan_label: string; ln_dan: number; ln_dan_label: string; est_minutes: number; items: FullSessionItem[]; manual_done_ids: number[]; completed_count: number; total_count: number; priorities?: SkillDiagnosis[]; rotated_reason?: string | null; adaptive_active?: boolean; global_avg_acc?: number; replay_cue?: ReplayCoachCue | null; focus_backfill_note?: string | null; }
 interface RateAccEntry { rate: number; acc: number; }
 interface TodayMiniStats { today_passed_plays: number; today_avg_acc: number; today_ma_ratio: number; acc_delta_vs_week: number; fatigue_warning: boolean; fatigue_reason: string; current_streak_days: number; }
 interface WarmupStateMini { stage1_done: boolean; stage2_done: boolean; stage3_done: boolean; }
@@ -32,10 +32,31 @@ const fmtLen = (sec: number) => `${Math.floor(Math.max(0, Math.round(sec)) / 60)
 const fmtGoal = (v: number) => (Math.abs(v - Math.round(v)) < 0.05 ? v.toFixed(0) : v.toFixed(1));
 const statusLabel = (s: string) => { const v = (s || "").trim().toLowerCase(); return (v === "ranked" || v === "approved" || v === "1" || v === "2") ? "Ranked" : (v === "loved" || v === "4") ? "Loved" : "Unranked"; };
 const bStyle = { fontSize: 10.5, padding: "2px 6px", whiteSpace: "nowrap" as const };
+const normStyle = (s?: string) => {
+  const v = (s || "").trim().toLowerCase();
+  if (v === "jumpstream") return "js";
+  if (v === "handstream") return "hs";
+  if (v === "chordjack") return "cj";
+  return v || "hybrid";
+};
 const MiniBars: React.FC<{ profile?: number[] }> = ({ profile }) => {
   if (!profile || profile.length === 0) return null;
   const max = Math.max(...profile, 0.01);
-  return <div className="sparkline-wrap" style={{ display: "flex", alignItems: "flex-end", gap: 2, height: 22, opacity: 0.9 }}>{profile.slice(0, 32).map((v, i) => { const h = Math.max(12, Math.round((v / max) * 100)); return <div key={i} style={{ flex: 1, height: `${h}%`, borderRadius: 2, background: h >= 70 ? "rgba(244,114,182,0.85)" : "rgba(255,255,255,0.22)" }} />; })}</div>;
+  return (
+    <div className="sparkline-wrap" style={{ height: 28 }}>
+      {profile.slice(0, 40).map((v, i) => {
+        const ratio = v / max;
+        const h = Math.max(12, Math.round(ratio * 100));
+        const background =
+          ratio >= 0.72
+            ? "linear-gradient(180deg, #f472b6 0%, #c084fc 100%)"
+            : ratio >= 0.45
+              ? "linear-gradient(180deg, rgba(244, 114, 182, 0.62) 0%, rgba(139, 92, 246, 0.68) 100%)"
+              : "linear-gradient(180deg, rgba(167, 139, 250, 0.36) 0%, rgba(139, 92, 246, 0.24) 100%)";
+        return <div key={i} style={{ flex: 1, height: `${h}%`, background }} />;
+      })}
+    </div>
+  );
 };
 
 export const PracticePlanTab: React.FC<{
@@ -139,11 +160,18 @@ export const PracticePlanTab: React.FC<{
             <div style={{ width: "100%", height: 8, borderRadius: 99, background: "rgba(255,255,255,0.08)", overflow: "hidden" }}><div style={{ width: `${sTotal > 0 ? Math.round((sDone / sTotal) * 100) : 0}%`, height: "100%", background: "linear-gradient(90deg, #f472b6, #fb923c, #4ade80)", transition: "width 0.4s ease" }} /></div>
             <div style={{ fontSize: 12, color: sDone >= sTotal && sTotal > 0 ? "#4ade80" : "var(--text-dim)" }}>{sDone >= sTotal && sTotal > 0 ? (lang === "en" ? "\u2713 Full session completed!" : "\u2713 Ca\u0142a sesja dnia uko\u0144czona!") : (fullSession.rotated_reason || (warmupCnt >= 3 ? (lang === "en" ? "Warm-up done \u2014 jump straight into Focus -> Push -> Finisher." : "Rozgrzewka zaliczona \u2014 od razu Fokus dnia -> Push -> Finisher.") : (lang === "en" ? "Play 1\u20132 lighter maps first if you skipped Warm-up 3/3." : "Je\u015bli pomin\u0105\u0142e\u015b Rozgrzewk\u0119 3/3, zagraj najpierw 1\u20132 l\u017cejsze mapy przed Push.")))}</div>
             {priorities.length > 0 && (
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(195px, 1fr))", gap: 8 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(195px, 1fr))", gap: 10 }}>
                 {priorities.slice(0, 4).map((d, idx) => (
-                  <div key={d.skill} style={{ padding: "8px 11px", borderRadius: 10, background: d.skill === fullSession.focus_skill ? "rgba(244,114,182,0.10)" : "rgba(255,255,255,0.035)", border: d.skill === fullSession.focus_skill ? "1px solid rgba(244,114,182,0.35)" : "1px solid rgba(255,255,255,0.08)", fontSize: 12 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 3 }}><strong style={{ color: d.skill === fullSession.focus_skill ? "#f9a8d4" : "#e9d5ff" }}>{`#${idx + 1}${DOT}${trSkill(d.label)}`}</strong><span style={{ fontSize: 11, color: "#d8b4fe", fontWeight: 600 }}>{d.dan_label}</span></div>
-                    <div style={{ color: "var(--text-muted)", lineHeight: 1.35 }}>{trReason(d.reason)}</div>
+                  <div
+                    key={d.skill}
+                    className={`priority-tile ${d.skill === fullSession.focus_skill ? "is-focus" : ""}`}
+                    data-style={normStyle(d.skill)}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 4 }}>
+                      <strong style={{ color: "var(--st-color)" }}>{`#${idx + 1}${DOT}${trSkill(d.label)}`}</strong>
+                      <span className="style-badge" data-style={normStyle(d.skill)}>{d.dan_label}</span>
+                    </div>
+                    <div style={{ color: "var(--text-muted)", lineHeight: 1.38 }}>{trReason(d.reason)}</div>
                   </div>
                 ))}
               </div>
@@ -194,10 +222,10 @@ export const PracticePlanTab: React.FC<{
                 : `R\u00f3wny timing (${rc.avg_offset_ms.toFixed(1)} ms) \u00b7 stabilna stamina \u00b7 czyste trafienia`);
             }
             return (
-              <div style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "10px 14px", borderRadius: 12, background: "rgba(129,140,248,0.09)", border: "1px solid rgba(129,140,248,0.28)", fontSize: 12 }}>
-                <Activity size={16} color="#a5b4fc" style={{ flexShrink: 0, marginTop: 1 }} />
+              <div className="replay-cue-bar">
+                <Activity size={16} color="#a78bfa" style={{ flexShrink: 0, marginTop: 1 }} />
                 <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                  <strong style={{ color: "#c7d2fe", fontSize: 12 }}>
+                  <strong style={{ color: "#ddd6fe", fontSize: 12 }}>
                     {en ? `Replay coach (${rc.sample_plays} plays, 30d)` : `Wskaz\u00f3wki z powt\u00f3rek (${rc.sample_plays} gier, 30 dni)`}
                   </strong>
                   <div style={{ color: "var(--text-muted)", lineHeight: 1.4 }}>{tips.join(" \u00b7 ")}</div>
@@ -211,14 +239,14 @@ export const PracticePlanTab: React.FC<{
             const sd = list.filter(isSDone).length;
             return (
               <div key={sec.id} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 4px" }}><div style={{ display: "flex", alignItems: "center", gap: 8 }}><strong style={{ fontSize: 15 }}>{sec.title}</strong><span className={sd >= list.length ? "badge done" : "badge"}>{sd}/{list.length}</span>{fullSession.replay_cue && (sec.id === "push" || sec.id === "finisher") && fullSession.replay_cue.stamina_nudge_active && <span className="badge" style={{ background: "rgba(251,191,36,0.14)", color: "#fde68a", fontSize: 10.5 }}>{lang === "en" ? "Stamina (\u2265140s)" : "Pod stamin\u0119 (\u2265140s)"}</span>}{fullSession.replay_cue && sec.id === "weakness" && fullSession.focus_skill === "ln" && fullSession.replay_cue.ln_release_nudge_active && <span className="badge" style={{ background: "rgba(129,140,248,0.16)", color: "#c7d2fe", fontSize: 10.5 }}>{lang === "en" ? "Hold LN longer" : "Trzymaj LN d\u0142u\u017cej"}</span>}{fullSession.replay_cue && sec.id === "weakness" && fullSession.replay_cue.weakest_col && <span className="badge" style={{ background: "rgba(248,113,113,0.14)", color: "#fca5a5", fontSize: 10.5 }}>{`K${fullSession.replay_cue.weakest_col}${fullSession.replay_cue.most_miss_col && fullSession.replay_cue.most_miss_col !== fullSession.replay_cue.weakest_col ? ` / K${fullSession.replay_cue.most_miss_col}` : ""}`}</span>}</div>{sd >= list.length && <span style={{ fontSize: 12, color: "#4ade80" }}>{"\u2713"} {lang === "en" ? "Block cleared!" : "Blok uko\u0144czony!"}</span>}</div>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 4px" }}><div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}><strong style={{ fontSize: 15 }}>{sec.title}</strong><span className={sd >= list.length ? "badge done" : "badge"}>{sd}/{list.length}</span>{sec.id === "weakness" && fullSession.focus_backfill_note && <span className="badge" style={{ background: "rgba(167,139,250,0.14)", color: "#ddd6fe", borderColor: "rgba(167,139,250,0.34)", fontSize: 10.5 }} title={lang === "en" ? "Rare focus skill topped up with related styles in the same Dan window" : "Rzadki styl fokusu uzupe\u0142niony pokrewnymi stylami w tym samym oknie Dan"}>{lang === "en" ? fullSession.focus_backfill_note.replace("uzup. pokrewnym stylem", "related-style fill") : fullSession.focus_backfill_note}</span>}{fullSession.replay_cue && (sec.id === "push" || sec.id === "finisher") && fullSession.replay_cue.stamina_nudge_active && <span className="badge" style={{ background: "rgba(251,191,36,0.14)", color: "#fde68a", fontSize: 10.5 }}>{lang === "en" ? "Stamina (\u2265140s)" : "Pod stamin\u0119 (\u2265140s)"}</span>}{fullSession.replay_cue && sec.id === "weakness" && fullSession.focus_skill === "ln" && fullSession.replay_cue.ln_release_nudge_active && <span className="badge" style={{ background: "rgba(129,140,248,0.16)", color: "#c7d2fe", fontSize: 10.5 }}>{lang === "en" ? "Hold LN longer" : "Trzymaj LN d\u0142u\u017cej"}</span>}{fullSession.replay_cue && sec.id === "weakness" && fullSession.replay_cue.weakest_col && <span className="badge" style={{ background: "rgba(248,113,113,0.14)", color: "#fca5a5", fontSize: 10.5 }}>{`K${fullSession.replay_cue.weakest_col}${fullSession.replay_cue.most_miss_col && fullSession.replay_cue.most_miss_col !== fullSession.replay_cue.weakest_col ? ` / K${fullSession.replay_cue.most_miss_col}` : ""}`}</span>}</div>{sd >= list.length && <span style={{ fontSize: 12, color: "#4ade80" }}>{"\u2713"} {lang === "en" ? "Block cleared!" : "Blok uko\u0144czony!"}</span>}</div>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 12 }}>
                   {list.map((m) => {
                     const done = isSDone(m), rb = roleBadge(m.role), inQ = queueIds.has(m.beatmap_id), rm = m.target_rate_pct / 100, bAcc = bestAt(m.beatmap_id, m.target_rate_pct), rk = `s-${m.beatmap_id}`, stLbl = statusLabel(m.status);
                     const cover = m.beatmapset_id > 0 ? `https://assets.ppy.sh/beatmaps/${m.beatmapset_id}/covers/card@2x.jpg` : "";
                     return (
-                      <div key={m.beatmap_id} className={`map-card ${done ? "done" : ""}`} style={{ position: "relative", overflow: "hidden", padding: 14, display: "flex", flexDirection: "column", gap: 8, borderRadius: 12, border: done ? "1px solid rgba(74,222,128,0.45)" : "1px solid rgba(255,255,255,0.09)" }}>
-                        {cover && (<><img src={cover} alt="" loading="lazy" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", opacity: 0.16, pointerEvents: "none" }} /><div style={{ position: "absolute", inset: 0, background: "linear-gradient(180deg, rgba(20,18,29,0.58) 0%, rgba(20,18,29,0.92) 72%)", pointerEvents: "none" }} /></>)}
+                      <div key={m.beatmap_id} className={`map-card ${done ? "done" : ""}`} style={{ position: "relative", overflow: "hidden", padding: 14, display: "flex", flexDirection: "column", gap: 8, borderRadius: 14 }}>
+                        {cover && (<><img src={cover} alt="" loading="lazy" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", opacity: 0.24, pointerEvents: "none" }} /><div style={{ position: "absolute", inset: 0, background: "linear-gradient(180deg, rgba(16,13,28,0.52) 0%, rgba(16,13,28,0.88) 68%, rgba(14,11,24,0.96) 100%)", pointerEvents: "none" }} /></>)}
                         <div style={{ position: "relative", display: "flex", flexDirection: "column", gap: 8, flex: 1 }}>
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6, minHeight: 22 }}>
                             <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
@@ -236,7 +264,7 @@ export const PracticePlanTab: React.FC<{
                           </div>
                           <div className="card-title">{m.meta.title}</div>
                           <div className="card-subtitle">{`${m.meta.artist}${DOT}[${m.meta.version}]`}</div>
-                          <div className="card-stats-line"><span>{"\u2605"} {m.rosu_sr.toFixed(2)}</span><span className="stat-dot">{"\u2022"}</span><span>{Math.round(m.bpm * rm)} BPM</span><span className="stat-dot">{"\u2022"}</span><span>{fmtLen(m.total_length / rm)}</span><span className="stat-dot">{"\u2022"}</span><span>LN {Math.round(m.ln_percent)}%</span><span className="stat-dot">{"\u2022"}</span><span style={{ color: "var(--accent)" }}>{m.skill.toUpperCase()}</span></div>
+                          <div className="card-stats-line"><span>{"\u2605"} {m.rosu_sr.toFixed(2)}</span><span className="stat-dot">{"\u2022"}</span><span>{Math.round(m.bpm * rm)} BPM</span><span className="stat-dot">{"\u2022"}</span><span>{fmtLen(m.total_length / rm)}</span><span className="stat-dot">{"\u2022"}</span><span>LN {Math.round(m.ln_percent)}%</span><span className="stat-dot">{"\u2022"}</span><span className="style-badge" data-style={normStyle(m.skill)}>{m.skill.toUpperCase()}</span></div>
                           <MiniBars profile={m.meta.density_profile} />
                           <MiniAudioPreview beatmapsetId={m.beatmapset_id} />
                           <div className="card-actions" style={{ marginTop: "auto" }}>

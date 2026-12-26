@@ -45,14 +45,29 @@ const fmtSongs = (n: number, lang: string) => lang === "en" ? `${n} ${n === 1 ? 
 const fmtLen = (sec: number) => `${Math.floor(Math.max(0, Math.round(sec)) / 60)}:${String(Math.max(0, Math.round(sec)) % 60).padStart(2, "0")}`;
 const fmtSigned = (v: number, digits = 2, suffix = "") => `${v > 0 ? "+" : ""}${v.toFixed(digits)}${suffix}`;
 
+const normStyle = (s?: string) => {
+  const v = (s || "").trim().toLowerCase();
+  if (v === "jumpstream") return "js";
+  if (v === "handstream") return "hs";
+  if (v === "chordjack") return "cj";
+  return v || "hybrid";
+};
+
 const MiniBars: React.FC<{ profile?: number[] }> = ({ profile }) => {
   if (!profile || profile.length === 0) return null;
   const max = Math.max(...profile, 0.01);
   return (
-    <div style={{ display: "flex", alignItems: "flex-end", gap: 2, height: 22, opacity: 0.9 }}>
-      {profile.slice(0, 32).map((v, i) => {
-        const h = Math.max(12, Math.round((v / max) * 100));
-        return <div key={i} style={{ flex: 1, height: `${h}%`, borderRadius: 2, background: h >= 70 ? "rgba(244,114,182,0.85)" : "rgba(255,255,255,0.22)" }} />;
+    <div className="sparkline-wrap" style={{ height: 28 }}>
+      {profile.slice(0, 40).map((v, i) => {
+        const ratio = v / max;
+        const h = Math.max(12, Math.round(ratio * 100));
+        const background =
+          ratio >= 0.72
+            ? "linear-gradient(180deg, #f472b6 0%, #c084fc 100%)"
+            : ratio >= 0.45
+              ? "linear-gradient(180deg, rgba(244, 114, 182, 0.62) 0%, rgba(139, 92, 246, 0.68) 100%)"
+              : "linear-gradient(180deg, rgba(167, 139, 250, 0.36) 0%, rgba(139, 92, 246, 0.24) 100%)";
+        return <div key={i} style={{ flex: 1, height: `${h}%`, background }} />;
       })}
     </div>
   );
@@ -456,7 +471,7 @@ export const WeeklyNewTab: React.FC<{
                     <span className="stat-dot">{"\u2022"}</span>
                     <span>LN {Math.round(item.ln_ratio * 100)}%</span>
                     <span className="stat-dot">{"\u2022"}</span>
-                    <span style={{ color: "var(--accent)" }}>{item.dominant_style.toUpperCase()}</span>
+                    <span className="style-badge" data-style={normStyle(item.dominant_style)}>{item.dominant_style.toUpperCase()}</span>
                   </div>
                   <MiniBars profile={item.meta?.density_profile} />
                   <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
