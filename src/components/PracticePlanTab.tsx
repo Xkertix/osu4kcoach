@@ -70,6 +70,7 @@ export const PracticePlanTab: React.FC<{
   const [lengthMode, setLengthMode] = useState<"short" | "normal" | "long">("normal");
   const [fullSession, setFullSession] = useState<FullSessionPlan | null>(null);
   const [loadingSession, setLoadingSession] = useState<boolean>(true);
+  const [sessionGen, setSessionGen] = useState<number>(0);
   const [rerollingKey, setRerollingKey] = useState<string | null>(null);
   const [todayStats, setTodayStats] = useState<TodayMiniStats | null>(null);
   const [warmupState, setWarmupState] = useState<WarmupStateMini | null>(null);
@@ -96,7 +97,10 @@ export const PracticePlanTab: React.FC<{
     try {
       const r = await invoke<FullSessionPlan>("get_full_session_plan", { lengthMode: lk, focusSkill: fk === "auto" ? null : fk, forceNew: force });
       setFullSession(r);
-      if (force) onNotify(lang === "en" ? `New session: ${r.focus_label.replace("LN (Holdy)", "LN (Holds)")}!` : `Nowa sesja: ${r.focus_label}!`, "success");
+      if (force) {
+        setSessionGen((g) => g + 1);
+        onNotify(lang === "en" ? `New session: ${r.focus_label.replace("LN (Holdy)", "LN (Holds)")}!` : `Nowa sesja: ${r.focus_label}!`, "success");
+      }
     } catch (e) { onNotify(typeof e === "string" ? e : "Full session error", "error"); }
     finally { setLoadingSession(false); }
   }, [lang, onNotify]);
@@ -116,8 +120,19 @@ export const PracticePlanTab: React.FC<{
     : role === "finisher" ? { text: "FINISHER", bg: "rgba(74,222,128,0.18)", col: "#86efac" }
     : { text: lang === "en" ? "FOCUS" : "TRENING", bg: "rgba(244,114,182,0.22)", col: "#f9a8d4" };
   const isSDone = (m: FullSessionItem) => m.manual_done || (playedIdsLoaded ? (bestAt(m.beatmap_id, m.target_rate_pct) ?? -1) >= m.target_acc : m.played);
-  const sTotal = fullSession ? fullSession.items.length : 0;
-  const sDone = fullSession ? fullSession.items.filter(isSDone).length : 0;
+  const uniqueItems = (() => {
+    if (!fullSession) return [] as FullSessionItem[];
+    const seen = new Set<number>();
+    const out: FullSessionItem[] = [];
+    for (const item of fullSession.items) {
+      if (seen.has(item.beatmap_id)) continue;
+      seen.add(item.beatmap_id);
+      out.push(item);
+    }
+    return out;
+  })();
+  const sTotal = uniqueItems.length;
+  const sDone = uniqueItems.filter(isSDone).length;
   const warmupCnt = warmupState ? (warmupState.stage1_done ? 1 : 0) + (warmupState.stage2_done ? 1 : 0) + (warmupState.stage3_done ? 1 : 0) : 0;
   const priorities = fullSession?.priorities ?? [];
 
@@ -234,13 +249,13 @@ export const PracticePlanTab: React.FC<{
             );
           })()}
           {([{ id: "weakness", title: lang === "en" ? `1. Day focus${DOT}${trSkill(fullSession.focus_label)}` : `1. Fokus dnia${DOT}${trSkill(fullSession.focus_label)}` }, { id: "push", title: lang === "en" ? "2. Push ceiling (+0.75 Dan / light rate)" : "2. Push sufitu (+0.75 Dan / lekki rate)" }, { id: "finisher", title: lang === "en" ? "3. Finisher (timing & flow)" : "3. Finisher (timing i flow)" }] as const).map((sec) => {
-            const list = fullSession.items.filter((x) => x.block === sec.id);
+            const list = uniqueItems.filter((x) => x.block === sec.id);
             if (!list.length) return null;
             const sd = list.filter(isSDone).length;
             return (
               <div key={sec.id} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 4px" }}><div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}><strong style={{ fontSize: 15 }}>{sec.title}</strong><span className={sd >= list.length ? "badge done" : "badge"}>{sd}/{list.length}</span>{sec.id === "weakness" && fullSession.focus_backfill_note && <span className="badge" style={{ background: "rgba(167,139,250,0.14)", color: "#ddd6fe", borderColor: "rgba(167,139,250,0.34)", fontSize: 10.5 }} title={lang === "en" ? "Rare focus skill topped up with related styles in the same Dan window" : "Rzadki styl fokusu uzupe\u0142niony pokrewnymi stylami w tym samym oknie Dan"}>{lang === "en" ? fullSession.focus_backfill_note.replace("uzup. pokrewnym stylem", "related-style fill") : fullSession.focus_backfill_note}</span>}{fullSession.replay_cue && (sec.id === "push" || sec.id === "finisher") && fullSession.replay_cue.stamina_nudge_active && <span className="badge" style={{ background: "rgba(251,191,36,0.14)", color: "#fde68a", fontSize: 10.5 }}>{lang === "en" ? "Stamina (\u2265140s)" : "Pod stamin\u0119 (\u2265140s)"}</span>}{fullSession.replay_cue && sec.id === "weakness" && fullSession.focus_skill === "ln" && fullSession.replay_cue.ln_release_nudge_active && <span className="badge" style={{ background: "rgba(129,140,248,0.16)", color: "#c7d2fe", fontSize: 10.5 }}>{lang === "en" ? "Hold LN longer" : "Trzymaj LN d\u0142u\u017cej"}</span>}{fullSession.replay_cue && sec.id === "weakness" && fullSession.replay_cue.weakest_col && <span className="badge" style={{ background: "rgba(248,113,113,0.14)", color: "#fca5a5", fontSize: 10.5 }}>{`K${fullSession.replay_cue.weakest_col}${fullSession.replay_cue.most_miss_col && fullSession.replay_cue.most_miss_col !== fullSession.replay_cue.weakest_col ? ` / K${fullSession.replay_cue.most_miss_col}` : ""}`}</span>}</div>{sd >= list.length && <span style={{ fontSize: 12, color: "#4ade80" }}>{"\u2713"} {lang === "en" ? "Block cleared!" : "Blok uko\u0144czony!"}</span>}</div>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 12 }}>
+                <div key={`${sessionGen}-${fullSession.created_date}-${fullSession.focus_skill}-${sec.id}`} style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 12 }}>
                   {list.map((m) => {
                     const done = isSDone(m), rb = roleBadge(m.role), inQ = queueIds.has(m.beatmap_id), rm = m.target_rate_pct / 100, bAcc = bestAt(m.beatmap_id, m.target_rate_pct), rk = `s-${m.beatmap_id}`, stLbl = statusLabel(m.status);
                     const cover = m.beatmapset_id > 0 ? `https://assets.ppy.sh/beatmaps/${m.beatmapset_id}/covers/card@2x.jpg` : "";

@@ -1238,8 +1238,13 @@ fn fs_block_limits(m: &str) -> ((usize, usize), (usize, usize), (usize, usize)) 
     match m {
         "short" => ((2, 5), (1, 3), (1, 2)),
         "long" => ((5, 9), (3, 4), (2, 3)),
-        _ => ((4, 7), (2, 4), (2, 3)),
+        _ => ((4, 5), (2, 4), (2, 3)),
     }
+}
+
+fn dedup_fs_items(items: &mut Vec<FullSessionItem>) {
+    let mut seen_ids: HashSet<i64> = HashSet::with_capacity(items.len());
+    items.retain(|it| seen_ids.insert(it.beatmap_id));
 }
 
 fn related_skills_for(skill: &str) -> &'static [&'static str] {
@@ -1256,6 +1261,40 @@ fn related_skills_for(skill: &str) -> &'static [&'static str] {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn pick_weakness_with_related_ids(
+    fsk: &str, wln: bool, w_tacc: f64, wt: f64, sk_sr: f64,
+    used_hist: &HashSet<i64>, used_cur: &HashSet<i64>, used_ids: &HashSet<i64>,
+    dism: &HashSet<i64>, blocked: &HashSet<i64>,
+    meta: &[CachedMapAnalysis], styles: &HashMap<i64, String>, sr100: &HashMap<i64, f64>,
+    dans: &HashMap<(i64, i32), DanEstimateRecord>, lazer: &HashSet<i64>,
+    rows: &[(i64, i32, f64)], sd: usize, min_len: i64, max_len: i64,
+    max_e: Option<f64>, ideal: Option<f64>, statuses: &HashMap<i64, String>,
+    stamina_nudge: bool, skill_dans: &HashMap<String, f64>, skill_srs: &HashMap<String, f64>,
+) -> Option<(FullSessionItem, bool)> {
+    // 1. Exact focus skill (respecting 14d history, then relaxing length, then relaxing 14d history)
+    if let Some(it) = pick_fs_budget_with_ids("weakness", "focus", w_tacc, 100, Some(fsk), wln, wt, sk_sr, None, used_hist, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, min_len, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs)
+        .or_else(|| if min_len > 65 { pick_fs_budget_with_ids("weakness", "focus", w_tacc, 100, Some(fsk), wln, wt, sk_sr, None, used_hist, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs) } else { None })
+        .or_else(|| pick_fs_budget_with_ids("weakness", "focus", w_tacc, 100, Some(fsk), wln, (wt - 0.35).max(1.0), (sk_sr - 0.20).max(1.2), None, used_cur, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs))
+    {
+        return Some((it, false));
+    }
+    // 2. Related-style fallback within the same TRENING Dan window (avoids dumping rare styles into Finisher)
+    for (ri, &rel) in related_skills_for(fsk).iter().enumerate() {
+        let rel_ln = rel == "ln";
+        let rel_d = skill_dans.get(rel).copied().unwrap_or(wt).min(wt + 0.10);
+        let rel_sr = skill_srs.get(rel).copied().unwrap_or(sk_sr);
+        let rsd = sd.wrapping_add(53 * (ri + 1));
+        if let Some(it) = pick_fs_budget_with_ids("weakness", "focus", w_tacc, 100, Some(rel), rel_ln, rel_d, rel_sr, None, used_hist, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs)
+            .or_else(|| pick_fs_budget_with_ids("weakness", "focus", w_tacc, 100, Some(rel), rel_ln, rel_d, rel_sr, None, used_cur, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs))
+        {
+            return Some((it, true));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn pick_weakness_with_related(
     fsk: &str, wln: bool, w_tacc: f64, wt: f64, sk_sr: f64,
     used_hist: &HashSet<i64>, used_cur: &HashSet<i64>,
@@ -1266,29 +1305,16 @@ fn pick_weakness_with_related(
     max_e: Option<f64>, ideal: Option<f64>, statuses: &HashMap<i64, String>,
     stamina_nudge: bool, skill_dans: &HashMap<String, f64>, skill_srs: &HashMap<String, f64>,
 ) -> Option<(FullSessionItem, bool)> {
-    // 1. Exact focus skill (respecting 14d history, then relaxing length, then relaxing 14d history)
-    if let Some(it) = pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(fsk), wln, wt, sk_sr, None, used_hist, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, min_len, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs)
-        .or_else(|| if min_len > 65 { pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(fsk), wln, wt, sk_sr, None, used_hist, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs) } else { None })
-        .or_else(|| pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(fsk), wln, (wt - 0.35).max(1.0), (sk_sr - 0.20).max(1.2), None, used_cur, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs))
-    {
-        return Some((it, false));
-    }
-    // 2. Related-style fallback within the same TRENING Dan window (avoids dumping rare styles into Finisher)
-    for (ri, &rel) in related_skills_for(fsk).iter().enumerate() {
-        let rel_ln = rel == "ln";
-        let rel_d = skill_dans.get(rel).copied().unwrap_or(wt).min(wt + 0.10);
-        let rel_sr = skill_srs.get(rel).copied().unwrap_or(sk_sr);
-        let rsd = sd.wrapping_add(53 * (ri + 1));
-        if let Some(it) = pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(rel), rel_ln, rel_d, rel_sr, None, used_hist, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs)
-            .or_else(|| pick_fs_budget_with_skills("weakness", "focus", w_tacc, 100, Some(rel), rel_ln, rel_d, rel_sr, None, used_cur, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs))
-        {
-            return Some((it, true));
-        }
-    }
-    None
+    let empty_ids = HashSet::new();
+    pick_weakness_with_related_ids(
+        fsk, wln, w_tacc, wt, sk_sr, used_hist, used_cur, &empty_ids,
+        dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, min_len, max_len,
+        max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs,
+    )
 }
 
 fn refresh_fs(db: &Database, plan: &mut FullSessionPlan) {
+    dedup_fs_items(&mut plan.items);
     let rows = db.get_passed_scores_rate_acc().unwrap_or_default();
     let man: HashSet<i64> = plan.manual_done_ids.iter().copied().collect();
     let (mut done, mut tot, mut sec) = (0usize, 0usize, 0.0_f64);
@@ -1357,10 +1383,28 @@ fn pick_fs_budget_with_skills(
     statuses: &HashMap<i64, String>, stamina_nudge: bool, skill_dans: &HashMap<String, f64>,
     skill_srs: &HashMap<String, f64>,
 ) -> Option<FullSessionItem> {
+    let empty_ids = HashSet::new();
+    pick_fs_budget_with_ids(
+        blk, role, tacc, rp, req_sk, want_ln, tdan, fb_sr, excl, used, &empty_ids, dism, blocked,
+        meta, styles, sr100, dans, lazer, rows, seed, min_len, max_len, max_est_secs, ideal_est_secs,
+        statuses, stamina_nudge, skill_dans, skill_srs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_fs_budget_with_ids(
+    blk: &str, role: &str, tacc: f64, rp: i32, req_sk: Option<&str>, want_ln: bool, tdan: f64, fb_sr: f64,
+    excl: Option<i64>, used: &HashSet<i64>, used_ids: &HashSet<i64>, dism: &HashSet<i64>, blocked: &HashSet<i64>,
+    meta: &[CachedMapAnalysis], styles: &HashMap<i64, String>, sr100: &HashMap<i64, f64>,
+    dans: &HashMap<(i64, i32), DanEstimateRecord>, lazer: &HashSet<i64>, rows: &[(i64, i32, f64)], seed: usize,
+    min_len: i64, max_len: i64, max_est_secs: Option<f64>, ideal_est_secs: Option<f64>,
+    statuses: &HashMap<i64, String>, stamina_nudge: bool, skill_dans: &HashMap<String, f64>,
+    skill_srs: &HashMap<String, f64>,
+) -> Option<FullSessionItem> {
     let mut pool: Vec<(f64, FullSessionItem)> = Vec::new();
     for w in [0.0_f64, 0.50, 1.05, 1.75] {
         for c in meta {
-            if Some(c.beatmap_id) == excl || c.title.trim().is_empty() { continue; }
+            if Some(c.beatmap_id) == excl || used_ids.contains(&c.beatmap_id) || c.title.trim().is_empty() { continue; }
             if c.beatmapset_id > 0 && used.contains(&c.beatmapset_id) { continue; }
             if dism.contains(&c.beatmap_id) || blocked.contains(&c.beatmap_id) { continue; }
             if c.title.to_ascii_lowercase().contains("vibro") || c.version.to_ascii_lowercase().contains("vibro") { continue; }
@@ -1517,16 +1561,16 @@ fn pick_fs(
         meta, styles, sr100, dans, lazer, rows, seed, 65, max_len, None, None, &empty_st, false,
     )
 }
-fn load_fs_ctx(state: &AppState) -> Result<(Vec<CachedMapAnalysis>, HashSet<i64>, Vec<(i64, i32, f64)>, HashMap<i64, f64>, HashMap<(i64, i32), DanEstimateRecord>, HashMap<i64, String>, HashSet<i64>, HashSet<i64>), String> {
-    let meta = state.db.list_all_cached_meta().map_err(|e| format!("Blad katalogu: {e}"))?;
-    let dism = state.db.get_dismissed_beatmap_ids().unwrap_or_default();
-    let rows = state.db.get_passed_scores_rate_acc().unwrap_or_default();
+fn load_fs_ctx_db(db: &Database) -> Result<(Vec<CachedMapAnalysis>, HashSet<i64>, Vec<(i64, i32, f64)>, HashMap<i64, f64>, HashMap<(i64, i32), DanEstimateRecord>, HashMap<i64, String>, HashSet<i64>, HashSet<i64>), String> {
+    let meta = db.list_all_cached_meta().map_err(|e| format!("Blad katalogu: {e}"))?;
+    let dism = db.get_dismissed_beatmap_ids().unwrap_or_default();
+    let rows = db.get_passed_scores_rate_acc().unwrap_or_default();
     let mut sr100 = HashMap::new();
-    for m in state.db.list_all_beatmap_rate_metrics().unwrap_or_default() { if m.rate_pct == 100 && m.rosu_sr > 0.0 { sr100.insert(m.beatmap_id, m.rosu_sr); } }
+    for m in db.list_all_beatmap_rate_metrics().unwrap_or_default() { if m.rate_pct == 100 && m.rosu_sr > 0.0 { sr100.insert(m.beatmap_id, m.rosu_sr); } }
     let mut dans = HashMap::new();
-    if let Ok(ad) = state.db.list_all_dan_estimates() { for r in ad { dans.insert((r.beatmap_id, r.rate_pct), r); } }
+    if let Ok(ad) = db.list_all_dan_estimates() { for r in ad { dans.insert((r.beatmap_id, r.rate_pct), r); } }
     let (mut styles, mut lazer, mut blocked) = (HashMap::new(), HashSet::new(), HashSet::new());
-    if let Ok(bms) = state.db.list_beatmaps() {
+    if let Ok(bms) = db.list_beatmaps() {
         for bm in bms {
             styles.insert(bm.beatmap_id, bm.dominant_style.clone());
             if bm.in_lazer_library { lazer.insert(bm.beatmap_id); }
@@ -1536,40 +1580,48 @@ fn load_fs_ctx(state: &AppState) -> Result<(Vec<CachedMapAnalysis>, HashSet<i64>
     Ok((meta, dism, rows, sr100, dans, styles, lazer, blocked))
 }
 
+fn load_fs_ctx(state: &AppState) -> Result<(Vec<CachedMapAnalysis>, HashSet<i64>, Vec<(i64, i32, f64)>, HashMap<i64, f64>, HashMap<(i64, i32), DanEstimateRecord>, HashMap<i64, String>, HashSet<i64>, HashSet<i64>), String> {
+    load_fs_ctx_db(&state.db)
+}
+
 pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: Option<String>, force: bool) -> Result<FullSessionPlan, String> {
-    let path = state.data_dir.join("full_session.json");
+    get_or_build_full_session_inner(&state.data_dir, &state.db, len, ov_in, force)
+}
+
+fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<String>, ov_in: Option<String>, force: bool) -> Result<FullSessionPlan, String> {
+    let path = data_dir.join("full_session.json");
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let mode = norm_len(len.as_deref());
     let ov = ov_in.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| TRAINABLE_SKILLS.contains(&s.as_str()));
     let prev_saved = load_saved_fs(&path);
-    if let Some(ref prev_fs) = prev_saved { record_adaptive_from_fs(&state.data_dir, &state.db, prev_fs); }
-    sync_adaptive_from_all_scores(&state.data_dir, &state.db);
+    if let Some(ref prev_fs) = prev_saved { record_adaptive_from_fs(data_dir, db, prev_fs); }
+    sync_adaptive_from_all_scores(data_dir, db);
     if !force {
         if let Some(mut s) = prev_saved.clone() {
             if s.created_date == today && s.length_mode == mode && s.focus_override == ov && !s.items.is_empty() && !s.priorities.is_empty() {
-                refresh_fs(&state.db, &mut s); s.replay_cue = load_replay_coach_cue(&state.db); return Ok(s);
+                refresh_fs(db, &mut s); s.replay_cue = load_replay_coach_cue(db); return Ok(s);
             }
         }
     }
     let now = chrono::Utc::now().timestamp();
-    let mut adaptive = load_adaptive(&state.data_dir);
+    let mut adaptive = load_adaptive(data_dir);
     adaptive.recent_fs_beatmapsets.retain(|_, &mut ts| ts >= now.saturating_sub(14 * 86_400));
-    let replay_cue = load_replay_coach_cue(&state.db);
+    let replay_cue = load_replay_coach_cue(db);
     let stamina_nudge = replay_cue.as_ref().is_some_and(|c| c.stamina_nudge_active);
-    let scores = state.db.list_player_scores().unwrap_or_default();
+    let scores = db.list_player_scores().unwrap_or_default();
     let mut mmap = HashMap::new();
-    for m in state.db.list_all_beatmap_rate_metrics().unwrap_or_default() { mmap.insert((m.beatmap_id, m.rate_pct), m); }
-    let (meta, dism, rows, sr100, mut dans, styles, lazer, blocked) = load_fs_ctx(state)?;
+    for m in db.list_all_beatmap_rate_metrics().unwrap_or_default() { mmap.insert((m.beatmap_id, m.rate_pct), m); }
+    let (meta, dism, rows, sr100, mut dans, styles, lazer, blocked) = load_fs_ctx_db(db)?;
     let mut beatmaps_by_id = HashMap::new();
     let mut statuses: HashMap<i64, String> = HashMap::new();
-    if let Ok(bms) = state.db.list_beatmaps() {
+    if let Ok(bms) = db.list_beatmaps() {
         for bm in bms {
             if !bm.ranked_status.is_empty() { statuses.insert(bm.beatmap_id, bm.ranked_status.clone()); }
             beatmaps_by_id.insert(bm.beatmap_id, bm);
         }
     }
-    let osu_cache_dir = state.data_dir.join("osu_cache");
-    let real_dan_ov = crate::pp_push::compute_cached_dan_summary_with_cache(&state.db, &scores, &beatmaps_by_id, Some(&osu_cache_dir), &mut dans);
+    let osu_cache_dir = data_dir.join("osu_cache");
+    let real_dan_ov = crate::pp_push::compute_cached_dan_summary_with_cache(db, &scores, &beatmaps_by_id, Some(&osu_cache_dir), &mut dans);
     let (dp, skill_dans, skill_srs) = build_practice_plan_with_maps(&scores, &mmap, &dans, &meta, &styles, &lazer, &blocked, ov.clone(), now, Some(&adaptive), real_dan_ov);
     let prev_focus = prev_saved.as_ref().map(|s| s.focus_skill.clone());
     let mut rotated_reason: Option<String> = None;
@@ -1609,6 +1661,7 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
     let push_min_len: i64 = if mode == "short" { 90 } else if mode == "long" { 135 } else { 115 };
     let mut used_cur: HashSet<i64> = HashSet::new();
     let mut used_hist: HashSet<i64> = adaptive.recent_fs_beatmapsets.keys().copied().collect();
+    let mut used_ids: HashSet<i64> = HashSet::new();
     let mut items: Vec<FullSessionItem> = Vec::new();
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as usize).unwrap_or(now as usize);
     let wt = if wln { sk_d } else { sk_d.max(((if wln { dp.ln_dan } else { dp.rc_dan }) - 0.35).max(1.5)) };
@@ -1621,14 +1674,15 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
         let ideal = if must { Some((rem / ((min_w - cnt_w) as f64)).clamp(90.0, 270.0)) } else if rem <= 300.0 { Some(rem.max(90.0)) } else { None };
         let min_len = if must { base_min_len } else { 65 };
         let sd = seed.wrapping_add(cnt_w * 13);
-        let picked = pick_weakness_with_related(
-            &fsk, wln, w_tacc, wt, sk_sr, &used_hist, &used_cur, &dism, &blocked,
+        let picked = pick_weakness_with_related_ids(
+            &fsk, wln, w_tacc, wt, sk_sr, &used_hist, &used_cur, &used_ids, &dism, &blocked,
             &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, base_max_len,
             max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs,
         );
         if let Some((it, is_rel)) = picked {
             if is_rel { related_w_cnt += 1; }
             sec_w += fs_est_secs(it.total_length, it.target_rate_pct);
+            used_ids.insert(it.beatmap_id);
             if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); }
             items.push(it);
             cnt_w += 1;
@@ -1644,11 +1698,11 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
         let max_e = if must { None } else { Some((rem + 150.0).max(90.0)) };
         let ideal = if must { Some((rem / ((min_p - cnt_p) as f64)).clamp(115.0, 270.0)) } else if rem <= 300.0 { Some(rem.max(115.0)) } else { None };
         let (sd1, sd2) = (seed.wrapping_add(100 + cnt_p * 17), seed.wrapping_add(200 + cnt_p * 19));
-        let picked = pick_fs_budget_with_skills("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
-            .or_else(|| pick_fs_budget_with_skills("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, 90, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs))
-            .or_else(|| pick_fs_budget_with_skills("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs))
-            .or_else(|| pick_fs_budget_with_skills("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs));
-        if let Some(it) = picked { if it.target_rate_pct > 100 { has_rate_push = true; } sec_p += fs_est_secs(it.total_length, it.target_rate_pct); if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); } items.push(it); cnt_p += 1; } else { break; }
+        let picked = pick_fs_budget_with_ids("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
+            .or_else(|| pick_fs_budget_with_ids("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, 90, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs))
+            .or_else(|| pick_fs_budget_with_ids("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs))
+            .or_else(|| pick_fs_budget_with_ids("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_cur, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs));
+        if let Some(it) = picked { if it.target_rate_pct > 100 { has_rate_push = true; } sec_p += fs_est_secs(it.total_length, it.target_rate_pct); used_ids.insert(it.beatmap_id); if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); } items.push(it); cnt_p += 1; } else { break; }
     }
     let fin_tdan = ((if wln { dp.ln_dan } else { dp.rc_dan }) - 0.35).min(sk_d - 0.25).max(1.5);
     let fin_seed_salt: usize = fsk.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
@@ -1661,10 +1715,10 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
         let ideal = if must { Some((rem / ((min_f - cnt_f) as f64)).clamp(90.0, 200.0)) } else if rem <= 260.0 { Some(rem.max(90.0)) } else { None };
         let min_len = if mode == "short" || !must { 65 } else { 90 };
         let sd = seed.wrapping_add(fin_seed_salt).wrapping_add(300 + cnt_f * 23);
-        let picked = pick_fs_budget_with_skills("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
-            .or_else(|| if min_len > 65 { pick_fs_budget_with_skills("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs) } else { None })
-            .or_else(|| pick_fs_budget_with_skills("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs));
-        if let Some(it) = picked { sec_f += fs_est_secs(it.total_length, it.target_rate_pct); if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); } items.push(it); cnt_f += 1; } else { break; }
+        let picked = pick_fs_budget_with_ids("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
+            .or_else(|| if min_len > 65 { pick_fs_budget_with_ids("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs) } else { None })
+            .or_else(|| pick_fs_budget_with_ids("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_cur, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs));
+        if let Some(it) = picked { sec_f += fs_est_secs(it.total_length, it.target_rate_pct); used_ids.insert(it.beatmap_id); if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); } items.push(it); cnt_f += 1; } else { break; }
     }
     // Hard caps so backfill never inflates Finisher past 3 or Push past 4 cards.
     let hard_max_p = max_p.min(4);
@@ -1678,16 +1732,16 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
         let cur_f = items.iter().filter(|x| x.block == "finisher").count();
 
         let extra: Option<(FullSessionItem, bool)> = if cur_w < max_w {
-            pick_weakness_with_related(
-                &fsk, wln, w_tacc, wt, sk_sr, &used_hist, &used_cur, &dism, &blocked,
+            pick_weakness_with_related_ids(
+                &fsk, wln, w_tacc, wt, sk_sr, &used_hist, &used_cur, &used_ids, &dism, &blocked,
                 &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, base_max_len,
                 max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs,
             )
         } else if cur_p < hard_max_p {
-            pick_fs_budget_with_skills("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(5), 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
+            pick_fs_budget_with_ids("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(5), 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
                 .map(|it| (it, false))
         } else if cur_f < hard_max_f {
-            pick_fs_budget_with_skills("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(7), 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
+            pick_fs_budget_with_ids("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_cur, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(7), 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
                 .map(|it| (it, false))
         } else {
             None
@@ -1695,6 +1749,7 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
         if let Some((it, is_rel)) = extra {
             if is_rel { related_w_cnt += 1; }
             total_est += fs_est_secs(it.total_length, it.target_rate_pct);
+            used_ids.insert(it.beatmap_id);
             if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); }
             if it.block == "weakness" { let pos = items.iter().rposition(|x| x.block == "weakness").map(|p| p + 1).unwrap_or(0); items.insert(pos, it); }
             else if it.block == "push" { let pos = items.iter().rposition(|x| x.block == "push" || x.block == "weakness").map(|p| p + 1).unwrap_or(items.len()); items.insert(pos, it); }
@@ -1702,6 +1757,7 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
             bf += 1;
         } else { break; }
     }
+    dedup_fs_items(&mut items);
     let focus_backfill_note = if related_w_cnt > 0 {
         Some(format!("+{related_w_cnt} uzup. pokrewnym stylem"))
     } else {
@@ -1713,10 +1769,10 @@ pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: O
     }
     for it in &items { if it.beatmapset_id > 0 { adaptive.recent_fs_beatmapsets.insert(it.beatmapset_id, now); } }
     adaptive.fs_created_at = now; adaptive.fs_created_date = today.clone(); adaptive.last_updated_at = now;
-    save_adaptive(&state.data_dir, &adaptive);
+    save_adaptive(data_dir, &adaptive);
     let adaptive_active = !adaptive.skill_dan_offset.is_empty() || !adaptive.auto_score_ts.is_empty();
     let mut pl = FullSessionPlan { created_date: today, length_mode: mode.to_string(), focus_override: ov, focus_label: skill_pretty_label(&fsk).to_string(), focus_skill: fsk, rc_dan: dp.rc_dan, rc_dan_label: dp.rc_dan_label, ln_dan: dp.ln_dan, ln_dan_label: dp.ln_dan_label, est_minutes: 0, items, manual_done_ids: Vec::new(), completed_count: 0, total_count: 0, priorities: dp.priorities, rotated_reason, adaptive_active, global_avg_acc: dp.global_avg_acc, replay_cue, focus_backfill_note };
-    refresh_fs(&state.db, &mut pl); pl.replay_cue = load_replay_coach_cue(&state.db); save_fs(&path, &pl); Ok(pl)
+    refresh_fs(db, &mut pl); pl.replay_cue = load_replay_coach_cue(db); save_fs(&path, &pl); Ok(pl)
 }
 pub fn toggle_full_session_done(state: &AppState, beatmap_id: i64) -> Result<FullSessionPlan, String> {
     let path = state.data_dir.join("full_session.json");
@@ -1728,8 +1784,8 @@ pub fn toggle_full_session_done(state: &AppState, beatmap_id: i64) -> Result<Ful
 pub fn reroll_full_session_map(state: &AppState, beatmap_id: i64) -> Result<FullSessionPlan, String> {
     let path = state.data_dir.join("full_session.json");
     let mut pl = load_saved_fs(&path).ok_or_else(|| "Brak zapisanej pelnej sesji.".to_string())?;
-    let (mut used, mut tidx) = (HashSet::new(), None);
-    for (i, m) in pl.items.iter().enumerate() { if m.beatmapset_id > 0 { used.insert(m.beatmapset_id); } if m.beatmap_id == beatmap_id { tidx = Some(i); } }
+    let (mut used, mut used_ids, mut tidx) = (HashSet::new(), HashSet::new(), None);
+    for (i, m) in pl.items.iter().enumerate() { used_ids.insert(m.beatmap_id); if m.beatmapset_id > 0 { used.insert(m.beatmapset_id); } if m.beatmap_id == beatmap_id { tidx = Some(i); } }
     let idx = tidx.ok_or_else(|| "Nie znaleziono mapy.".to_string())?;
     let old = pl.items[idx].clone();
     let wln = pl.focus_skill == "ln";
@@ -1746,8 +1802,8 @@ pub fn reroll_full_session_map(state: &AppState, beatmap_id: i64) -> Result<Full
     let reroll_stamina = load_replay_coach_cue(&state.db).is_some_and(|c| c.stamina_nudge_active);
     let skill_dans: HashMap<String, f64> = pl.priorities.iter().map(|p| (p.skill.clone(), p.comfort_dan)).collect();
     let skill_srs: HashMap<String, f64> = pl.priorities.iter().map(|p| (p.skill.clone(), p.comfort_sr)).collect();
-    let rep = pick_fs_budget_with_skills(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, min_len, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs)
-        .or_else(|| pick_fs_budget_with_skills(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, 65, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs))
+    let rep = pick_fs_budget_with_ids(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, min_len, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs)
+        .or_else(|| pick_fs_budget_with_ids(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, 65, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs))
         .ok_or_else(|| "Brak innej pasuj\u{0105}cej mapy.".to_string())?;
     pl.manual_done_ids.retain(|&id| id != beatmap_id);
     pl.items[idx] = rep;
@@ -2047,5 +2103,150 @@ mod tests {
         assert!(weakness.len() >= 3, "expected weakness >= 3, got {}", weakness.len());
         assert_eq!(weakness[0].beatmap_id, 100);
         assert!(related_cnt >= 2);
+    }
+
+    #[test]
+    fn full_session_regenerated_3x_same_day_has_no_duplicates_and_matching_counts() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "osu_coach_fs_dedup_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let now = chrono::Utc::now().timestamp();
+        let insert_map = |id: i64, set_id: i64, title: &str, style: &str, sr: f64, raw_dan: f64, dan_lbl: &str, ln_pct: f64| {
+            let mut m = mk_meta(id, title, "4K", "ranked", sr, 180.0, 130, style);
+            m.beatmapset_id = set_id;
+            m.ln_percent = ln_pct;
+            db.save_cached_analysis(&m).unwrap();
+            db.upsert_beatmap(&crate::db::BeatmapRecord {
+                beatmap_id: id,
+                beatmapset_id: set_id,
+                key_count: 4,
+                ranked_status: "ranked".to_string(),
+                total_notes: 1200,
+                ln_count: (12.0 * ln_pct) as i64,
+                ln_ratio: ln_pct / 100.0,
+                drain_sec: 125.0,
+                bpm_mode: 180.0,
+                bpm_max: 180.0,
+                sv_change_count: 0,
+                sv_multiplier_std: 0.0,
+                has_bpm_gimmick: false,
+                p50_nps: 12.0,
+                p90_nps: 16.0,
+                max_nps: 20.0,
+                active_drain_sec: 120.0,
+                active_drain_ratio: 0.96,
+                max_cont_sec: 30.0,
+                half_split_ratio: 1.0,
+                is_stamina_trap: false,
+                dominant_style: style.to_string(),
+                style_tags_json: "[]".to_string(),
+                is_vibro_base: false,
+                in_lazer_library: true,
+                sha256_hash: format!("sha_{id}"),
+                md5_hash: format!("md5_{id}"),
+                osu_file_path: String::new(),
+                indexed_at: now,
+            }).unwrap();
+            let mut d = mk_dan_rec(id, raw_dan, dan_lbl);
+            d.ln_ratio = ln_pct / 100.0;
+            if ln_pct >= 45.0 {
+                d.family = "ln".to_string();
+                d.ln_raw_dan = Some(raw_dan);
+                d.ln_display_name = Some(dan_lbl.to_string());
+            }
+            db.upsert_dan_estimate(&d).unwrap();
+        };
+
+        // Seed base maps across styles so 3 sessions on the same day can pick plenty of charts.
+        let mut nid = 500_i64;
+        for style in ["hs", "js", "stream", "tech", "ln"] {
+            let ln_pct = if style == "ln" { 60.0 } else { 5.0 };
+            for (sr, raw_d, lbl) in [
+                (4.95, 9.8, "10-"),
+                (5.20, 10.2, "10"),
+                (5.30, 10.4, "10+"),
+                (5.45, 10.6, "10++"),
+                (5.85, 11.4, "alpha+"),
+                (5.95, 11.55, "alpha++"),
+                (6.05, 11.75, "beta-"),
+            ] {
+                insert_map(nid, 8000 + nid, &format!("{style} {nid}"), style, sr, raw_d, lbl, ln_pct);
+                nid += 1;
+            }
+        }
+        // Edge-case completed Push card with beatmapset_id == 0 (historically bypassed used_cur/used_hist).
+        insert_map(999, 0, "Fukashigi no Karte", "hs", 6.00, 11.70, "beta-", 6.0);
+        db.upsert_recent_scores(&[PlayerScoreRecord {
+            score_id: 9001,
+            beatmap_id: 999,
+            is_lazer: true,
+            passed: true,
+            mods_json: "[]".to_string(),
+            rate_pct: 100,
+            n320: 800,
+            n300: 350,
+            n200: 40,
+            n100: 5,
+            n50: 0,
+            n_miss: 5,
+            acc_305: 96.8,
+            acc_320: 96.8,
+            pp_official: Some(320.0),
+            played_at: now - 60,
+            is_top100: true,
+        }]).unwrap();
+
+        // Check Block 1 limit in normal mode is capped at 5.
+        assert_eq!(fs_block_limits("normal").0.1, 5);
+
+        for ov in [Some("hs"), Some("ln"), Some("tech")] {
+            let plan = get_or_build_full_session_inner(
+                &tmp_dir,
+                &db,
+                Some("normal".to_string()),
+                ov.map(|s| s.to_string()),
+                true,
+            ).expect("full_session should generate");
+
+            let mut seen_ids = HashSet::new();
+            for it in &plan.items {
+                assert!(
+                    seen_ids.insert(it.beatmap_id),
+                    "duplicate beatmap_id {} in session {:?}",
+                    it.beatmap_id,
+                    ov
+                );
+            }
+            let w_cnt = plan.items.iter().filter(|x| x.block == "weakness").count();
+            let p_cnt = plan.items.iter().filter(|x| x.block == "push").count();
+            let f_cnt = plan.items.iter().filter(|x| x.block == "finisher").count();
+            assert!(w_cnt <= 5, "weakness block exceeded 5 cards: {w_cnt}");
+            assert_eq!(w_cnt + p_cnt + f_cnt, plan.items.len());
+            assert_eq!(plan.total_count, plan.items.len());
+            let actual_done = plan.items.iter().filter(|m| m.played || m.manual_done).count();
+            assert_eq!(plan.completed_count, actual_done);
+        }
+
+        // Verify refresh_fs deduplicates a stale saved plan containing duplicate Push beatmap_id.
+        let mut stale = load_saved_fs(&tmp_dir.join("full_session.json")).expect("saved plan");
+        if let Some(first_push) = stale.items.iter().find(|x| x.block == "push").cloned() {
+            stale.items.push(first_push.clone());
+            stale.items.push(first_push);
+            let before = stale.items.len();
+            refresh_fs(&db, &mut stale);
+            assert_eq!(stale.items.len(), before - 2);
+            assert_eq!(stale.total_count, stale.items.len());
+            let mut seen = HashSet::new();
+            for it in &stale.items {
+                assert!(seen.insert(it.beatmap_id));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
