@@ -824,11 +824,8 @@ pub fn parse_osu_4k(content: &str) -> Result<ParsedManiaMetrics, String> {
         || (snap_switch_ratio >= TECH_MIN_SNAP_SWITCH_RATIO && mask_entropy >= TECH_MIN_MASK_ENTROPY)
     {
         "tech"
-    } else if is_stamina_trap {
-        "stamina"
     } else if light_row_ratio >= SPEED_MIN_LIGHT_ROW_RATIO
         && effective_quarter_bpm >= SPEED_BPM_THRESHOLD
-        && !is_stamina_trap
     {
         "speed"
     } else if avg_row_size >= HS_MIN_AVG_ROW_SIZE {
@@ -1467,7 +1464,7 @@ mod tests {
         let m_gone = parse_osu_4k(&gone).expect("gone-like stamina");
         assert!(m_gone.is_stamina_trap, "expected is_stamina_trap=true, got {m_gone:?}");
         assert!(m_gone.style_tags.contains(&"stamina".to_string()));
-        assert_eq!(m_gone.dominant_style, "stamina");
+        assert_eq!(m_gone.dominant_style, "stream");
         assert_ne!(m_gone.dominant_style, "tech");
 
         // 2. Slow 3:30 map (< 10.5 p90 NPS) -> is_stamina_trap = false

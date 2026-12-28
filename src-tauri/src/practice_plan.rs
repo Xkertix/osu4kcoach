@@ -797,7 +797,7 @@ fn load_saved_plan(path: &Path) -> Option<PracticePlan> { serde_json::from_str(&
 fn save_plan(path: &Path, plan: &PracticePlan) { if let Ok(j) = serde_json::to_string(plan) { let _ = fs::write(path, j); } }
 
 fn refresh_plan_progress(db: &Database, plan: &mut PracticePlan) {
-    let best_acc_map = db.get_best_acc_at_or_above_100().unwrap_or_default();
+    let best_acc_map = db.get_best_acc_at_or_above_100_since(plan.created_at).unwrap_or_default();
     let manual_set: HashSet<i64> = plan.manual_done_ids.iter().copied().collect();
     let (mut done, mut total) = (0usize, 0usize);
     for sess in &mut plan.sessions {
@@ -1081,7 +1081,10 @@ pub struct FullSessionItem {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullSessionPlan {
-    pub created_date: String, pub length_mode: String, pub focus_override: Option<String>,
+    pub created_date: String,
+    #[serde(default)]
+    pub created_at: i64,
+    pub length_mode: String, pub focus_override: Option<String>,
     pub focus_skill: String, pub focus_label: String, pub rc_dan: f64, pub rc_dan_label: String,
     pub ln_dan: f64, pub ln_dan_label: String, pub est_minutes: usize, pub items: Vec<FullSessionItem>,
     pub manual_done_ids: Vec<i64>, pub completed_count: usize, pub total_count: usize,
@@ -1313,9 +1316,20 @@ fn pick_weakness_with_related(
     )
 }
 
+fn fs_min_played_at(plan: &FullSessionPlan) -> i64 {
+    if plan.created_at > 0 {
+        return plan.created_at;
+    }
+    chrono::NaiveDate::parse_from_str(&plan.created_date, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|dt| dt.and_utc().timestamp())
+        .unwrap_or(0)
+}
+
 fn refresh_fs(db: &Database, plan: &mut FullSessionPlan) {
     dedup_fs_items(&mut plan.items);
-    let rows = db.get_passed_scores_rate_acc().unwrap_or_default();
+    let rows = db.get_passed_scores_rate_acc_since(fs_min_played_at(plan)).unwrap_or_default();
     let man: HashSet<i64> = plan.manual_done_ids.iter().copied().collect();
     let (mut done, mut tot, mut sec) = (0usize, 0usize, 0.0_f64);
     for m in &mut plan.items {
@@ -1771,7 +1785,7 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
     adaptive.fs_created_at = now; adaptive.fs_created_date = today.clone(); adaptive.last_updated_at = now;
     save_adaptive(data_dir, &adaptive);
     let adaptive_active = !adaptive.skill_dan_offset.is_empty() || !adaptive.auto_score_ts.is_empty();
-    let mut pl = FullSessionPlan { created_date: today, length_mode: mode.to_string(), focus_override: ov, focus_label: skill_pretty_label(&fsk).to_string(), focus_skill: fsk, rc_dan: dp.rc_dan, rc_dan_label: dp.rc_dan_label, ln_dan: dp.ln_dan, ln_dan_label: dp.ln_dan_label, est_minutes: 0, items, manual_done_ids: Vec::new(), completed_count: 0, total_count: 0, priorities: dp.priorities, rotated_reason, adaptive_active, global_avg_acc: dp.global_avg_acc, replay_cue, focus_backfill_note };
+    let mut pl = FullSessionPlan { created_date: today, created_at: now, length_mode: mode.to_string(), focus_override: ov, focus_label: skill_pretty_label(&fsk).to_string(), focus_skill: fsk, rc_dan: dp.rc_dan, rc_dan_label: dp.rc_dan_label, ln_dan: dp.ln_dan, ln_dan_label: dp.ln_dan_label, est_minutes: 0, items, manual_done_ids: Vec::new(), completed_count: 0, total_count: 0, priorities: dp.priorities, rotated_reason, adaptive_active, global_avg_acc: dp.global_avg_acc, replay_cue, focus_backfill_note };
     refresh_fs(db, &mut pl); pl.replay_cue = load_replay_coach_cue(db); save_fs(&path, &pl); Ok(pl)
 }
 pub fn toggle_full_session_done(state: &AppState, beatmap_id: i64) -> Result<FullSessionPlan, String> {
@@ -2248,5 +2262,115 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stale_score_before_session_created_at_does_not_mark_completed() {
+        let now = chrono::Utc::now().timestamp();
+        let db = Database::open_in_memory().expect("in-memory db");
+        let bmid = 99001;
+        let old_ts = now - 5 * 86_400;
+        db.upsert_recent_scores(&[PlayerScoreRecord {
+            score_id: 1001,
+            beatmap_id: bmid,
+            is_lazer: true,
+            passed: true,
+            mods_json: "[]".to_string(),
+            rate_pct: 100,
+            n320: 500,
+            n300: 100,
+            n200: 5,
+            n100: 0,
+            n50: 0,
+            n_miss: 0,
+            acc_305: 98.52,
+            acc_320: 98.52,
+            pp_official: Some(300.0),
+            played_at: old_ts,
+            is_top100: true,
+        }]).expect("insert old score");
+
+        let mut plan = FullSessionPlan {
+            created_date: chrono::Local::now().format("%Y-%m-%d").to_string(),
+            created_at: now,
+            length_mode: "normal".to_string(),
+            focus_override: None,
+            focus_skill: "js".to_string(),
+            focus_label: "Jumpstream".to_string(),
+            rc_dan: 10.0,
+            rc_dan_label: "10".to_string(),
+            ln_dan: 8.0,
+            ln_dan_label: "8".to_string(),
+            est_minutes: 10,
+            items: vec![FullSessionItem {
+                block: "finisher".to_string(),
+                beatmap_id: bmid,
+                beatmapset_id: 10,
+                role: "finisher".to_string(),
+                target_acc: 97.0,
+                target_rate_pct: 100,
+                skill: "js".to_string(),
+                dan_label: Some("10".to_string()),
+                status: "ranked".to_string(),
+                rosu_sr: 5.0,
+                bpm: 180.0,
+                ln_percent: 2.0,
+                total_length: 120,
+                in_lazer_library: true,
+                played: false,
+                manual_done: false,
+                meta: BeatmapCacheMeta {
+                    title: "Christmas Slop".to_string(),
+                    artist: "Artist".to_string(),
+                    version: "Hard".to_string(),
+                    creator: "Mapper".to_string(),
+                    genre_name: String::new(),
+                    language_name: String::new(),
+                    tags: String::new(),
+                    favourite_count: 0,
+                    play_count: 0,
+                    chordjack_score: 0.0,
+                    speedjack_score: 0.0,
+                    density_profile: Vec::new(),
+                },
+            }],
+            manual_done_ids: Vec::new(),
+            completed_count: 0,
+            total_count: 1,
+            priorities: Vec::new(),
+            rotated_reason: None,
+            adaptive_active: false,
+            global_avg_acc: 97.0,
+            replay_cue: None,
+            focus_backfill_note: None,
+        };
+
+        refresh_fs(&db, &mut plan);
+        assert!(!plan.items[0].played, "5-day-old score must not complete a new session");
+        assert_eq!(plan.completed_count, 0);
+
+        db.upsert_recent_scores(&[PlayerScoreRecord {
+            score_id: 1002,
+            beatmap_id: bmid,
+            is_lazer: true,
+            passed: true,
+            mods_json: "[]".to_string(),
+            rate_pct: 100,
+            n320: 500,
+            n300: 100,
+            n200: 5,
+            n100: 0,
+            n50: 0,
+            n_miss: 0,
+            acc_305: 97.4,
+            acc_320: 97.4,
+            pp_official: Some(290.0),
+            played_at: now + 10,
+            is_top100: false,
+        }]).expect("insert new score");
+
+        refresh_fs(&db, &mut plan);
+        assert!(plan.items[0].played, "score played after created_at must complete the session");
+        assert_eq!(plan.completed_count, 1);
     }
 }

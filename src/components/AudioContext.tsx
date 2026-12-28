@@ -147,7 +147,7 @@ export const MiniAudioPreview: React.FC<{
   }
 
   return (
-    <div className="card-audio-row">
+    <div className="card-audio-row" onClick={(e) => e.stopPropagation()}>
       <button
         type="button"
         className={`audio-play-btn ${isPlaying ? "playing" : ""}`}

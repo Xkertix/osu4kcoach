@@ -17,6 +17,8 @@ import {
 import { LuckyStatePayload } from "../types";
 import { useAudioPlayer } from "./AudioContext";
 import { useI18n } from "../i18n";
+import { StyleMixBar } from "./StyleMixBar";
+import { shouldIgnoreCardClick } from "../utils/styleMix";
 
 interface LuckyMapTabProps {
   isActiveTab: boolean;
@@ -24,6 +26,7 @@ interface LuckyMapTabProps {
   liveSyncVersion?: number;
   onOpenedMap?: () => void;
   onOpenSettings: () => void;
+  onOpenDetails?: (beatmapId: number, ratePct?: number, title?: string) => void;
   onNotify: (msg: string, tone: "info" | "success" | "error") => void;
 }
 
@@ -40,6 +43,7 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
   liveSyncVersion,
   onOpenedMap,
   onOpenSettings,
+  onOpenDetails,
   onNotify,
 }) => {
   const { lang, t, translateBackend } = useI18n();
@@ -416,7 +420,10 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
           </p>
         </div>
       ) : (
-        <div className={`map-card ${activeRun.status === "cleared" ? "done" : ""}`}>
+        <div
+          className={`map-card ${activeRun.status === "cleared" ? "done" : ""} ${onOpenDetails ? "is-clickable" : ""}`}
+          onClick={onOpenDetails ? (e) => { if (shouldIgnoreCardClick(e)) return; onOpenDetails(bm.beatmap_id, metrics?.rate_pct ?? 100, meta?.title); } : undefined}
+        >
           {setId > 0 && (
             <div className="card-bg">
               <img
@@ -521,8 +528,14 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
               <span>LN {Math.round(bm.ln_ratio * 100)}%</span>
             </div>
 
+            <StyleMixBar
+              beatmapId={bm.beatmap_id}
+              fallbackStyle={bm.dominant_style}
+              isStaminaTrap={bm.is_stamina_trap}
+            />
+
             {/* Density wave preview */}
-            <div className="sparkline-wrap" title={t("luckyWaveTooltip")}>
+            <div className="sparkline-wrap lucky-sparkline-wrap" title={t("luckyWaveTooltip")}>
               {sparkBars.map((b, i) => (
                 <div
                   key={i}

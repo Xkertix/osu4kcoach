@@ -1146,6 +1146,302 @@ async fn reroll_practice_map(
 ) -> Result<practice_plan::PracticePlan, String> {
     practice_plan::reroll_practice_map(&state, session_num, beatmap_id)
 }
+#[derive(Debug, Clone, Serialize)]
+pub struct MapDetailsBeatmapInfo {
+    pub beatmap_id: i64,
+    pub beatmapset_id: i64,
+    pub ranked_status: String,
+    pub total_notes: i64,
+    pub ln_count: i64,
+    pub ln_ratio: f64,
+    pub drain_sec: f64,
+    pub bpm_mode: f64,
+    pub bpm_max: f64,
+    pub sv_change_count: i64,
+    pub sv_multiplier_std: f64,
+    pub has_bpm_gimmick: bool,
+    pub is_stamina_trap: bool,
+    pub dominant_style: String,
+    pub style_tags: Vec<String>,
+    pub in_lazer_library: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MapDetailsDanRate {
+    pub rate_pct: i32,
+    pub family: String,
+    pub display_name: String,
+    pub raw_dan: f64,
+    pub confidence: f64,
+    pub rice_raw_dan: Option<f64>,
+    pub rice_display_name: Option<String>,
+    pub ln_raw_dan: Option<f64>,
+    pub ln_display_name: Option<String>,
+    pub is_hybrid: bool,
+    pub primary_tile: String,
+    pub tiles: Vec<String>,
+    pub msd_entries: Vec<(String, f64)>,
+    pub ln_ratio: f64,
+    pub resolved_style: String,
+    pub style_mix: Vec<dan_engine::StyleMixEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MapDetailsPayload {
+    pub beatmap_id: i64,
+    pub selected_rate_pct: i32,
+    pub available_rates: Vec<i32>,
+    pub resolved_style: String,
+    pub style_mix: Vec<dan_engine::StyleMixEntry>,
+    pub beatmap: Option<MapDetailsBeatmapInfo>,
+    pub cache: Option<db::MapDetailsCacheInfo>,
+    pub rate_metrics: Vec<db::BeatmapRateMetricsRecord>,
+    pub dan_estimates: Vec<MapDetailsDanRate>,
+    pub player_scores: Vec<db::PlayerScoreRecord>,
+    pub diffs: Vec<db::SiblingDiffSummary>,
+}
+
+#[tauri::command]
+async fn get_style_mix_batch(
+    state: State<'_, AppState>,
+    beatmap_ids: Vec<i64>,
+) -> Result<std::collections::HashMap<String, Vec<dan_engine::StyleMixEntry>>, String> {
+    let inputs = state
+        .db
+        .get_style_mix_inputs_batch(&beatmap_ids)
+        .map_err(|e| e.to_string())?;
+    let mut out = std::collections::HashMap::with_capacity(inputs.len());
+    for (id, (msd_json, cache_scores, ln_ratio)) in inputs {
+        let mix = dan_engine::compute_style_mix(msd_json.as_deref(), cache_scores, ln_ratio, 4);
+        if !mix.is_empty() {
+            out.insert(id.to_string(), mix);
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn get_map_details(
+    state: State<'_, AppState>,
+    beatmap_id: i64,
+    rate_pct: Option<i32>,
+) -> Result<MapDetailsPayload, String> {
+    let bm_opt = state.db.get_beatmap(beatmap_id).map_err(|e| e.to_string())?;
+    let cache = state
+        .db
+        .get_beatmap_analysis_for_details(beatmap_id)
+        .map_err(|e| e.to_string())?;
+    let rate_metrics = state
+        .db
+        .list_rate_metrics_for_beatmap(beatmap_id)
+        .map_err(|e| e.to_string())?;
+    let mut raw_dans = state
+        .db
+        .list_dan_estimates_for_beatmap(beatmap_id)
+        .map_err(|e| e.to_string())?;
+    let player_scores = state
+        .db
+        .list_player_scores_for_beatmap(beatmap_id)
+        .map_err(|e| e.to_string())?;
+
+    // If the requested rate is missing from dan_estimates_cache and the local .osu file exists,
+    // compute real Dan/MSD on-demand and persist it to cache.
+    let req_rate_hint = rate_pct.unwrap_or(100);
+    let mut candidate_dan_rates = vec![req_rate_hint];
+    for m in &rate_metrics {
+        if m.rate_pct == req_rate_hint || m.rate_pct == 100 {
+            if !candidate_dan_rates.contains(&m.rate_pct) {
+                candidate_dan_rates.push(m.rate_pct);
+            }
+        }
+    }
+    let osu_path_str = bm_opt
+        .as_ref()
+        .map(|b| b.osu_file_path.as_str())
+        .unwrap_or("");
+    let osu_cache_dir = state.data_dir.join("osu_cache");
+    let mut dan_cache_map = std::collections::HashMap::new();
+    for d in &raw_dans {
+        dan_cache_map.insert((d.beatmap_id, d.rate_pct), d.clone());
+    }
+    let mut computed_any = false;
+    let mut budget = 2usize;
+    for r in candidate_dan_rates {
+        if r <= 0 || dan_cache_map.contains_key(&(beatmap_id, r)) {
+            continue;
+        }
+        if dan_engine::get_or_compute_dan(
+            &state.db,
+            beatmap_id,
+            osu_path_str,
+            Some(&osu_cache_dir),
+            r,
+            None,
+            &mut dan_cache_map,
+            &mut budget,
+        )
+        .is_some()
+        {
+            computed_any = true;
+        }
+    }
+    if computed_any {
+        if let Ok(reloaded) = state.db.list_dan_estimates_for_beatmap(beatmap_id) {
+            raw_dans = reloaded;
+        }
+    }
+
+    let cache_scores = cache.as_ref().map(|c| {
+        (
+            c.chordjack_score,
+            c.speedjack_score,
+            c.stream_score,
+            c.tech_score,
+            c.ln_percent,
+        )
+    });
+    let base_bm_style = bm_opt
+        .as_ref()
+        .map(|b| b.dominant_style.as_str())
+        .or_else(|| cache.as_ref().map(|c| c.style_label.as_str()))
+        .unwrap_or("stream");
+    let base_ln_ratio = bm_opt
+        .as_ref()
+        .map(|b| b.ln_ratio)
+        .or_else(|| cache.as_ref().map(|c| c.ln_percent / 100.0))
+        .unwrap_or(0.0);
+
+    let dan_estimates: Vec<MapDetailsDanRate> = raw_dans
+        .iter()
+        .map(|d| {
+            let tiles: Vec<String> = serde_json::from_str(&d.tiles_json).unwrap_or_default();
+            let msd_entries = dan_engine::parse_msd_entries(&d.msd_json);
+            let resolved_style = dan_engine::resolve_display_style(
+                base_bm_style,
+                d.ln_ratio.max(base_ln_ratio),
+                Some(d),
+                false,
+            );
+            let style_mix = dan_engine::compute_style_mix(
+                Some(&d.msd_json),
+                cache_scores,
+                d.ln_ratio.max(base_ln_ratio),
+                4,
+            );
+            MapDetailsDanRate {
+                rate_pct: d.rate_pct,
+                family: d.family.clone(),
+                display_name: d.display_name.clone(),
+                raw_dan: d.raw_dan,
+                confidence: d.confidence,
+                rice_raw_dan: d.rice_raw_dan,
+                rice_display_name: d.rice_display_name.clone(),
+                ln_raw_dan: d.ln_raw_dan,
+                ln_display_name: d.ln_display_name.clone(),
+                is_hybrid: d.is_hybrid,
+                primary_tile: d.primary_tile.clone(),
+                tiles,
+                msd_entries,
+                ln_ratio: d.ln_ratio,
+                resolved_style,
+                style_mix,
+            }
+        })
+        .collect();
+
+    let mut rates_set = std::collections::BTreeSet::new();
+    for m in &rate_metrics {
+        rates_set.insert(m.rate_pct);
+    }
+    for d in &dan_estimates {
+        rates_set.insert(d.rate_pct);
+    }
+    if rates_set.is_empty() {
+        rates_set.insert(rate_pct.unwrap_or(100));
+    }
+    let available_rates: Vec<i32> = rates_set.into_iter().collect();
+    let req_rate = rate_pct.unwrap_or(100);
+    let selected_rate_pct = if available_rates.contains(&req_rate) {
+        req_rate
+    } else if available_rates.contains(&100) {
+        100
+    } else {
+        available_rates
+            .iter()
+            .copied()
+            .min_by_key(|r| (r - req_rate).abs())
+            .unwrap_or(100)
+    };
+
+    let selected_dan = raw_dans
+        .iter()
+        .find(|d| d.rate_pct == selected_rate_pct)
+        .or_else(|| raw_dans.iter().find(|d| d.rate_pct == 100));
+    let resolved_style = dan_engine::resolve_display_style(
+        base_bm_style,
+        base_ln_ratio,
+        selected_dan,
+        false,
+    );
+    let style_mix = dan_engine::compute_style_mix(
+        selected_dan.map(|d| d.msd_json.as_str()),
+        cache_scores,
+        base_ln_ratio,
+        4,
+    );
+
+    let set_id_for_diffs = bm_opt
+        .as_ref()
+        .map(|b| b.beatmapset_id)
+        .filter(|&id| id > 0)
+        .or_else(|| cache.as_ref().map(|c| c.beatmapset_id).filter(|&id| id > 0))
+        .unwrap_or(0);
+    let diffs = if set_id_for_diffs > 0 {
+        state
+            .db
+            .list_sibling_diffs_4k(set_id_for_diffs)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let beatmap = bm_opt.map(|b| {
+        let style_tags: Vec<String> = serde_json::from_str(&b.style_tags_json).unwrap_or_default();
+        MapDetailsBeatmapInfo {
+            beatmap_id: b.beatmap_id,
+            beatmapset_id: b.beatmapset_id,
+            ranked_status: b.ranked_status,
+            total_notes: b.total_notes,
+            ln_count: b.ln_count,
+            ln_ratio: b.ln_ratio,
+            drain_sec: b.drain_sec,
+            bpm_mode: b.bpm_mode,
+            bpm_max: b.bpm_max,
+            sv_change_count: b.sv_change_count,
+            sv_multiplier_std: b.sv_multiplier_std,
+            has_bpm_gimmick: b.has_bpm_gimmick,
+            is_stamina_trap: b.is_stamina_trap,
+            dominant_style: b.dominant_style,
+            style_tags,
+            in_lazer_library: b.in_lazer_library,
+        }
+    });
+
+    Ok(MapDetailsPayload {
+        beatmap_id,
+        selected_rate_pct,
+        available_rates,
+        resolved_style,
+        style_mix,
+        beatmap,
+        cache,
+        rate_metrics,
+        dan_estimates,
+        player_scores,
+        diffs,
+    })
+}
+
 #[tauri::command]
 async fn get_full_session_plan(state: State<'_, AppState>, length_mode: Option<String>, focus_skill: Option<String>, force_new: Option<bool>) -> Result<practice_plan::FullSessionPlan, String> {
     practice_plan::get_or_build_full_session(&state, length_mode, focus_skill, force_new.unwrap_or(false))
@@ -2068,6 +2364,8 @@ pub fn run() {
             get_rate_acc_by_beatmap,
             reroll_practice_map,
             get_full_session_plan,
+            get_style_mix_batch,
+            get_map_details,
             toggle_full_session_done,
             reroll_full_session_map,
             get_session_and_streak_stats,

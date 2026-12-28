@@ -1,6 +1,7 @@
 use crate::db::{DanEstimateRecord, Database};
 use dan_calc::{estimate, Family, Options, PlayedOd};
 use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -186,6 +187,154 @@ fn parse_msd_scores(msd_json: &str) -> Option<MsdScores> {
     if any { Some(m) } else { None }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StyleMixEntry {
+    pub key: String,
+    pub pct: f64,
+}
+
+fn canonical_msd_style_key(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "jumpstream" | "js" => Some("js"),
+        "handstream" | "hs" => Some("hs"),
+        "stream" => Some("stream"),
+        "stamina" => Some("stamina"),
+        "technical" | "tech" => Some("tech"),
+        "chordjack" | "cj" => Some("cj"),
+        "jackspeed" | "speedjack" | "sj" => Some("speedjack"),
+        "ln" => Some("ln"),
+        "speed" => Some("speed"),
+        _ => None,
+    }
+}
+
+pub fn parse_msd_entries(msd_json: &str) -> Vec<(String, f64)> {
+    let trimmed = msd_json.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Vec::new();
+    }
+    let Ok(pairs) = serde_json::from_str::<Vec<(String, f64)>>(trimmed) else {
+        return Vec::new();
+    };
+    pairs
+        .into_iter()
+        .filter(|(_, v)| v.is_finite() && *v > 0.0)
+        .collect()
+}
+
+pub fn normalize_style_mix_entries(
+    raw: Vec<(String, f64)>,
+    max_count: usize,
+    sharpen: bool,
+) -> Vec<StyleMixEntry> {
+    if max_count == 0 {
+        return Vec::new();
+    }
+    let mut cleaned: Vec<(String, f64)> = Vec::new();
+    for (k, v) in raw {
+        if !v.is_finite() || v <= 0.0 {
+            continue;
+        }
+        let Some(canon) = canonical_msd_style_key(&k) else {
+            continue;
+        };
+        if let Some(existing) = cleaned.iter_mut().find(|(ek, _)| ek == canon) {
+            if v > existing.1 {
+                existing.1 = v;
+            }
+        } else {
+            cleaned.push((canon.to_string(), v));
+        }
+    }
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    cleaned.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let min_val = cleaned.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min);
+    let max_val = cleaned.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
+
+    let mut weighted: Vec<(String, f64)> = cleaned
+        .into_iter()
+        .take(max_count)
+        .map(|(k, v)| {
+            let w = if sharpen && max_val > min_val + 0.05 {
+                let floor = (min_val * 0.72).max(0.0);
+                let delta = (v - floor).max(0.0);
+                delta * delta
+            } else {
+                v
+            };
+            (k, if w.is_finite() && w > 0.0 { w } else { 0.0 })
+        })
+        .collect();
+
+    let sum: f64 = weighted.iter().map(|(_, w)| *w).sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return Vec::new();
+    }
+
+    let raw_pcts: Vec<f64> = weighted.iter().map(|(_, w)| (w / sum) * 100.0).collect();
+    // Round to integer percentages keeping total == 100 when non-empty.
+    let mut rounded: Vec<f64> = raw_pcts.iter().map(|p| p.round()).collect();
+    let total_rounded: f64 = rounded.iter().sum();
+    let diff = 100.0 - total_rounded;
+    if diff.abs() >= 1.0 && !rounded.is_empty() {
+        rounded[0] = (rounded[0] + diff).max(0.0);
+    }
+
+    let mut out = Vec::with_capacity(weighted.len());
+    for ((k, _), pct) in weighted.drain(..).zip(rounded.drain(..)) {
+        if pct.is_finite() && pct > 0.0 {
+            out.push(StyleMixEntry { key: k, pct });
+        }
+    }
+    let _ = raw_pcts.len();
+    out
+}
+
+/// Computes a normalized multi-style breakdown from `dan_estimates_cache.msd_json`
+/// with fallback to `beatmap_analysis_cache` heuristic scores `(cj, sj, stream, tech, ln_pct)`.
+pub fn compute_style_mix(
+    msd_json: Option<&str>,
+    cache_scores: Option<(f64, f64, f64, f64, f64)>,
+    ln_ratio: f64,
+    max_count: usize,
+) -> Vec<StyleMixEntry> {
+    if let Some(mj) = msd_json {
+        let msd_pairs: Vec<(String, f64)> = parse_msd_entries(mj)
+            .into_iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("overall"))
+            .collect();
+        if msd_pairs.len() >= 2 {
+            let mix = normalize_style_mix_entries(msd_pairs, max_count, true);
+            if !mix.is_empty() {
+                return mix;
+            }
+        }
+    }
+    if let Some((cj, sj, stream, tech, ln_pct)) = cache_scores {
+        let mut raw = vec![
+            ("cj".to_string(), cj),
+            ("speedjack".to_string(), sj),
+            ("stream".to_string(), stream),
+            ("tech".to_string(), tech),
+        ];
+        let eff_ln = if ln_pct.is_finite() && ln_pct > 0.0 {
+            ln_pct
+        } else if ln_ratio.is_finite() && ln_ratio > 0.0 {
+            ln_ratio * 100.0
+        } else {
+            0.0
+        };
+        if eff_ln >= 12.0 {
+            raw.push(("ln".to_string(), eff_ln));
+        }
+        return normalize_style_mix_entries(raw, max_count, false);
+    }
+    Vec::new()
+}
+
 pub fn resolve_display_style(
     bm_style: &str,
     ln_ratio: f64,
@@ -275,6 +424,15 @@ pub fn resolve_display_style(
         }
     }
 
+    if tile == "stamina" || (raw_bm == "stamina" && tile.is_empty()) {
+        if let Some(m) = msd {
+            return m.top_non_jack().to_string();
+        }
+        if !raw_bm.is_empty() && raw_bm != "stamina" {
+            return raw_bm;
+        }
+    }
+
     if !tile.is_empty() {
         tile
     } else {
@@ -324,6 +482,9 @@ pub fn resolve_practice_style_override(
     }
     if raw_bm != "cj" && raw_bm != "hs" && m.is_clear_hs() {
         return Some("hs");
+    }
+    if tile == "stamina" || raw_bm == "stamina" {
+        return Some(m.top_non_jack());
     }
     None
 }
@@ -412,5 +573,49 @@ mod tests {
         );
         assert_eq!(resolve_practice_style_override("speed", 3.1, Some(&xmas_js_hs)), Some("hs"));
         assert_eq!(resolve_display_style("speed", 0.03, Some(&xmas_js_hs), false), "hs");
+    }
+
+    #[test]
+    fn stamina_does_not_override_jumpstream_in_display_or_practice() {
+        let jof_vol1 = mk_dan(
+            "stamina",
+            "rice",
+            r#"[["Stream",18.2],["Jumpstream",23.5],["Handstream",17.0],["JackSpeed",12.1],["Chordjack",14.0],["Technical",16.5]]"#,
+        );
+        assert_eq!(resolve_display_style("stamina", 0.02, Some(&jof_vol1), false), "js");
+        assert_eq!(resolve_display_style("js", 0.02, Some(&jof_vol1), false), "js");
+        assert_eq!(resolve_practice_style_override("stamina", 2.0, Some(&jof_vol1)), Some("js"));
+        assert_eq!(resolve_display_style("js", 0.02, Some(&mk_dan("stamina", "rice", "[]")), false), "js");
+    }
+
+    #[test]
+    fn normalizes_style_mix_top3_and_handles_zeros() {
+        let empty = normalize_style_mix_entries(
+            vec![
+                ("Jumpstream".to_string(), 0.0),
+                ("Stream".to_string(), f64::NAN),
+                ("Tech".to_string(), -5.0),
+            ],
+            3,
+            true,
+        );
+        assert!(empty.is_empty());
+
+        let msd = r#"[["Overall",20.9],["Jumpstream",22.4],["Stamina",20.5],["Technical",18.2],["Handstream",15.1],["Chordjack",12.0]]"#;
+        let mix = compute_style_mix(Some(msd), None, 0.02, 3);
+        assert_eq!(mix.len(), 3);
+        assert_eq!(mix[0].key, "js");
+        assert_eq!(mix[1].key, "stamina");
+        assert_eq!(mix[2].key, "tech");
+        let sum: f64 = mix.iter().map(|e| e.pct).sum();
+        assert!((sum - 100.0).abs() < 0.01, "expected sum=100, got {sum}");
+        assert!(mix.iter().all(|e| e.pct.is_finite() && e.pct > 0.0));
+
+        // Fallback to beatmap_analysis_cache scores when MSD is missing
+        let fb = compute_style_mix(None, Some((10.0, 5.0, 50.0, 30.0, 20.0)), 0.2, 3);
+        assert_eq!(fb.len(), 3);
+        assert_eq!(fb[0].key, "stream");
+        let fb_sum: f64 = fb.iter().map(|e| e.pct).sum();
+        assert!((fb_sum - 100.0).abs() < 0.01);
     }
 }

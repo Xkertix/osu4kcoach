@@ -55,6 +55,9 @@ import {
 } from "./types";
 import { AudioProvider, MiniAudioPreview } from "./components/AudioContext";
 import { BeforeAfterModal, ProgressTab, SimilarMapsModal, WeeklyNewTab } from "./components/InsightsTabs";
+import { MapDetailsModal } from "./components/MapDetailsModal";
+import { StyleMixBar } from "./components/StyleMixBar";
+import { MapDetailsPayload, MapDetailsTarget, shouldIgnoreCardClick } from "./utils/styleMix";
 import { useReplayDiagnosticsBackground } from "./components/ReplayDiagnosticsPanel";
 import { PracticePlanTab } from "./components/PracticePlanTab";
 import { Onboarding } from "./components/Onboarding";
@@ -358,6 +361,7 @@ function InnerApp() {
   const prevTabsUnlockedRef = useRef<boolean | null>(null);
   const [similarTargetId, setSimilarTargetId] = useState<number | null>(null);
   const [compareTargetId, setCompareTargetId] = useState<number | null>(null);
+  const [detailsTarget, setDetailsTarget] = useState<MapDetailsTarget | null>(null);
   const [playedBeatmapIds, setPlayedBeatmapIds] = useState<Set<number>>(() => new Set());
   const [bestAccByBeatmap, setBestAccByBeatmap] = useState<Record<string, number>>({});
   const [rateAccByBeatmap, setRateAccByBeatmap] = useState<Record<string, RateAccEntry[]>>({});
@@ -2571,7 +2575,8 @@ function InnerApp() {
                         return (
                         <div
                           key={`${item.stage}-${item.beatmap_id}`}
-                          className={`map-card ${cardDone ? "done" : ""} ${stageLocked ? "locked" : ""}`}
+                          className={`map-card is-clickable ${cardDone ? "done" : ""} ${stageLocked ? "locked" : ""}`}
+                          onClick={(e) => { if (shouldIgnoreCardClick(e)) return; setDetailsTarget({ beatmapId: item.beatmap_id, ratePct: item.rate_pct, title: item.meta?.title }); }}
                         >
                           {item.beatmapset_id > 0 && (
                             <div className="card-bg">
@@ -2603,7 +2608,9 @@ function InnerApp() {
                               </div>
                             </div>
                             <div>
-                              <div className="card-title">{item.meta?.title || `Beatmap #${item.beatmap_id}`}</div>
+                              <div className="card-title">
+                                {item.meta?.title || `Beatmap #${item.beatmap_id}`}
+                              </div>
                               <div className="card-subtitle">
                                 {item.meta?.artist || t("localLibraryFallback")} · [{item.meta?.version || "4K"}]
                               </div>
@@ -2617,6 +2624,7 @@ function InnerApp() {
                               <span className="stat-dot">•</span>
                               <span className="style-badge" data-style={normStyleKey(item.dominant_style)}>{item.dominant_style.toUpperCase()}</span>
                             </div>
+                            <StyleMixBar beatmapId={item.beatmap_id} fallbackStyle={item.dominant_style} />
                             <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
                             {cardDone && achievedAcc !== undefined ? (
                               <div style={{ fontSize: 12, color: "var(--success)" }}>
@@ -2847,7 +2855,11 @@ function InnerApp() {
           ) : (
             <div className="cards-grid">
               {displayedDiscoverItems.map((row) => (
-                <div key={row.beatmap.beatmap_id} className="map-card">
+                <div
+                  key={row.beatmap.beatmap_id}
+                  className="map-card is-clickable"
+                  onClick={(e) => { if (shouldIgnoreCardClick(e)) return; setDetailsTarget({ beatmapId: row.beatmap.beatmap_id, ratePct: row.metrics.rate_pct ?? 100, title: row.meta?.title }); }}
+                >
                   {row.beatmap.beatmapset_id > 0 && (
                     <div className="card-bg">
                       <img
@@ -2863,7 +2875,6 @@ function InnerApp() {
                       <div className="badge-row">
                         <span className="badge">{statusLabel(row.beatmap.ranked_status)}</span>
                         {playedIdsLoaded && playedBeatmapIds.has(row.beatmap.beatmap_id) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}</span> : (row.beatmap.in_lazer_library || sessionOpenedIds.has(row.beatmap.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
-                        {row.beatmap.is_stamina_trap && <span className="badge push">Stamina</span>}
                         <span className="badge ln">LN {Math.round(row.beatmap.ln_ratio * 100)}%</span>
                         {(row.peer_count ?? 0) >= 2 && (
                           <span className="badge peers" title={t("peerBadgeTitle")}>
@@ -2909,7 +2920,9 @@ function InnerApp() {
                       </div>
                     </div>
                     <div>
-                      <div className="card-title">{row.meta?.title || `Beatmap #${row.beatmap.beatmap_id}`}</div>
+                      <div className="card-title">
+                        {row.meta?.title || `Beatmap #${row.beatmap.beatmap_id}`}
+                      </div>
                       <div className="card-subtitle">
                         {row.meta?.artist || t("unknownArtist")} · [{row.meta?.version || "4K"}]
                       </div>
@@ -2926,6 +2939,11 @@ function InnerApp() {
                         {row.beatmap.is_stamina_trap && row.beatmap.dominant_style.toLowerCase() !== "stamina" ? " \u2022 Stamina" : ""}
                       </span>
                     </div>
+                    <StyleMixBar
+                      beatmapId={row.beatmap.beatmap_id}
+                      fallbackStyle={row.beatmap.dominant_style}
+                      isStaminaTrap={row.beatmap.is_stamina_trap}
+                    />
                     <MiniWave profile={row.meta?.density_profile} title={t("densityWaveTooltip")} />
                     <MiniAudioPreview beatmapsetId={row.beatmap.beatmapset_id} />
                     <div style={{ display: "flex", gap: 6, marginTop: "auto", paddingTop: 2 }}>
@@ -3413,7 +3431,11 @@ function InnerApp() {
             ) : (
               <div className="cards-grid">
                 {sortedPpFarmItems.map((item: PpFarmItem) => (
-                  <div key={`${item.beatmap_id}-${item.rate_pct}`} className="map-card">
+                  <div
+                    key={`${item.beatmap_id}-${item.rate_pct}`}
+                    className="map-card is-clickable"
+                    onClick={(e) => { if (shouldIgnoreCardClick(e)) return; setDetailsTarget({ beatmapId: item.beatmap_id, ratePct: item.rate_pct, title: item.meta?.title }); }}
+                  >
                     {item.beatmapset_id > 0 && (
                       <div className="card-bg">
                         <img
@@ -3483,7 +3505,9 @@ function InnerApp() {
                         </div>
                       </div>
                       <div>
-                        <div className="card-title">{item.meta?.title || `Beatmap #${item.beatmap_id}`}</div>
+                        <div className="card-title">
+                          {item.meta?.title || `Beatmap #${item.beatmap_id}`}
+                        </div>
                         <div className="card-subtitle">
                           {item.meta?.artist || "Ranked PP"} · [{item.meta?.version || "4K"}]
                         </div>
@@ -3502,6 +3526,11 @@ function InnerApp() {
                           <span className="badge push">Stamina</span>
                         )}
                       </div>
+                      <StyleMixBar
+                        beatmapId={item.beatmap_id}
+                        fallbackStyle={item.dominant_style}
+                        isStaminaTrap={item.is_stamina_trap}
+                      />
                       <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
                       <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
                       <div style={{ display: "flex", gap: 6, marginTop: "auto", paddingTop: 2 }}>
@@ -3539,7 +3568,11 @@ function InnerApp() {
           ) : (
             <div className="cards-grid">
               {pushVisibleItems.map((item) => (
-                <div key={`${item.beatmap_id}-${item.rate_pct}`} className="map-card">
+                <div
+                  key={`${item.beatmap_id}-${item.rate_pct}`}
+                  className="map-card is-clickable"
+                  onClick={(e) => { if (shouldIgnoreCardClick(e)) return; setDetailsTarget({ beatmapId: item.beatmap_id, ratePct: item.rate_pct, title: item.meta?.title }); }}
+                >
                   {item.beatmapset_id > 0 && (
                     <div className="card-bg">
                       <img
@@ -3613,7 +3646,9 @@ function InnerApp() {
                       </div>
                     </div>
                     <div>
-                      <div className="card-title">{item.meta?.title || `Beatmap #${item.beatmap_id}`}</div>
+                      <div className="card-title">
+                        {item.meta?.title || `Beatmap #${item.beatmap_id}`}
+                      </div>
                       <div className="card-subtitle">
                         {item.meta?.artist || "Practice"} · [{item.meta?.version || "4K"}]
                       </div>
@@ -3632,6 +3667,11 @@ function InnerApp() {
                         <span className="badge push">Stamina</span>
                       )}
                     </div>
+                    <StyleMixBar
+                      beatmapId={item.beatmap_id}
+                      fallbackStyle={item.dominant_style}
+                      isStaminaTrap={item.is_stamina_trap}
+                    />
                     <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
                     <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
                     <div style={{ display: "flex", gap: 6, marginTop: "auto", paddingTop: 2 }}>
@@ -3847,7 +3887,11 @@ function InnerApp() {
           ) : (
             <div className="cards-grid">
               {danResult.items.map((item: DanBrowserItem) => (
-                <div key={`${item.beatmap_id}-${item.rate_pct}`} className="map-card">
+                <div
+                  key={`${item.beatmap_id}-${item.rate_pct}`}
+                  className="map-card is-clickable"
+                  onClick={(e) => { if (shouldIgnoreCardClick(e)) return; setDetailsTarget({ beatmapId: item.beatmap_id, ratePct: item.rate_pct, title: item.meta?.title }); }}
+                >
                   {item.beatmapset_id > 0 && (
                     <div className="card-bg">
                       <img
@@ -3913,7 +3957,9 @@ function InnerApp() {
                       </div>
                     </div>
                     <div>
-                      <div className="card-title">{item.meta?.title || `Beatmap #${item.beatmap_id}`}</div>
+                      <div className="card-title">
+                        {item.meta?.title || `Beatmap #${item.beatmap_id}`}
+                      </div>
                       <div className="card-subtitle">
                         {item.meta?.artist || t("unknownArtist")} · [{item.meta?.version || "4K"}]
                       </div>
@@ -3933,6 +3979,7 @@ function InnerApp() {
                         {(item.all_tiles.length > 0 ? item.all_tiles.map((tl) => (tl.toLowerCase() === "jack" ? item.primary_tile : tl)) : [item.primary_tile]).filter((v, i, a) => v && a.indexOf(v) === i).map((v) => { const k = v.toLowerCase(); if (k === "lnhybrid") return "LN Hybrid"; if (k === "lnwalls") return "LN Walls"; if (k === "lntechnical" || k === "lntech") return "LN Tech"; if (k === "lnspeed") return "LN Speed"; if (k === "lnrelease") return "LN Release"; if (k === "lninverse" || k === "lninv") return "LN Inverse"; if (k === "lndensity") return "LN Density"; if (k === "lnpattern") return "LN Pattern"; return k.startsWith("ln") && k.length > 2 ? `LN ${v.slice(2).toUpperCase()}` : v.toUpperCase(); }).join(" \u2022 ")}
                       </span>
                     </div>
+                    <StyleMixBar beatmapId={item.beatmap_id} fallbackStyle={item.primary_tile} />
                     <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
                     <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
                     <div style={{ display: "flex", gap: 6, marginTop: "auto", paddingTop: 2 }}>
@@ -3973,6 +4020,7 @@ function InnerApp() {
           openedIds={sessionOpenedIds}
           onOpenBeatmap={(id, title) => void handleOpenBeatmap(id, title)}
           onOpenSimilar={(id) => setSimilarTargetId(id)}
+          onOpenDetails={(id, ratePct, title) => setDetailsTarget({ beatmapId: id, ratePct, title })}
           onToggleQueueById={(_id, seed) => {
             if (!seed) {
               pushToast(t("toastQueueError"), "error");
@@ -4009,6 +4057,7 @@ function InnerApp() {
           liveSyncVersion={liveSyncVersion}
           onOpenBeatmap={(id, title) => void handleOpenBeatmap(id, title)}
           onOpenSimilar={(id) => setSimilarTargetId(id)}
+          onOpenDetails={(id, ratePct, title) => setDetailsTarget({ beatmapId: id, ratePct, title })}
           onToggleQueueById={(_id, seed) => {
             if (!seed) {
               pushToast(t("toastQueueError"), "error");
@@ -4028,6 +4077,7 @@ function InnerApp() {
           liveSyncVersion={liveSyncVersion}
           onOpenedMap={activateFastPoll}
           onOpenSettings={() => setSettingsOpen(true)}
+          onOpenDetails={(id, ratePct, title) => setDetailsTarget({ beatmapId: id, ratePct, title })}
           onNotify={pushToast}
         />
       )}
@@ -4178,7 +4228,11 @@ function InnerApp() {
                       const item = g.items.find((x) => x.beatmap_id === pickedId) ?? g.items[0];
                       const inQ = queueIds.has(item.beatmap_id);
                       return (
-                        <div key={g.key} className="map-card">
+                        <div
+                          key={g.key}
+                          className="map-card is-clickable"
+                          onClick={(e) => { if (shouldIgnoreCardClick(e)) return; setDetailsTarget({ beatmapId: item.beatmap_id, ratePct: 100, title: item.title }); }}
+                        >
                           {item.beatmapset_id > 0 && (
                             <div className="card-bg">
                               <img
@@ -4244,14 +4298,18 @@ function InnerApp() {
                               </button>
                             </div>
                             <div>
-                              <div className="card-title">{item.title}</div>
+                              <div className="card-title">
+                                {item.title}
+                              </div>
                               <div className="card-subtitle">
                                 {g.items.length > 1 ? item.artist : `${item.artist} \u00b7 [${item.version}]`}
                               </div>
                               {g.items.length > 1 && (
                                 <select
                                   value={item.beatmap_id}
+                                  onClick={(e) => e.stopPropagation()}
                                   onChange={(e) => {
+                                    e.stopPropagation();
                                     const nextId = Number(e.target.value);
                                     setSelectedSearchDiff((prev) => ({ ...prev, [g.key]: nextId }));
                                   }}
@@ -4285,14 +4343,15 @@ function InnerApp() {
                               <span className="stat-dot">•</span>
                               <span className="style-badge" data-style={normStyleKey(item.style)}>{item.style.toUpperCase()}</span>
                             </div>
+                            <StyleMixBar beatmapId={item.beatmap_id} fallbackStyle={item.style} />
                             <MiniWave profile={item.density_profile} title={t("densityWaveTooltip")} />
+                            <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
                             <div className="card-actions" style={{ display: "flex", gap: 8, marginTop: "auto" }}>
-                              <MiniAudioPreview beatmapsetId={item.beatmapset_id} compact />
                               <button
                                 type="button"
                                 className="btn-primary"
                                 disabled={Boolean(openingMapIds[item.beatmap_id])}
-                                onClick={() => void handleOpenBeatmap(item.beatmap_id, item.title)}
+                                onClick={(e) => { e.stopPropagation(); void handleOpenBeatmap(item.beatmap_id, item.title); }}
                               >
                                 {openingMapIds[item.beatmap_id] ? (
                                   <Loader2 size={15} style={{ animation: "spin 1s linear infinite" }} />
@@ -4336,6 +4395,7 @@ function InnerApp() {
                     isPassed={playedIdsLoaded && hasPassedAtRate(card.beatmap_id, card.recommended_rate ? Math.round(card.recommended_rate * 100) : 100)}
                     bestAcc={bestAccAtRate(card.beatmap_id, card.recommended_rate ? Math.round(card.recommended_rate * 100) : 100)}
                     onOpenSimilar={(c) => setSimilarTargetId(c.beatmap_id)}
+                    onOpenDetails={(id, ratePct, title) => setDetailsTarget({ beatmapId: id, ratePct, title })}
                     isOpening={Boolean(openingMapIds[card.beatmap_id])}
                     onOpenInOsu={(c) => void handleOpenBeatmap(c.beatmap_id, c.title)}
                     onToggleQueue={handleToggleQueue}
@@ -4512,6 +4572,58 @@ function InnerApp() {
             void handleToggleQueue(buildQueueCard(seed));
           }}
           onClose={() => setSimilarTargetId(null)}
+        />
+      )}
+
+      {detailsTarget !== null && (
+        <MapDetailsModal
+          target={detailsTarget}
+          lang={lang}
+          isOpening={Boolean(openingMapIds[detailsTarget.beatmapId])}
+          openingMapIds={openingMapIds}
+          inQueue={queueIds.has(detailsTarget.beatmapId)}
+          queueIds={queueIds}
+          onOpenBeatmap={(id, title) => void handleOpenBeatmap(id, title)}
+          onOpenSimilar={(id) => {
+            setDetailsTarget(null);
+            setSimilarTargetId(id);
+          }}
+          onToggleQueue={(payload: MapDetailsPayload) => {
+            const bm = payload.beatmap;
+            const cache = payload.cache;
+            const m = payload.rate_metrics.find((x) => x.rate_pct === payload.selected_rate_pct) ?? payload.rate_metrics[0];
+            void handleToggleQueue(
+              buildQueueCard({
+                beatmap_id: payload.beatmap_id,
+                beatmapset_id: bm?.beatmapset_id || cache?.beatmapset_id || 0,
+                status: bm?.ranked_status || cache?.status || "",
+                sr: m?.rosu_sr ?? cache?.star_rating ?? 0,
+                bpm: bm?.bpm_mode ?? cache?.bpm ?? 120,
+                drain_sec: bm?.drain_sec ?? cache?.hit_length ?? cache?.total_length ?? 0,
+                ln_ratio: bm?.ln_ratio ?? (cache ? cache.ln_percent / 100 : 0),
+                style: payload.resolved_style,
+                rate_pct: payload.selected_rate_pct,
+                in_lazer_library: bm?.in_lazer_library ?? false,
+                direct: cache
+                  ? {
+                      title: cache.title,
+                      artist: cache.artist,
+                      version: cache.version,
+                      creator: cache.creator,
+                      genre_name: "",
+                      language_name: "",
+                      tags: "",
+                      favourite_count: cache.favourite_count,
+                      play_count: cache.play_count,
+                      chordjack_score: cache.chordjack_score,
+                      speedjack_score: cache.speedjack_score,
+                      density_profile: cache.density_profile,
+                    }
+                  : undefined,
+              })
+            );
+          }}
+          onClose={() => setDetailsTarget(null)}
         />
       )}
 

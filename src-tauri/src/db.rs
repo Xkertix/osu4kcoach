@@ -285,6 +285,39 @@ pub struct DanEstimateRecord {
     pub ln_ratio: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MapDetailsCacheInfo {
+    pub beatmapset_id: i64,
+    pub title: String,
+    pub artist: String,
+    pub version: String,
+    pub creator: String,
+    pub status: String,
+    pub star_rating: f64,
+    pub bpm: f64,
+    pub total_length: i64,
+    pub hit_length: i64,
+    pub play_count: i64,
+    pub favourite_count: i64,
+    pub avg_nps: f64,
+    pub peak_nps: f64,
+    pub ln_percent: f64,
+    pub chordjack_score: f64,
+    pub speedjack_score: f64,
+    pub stream_score: f64,
+    pub tech_score: f64,
+    pub style_label: String,
+    pub density_profile: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiblingDiffSummary {
+    pub beatmap_id: i64,
+    pub version: String,
+    pub star_rating: f64,
+    pub in_lazer_library: bool,
+}
+
 pub struct Database {
     pub conn: Mutex<Connection>,
 }
@@ -2858,11 +2891,18 @@ impl Database {
     }
 
     pub fn get_best_acc_at_or_above_100(&self) -> SqlResult<std::collections::HashMap<i64, f64>> {
+        self.get_best_acc_at_or_above_100_since(0)
+    }
+
+    pub fn get_best_acc_at_or_above_100_since(
+        &self,
+        since_ts: i64,
+    ) -> SqlResult<std::collections::HashMap<i64, f64>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT beatmap_id, MAX(acc_305) FROM player_scores WHERE passed = 1 AND rate_pct >= 100 GROUP BY beatmap_id",
+            "SELECT beatmap_id, MAX(acc_305) FROM player_scores WHERE passed = 1 AND rate_pct >= 100 AND played_at >= ?1 GROUP BY beatmap_id",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?;
+        let rows = stmt.query_map(params![since_ts], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?;
         let mut map = std::collections::HashMap::new();
         for (bmid, acc) in rows.flatten() {
             map.insert(bmid, acc);
@@ -2871,11 +2911,18 @@ impl Database {
     }
 
     pub fn get_passed_scores_rate_acc(&self) -> SqlResult<Vec<(i64, i32, f64)>> {
+        self.get_passed_scores_rate_acc_since(0)
+    }
+
+    pub fn get_passed_scores_rate_acc_since(
+        &self,
+        since_ts: i64,
+    ) -> SqlResult<Vec<(i64, i32, f64)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT beatmap_id, rate_pct, MAX(acc_305) FROM player_scores WHERE passed = 1 GROUP BY beatmap_id, rate_pct",
+            "SELECT beatmap_id, rate_pct, MAX(acc_305) FROM player_scores WHERE passed = 1 AND played_at >= ?1 GROUP BY beatmap_id, rate_pct",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map(params![since_ts], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?, r.get::<_, f64>(2)?))
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
@@ -3292,6 +3339,256 @@ impl Database {
                 tiles_json: r.get(12)?,
                 msd_json: r.get(13)?,
                 ln_ratio: r.get(14)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn list_dan_estimates_for_beatmap(&self, beatmap_id: i64) -> SqlResult<Vec<DanEstimateRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT beatmap_id, rate_pct, family, display_name, raw_dan, confidence,
+                    rice_raw_dan, rice_display_name, ln_raw_dan, ln_display_name,
+                    is_hybrid, primary_tile, tiles_json, msd_json, ln_ratio
+             FROM dan_estimates_cache WHERE beatmap_id = ?1 ORDER BY rate_pct ASC",
+        )?;
+        let rows = stmt.query_map(params![beatmap_id], |r| {
+            Ok(DanEstimateRecord {
+                beatmap_id: r.get(0)?,
+                rate_pct: r.get(1)?,
+                family: r.get(2)?,
+                display_name: r.get(3)?,
+                raw_dan: r.get(4)?,
+                confidence: r.get(5)?,
+                rice_raw_dan: r.get(6)?,
+                rice_display_name: r.get(7)?,
+                ln_raw_dan: r.get(8)?,
+                ln_display_name: r.get(9)?,
+                is_hybrid: r.get::<_, i64>(10)? != 0,
+                primary_tile: r.get(11)?,
+                tiles_json: r.get(12)?,
+                msd_json: r.get(13)?,
+                ln_ratio: r.get(14)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn list_rate_metrics_for_beatmap(
+        &self,
+        beatmap_id: i64,
+    ) -> SqlResult<Vec<BeatmapRateMetricsRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT beatmap_id, rate_pct, is_ranked_rate, rosu_sr,
+                    rosu_pp_92, rosu_pp_94, rosu_pp_95, rosu_pp_96, rosu_pp_97, rosu_pp_98, rosu_pp_99,
+                    is_vibro_at_rate, max_combo, n_objects, n_hold_notes, is_convert
+             FROM beatmap_metrics_by_rate WHERE beatmap_id = ?1 ORDER BY rate_pct ASC",
+        )?;
+        let rows = stmt.query_map(params![beatmap_id], |row| {
+            Ok(BeatmapRateMetricsRecord {
+                beatmap_id: row.get(0)?,
+                rate_pct: row.get(1)?,
+                is_ranked_rate: row.get::<_, i32>(2)? != 0,
+                rosu_sr: row.get(3)?,
+                rosu_pp_92: row.get(4)?,
+                rosu_pp_94: row.get(5)?,
+                rosu_pp_95: row.get(6)?,
+                rosu_pp_96: row.get(7)?,
+                rosu_pp_97: row.get(8)?,
+                rosu_pp_98: row.get(9)?,
+                rosu_pp_99: row.get(10)?,
+                is_vibro_at_rate: row.get::<_, i32>(11)? != 0,
+                max_combo: row.get(12)?,
+                n_objects: row.get(13)?,
+                n_hold_notes: row.get(14)?,
+                is_convert: row.get::<_, i32>(15)? != 0,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn list_player_scores_for_beatmap(&self, beatmap_id: i64) -> SqlResult<Vec<PlayerScoreRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT score_id, beatmap_id, is_lazer, passed, mods_json, rate_pct,
+                    n320, n300, n200, n100, n50, n_miss, acc_305, acc_320,
+                    pp_official, played_at, is_top100
+             FROM player_scores WHERE beatmap_id = ?1 ORDER BY played_at DESC",
+        )?;
+        let rows = stmt.query_map(params![beatmap_id], |row| {
+            Ok(PlayerScoreRecord {
+                score_id: row.get(0)?,
+                beatmap_id: row.get(1)?,
+                is_lazer: row.get::<_, i32>(2)? != 0,
+                passed: row.get::<_, i32>(3)? != 0,
+                mods_json: row.get(4)?,
+                rate_pct: row.get(5)?,
+                n320: row.get(6)?,
+                n300: row.get(7)?,
+                n200: row.get(8)?,
+                n100: row.get(9)?,
+                n50: row.get(10)?,
+                n_miss: row.get(11)?,
+                acc_305: row.get(12)?,
+                acc_320: row.get(13)?,
+                pp_official: row.get(14)?,
+                played_at: row.get(15)?,
+                is_top100: row.get::<_, i32>(16)? != 0,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn get_beatmap_analysis_for_details(
+        &self,
+        beatmap_id: i64,
+    ) -> SqlResult<Option<MapDetailsCacheInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let res = conn.query_row(
+            "SELECT beatmapset_id, title, artist, version, creator, status, star_rating, bpm,
+                    total_length, hit_length, play_count, favourite_count, avg_nps, peak_nps,
+                    ln_percent, chordjack_score, speedjack_score, stream_score, tech_score,
+                    style_label, density_profile
+             FROM beatmap_analysis_cache WHERE beatmap_id = ?1",
+            params![beatmap_id],
+            |r| {
+                let dp_json: String = r.get(20)?;
+                let density_profile: Vec<f64> = serde_json::from_str(&dp_json).unwrap_or_default();
+                Ok(MapDetailsCacheInfo {
+                    beatmapset_id: r.get(0)?,
+                    title: r.get(1)?,
+                    artist: r.get(2)?,
+                    version: r.get(3)?,
+                    creator: r.get(4)?,
+                    status: r.get(5)?,
+                    star_rating: r.get(6)?,
+                    bpm: r.get(7)?,
+                    total_length: r.get(8)?,
+                    hit_length: r.get(9)?,
+                    play_count: r.get(10)?,
+                    favourite_count: r.get(11)?,
+                    avg_nps: r.get(12)?,
+                    peak_nps: r.get(13)?,
+                    ln_percent: r.get(14)?,
+                    chordjack_score: r.get(15)?,
+                    speedjack_score: r.get(16)?,
+                    stream_score: r.get(17)?,
+                    tech_score: r.get(18)?,
+                    style_label: r.get(19)?,
+                    density_profile,
+                })
+            },
+        );
+        match res {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn get_style_mix_inputs_batch(
+        &self,
+        beatmap_ids: &[i64],
+    ) -> SqlResult<
+        std::collections::HashMap<
+            i64,
+            (
+                Option<String>,
+                Option<(f64, f64, f64, f64, f64)>,
+                f64,
+            ),
+        >,
+    > {
+        let mut out = std::collections::HashMap::new();
+        if beatmap_ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn.lock().unwrap();
+        let placeholders: String = beatmap_ids
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let params_vec: Vec<rusqlite::types::Value> = beatmap_ids
+            .iter()
+            .map(|&id| rusqlite::types::Value::Integer(id))
+            .collect();
+
+        let sql_dan = format!(
+            "SELECT beatmap_id, msd_json, ln_ratio FROM dan_estimates_cache WHERE rate_pct = 100 AND beatmap_id IN ({placeholders})"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql_dan) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
+            }) {
+                for (id, mj, lnr) in rows.flatten() {
+                    let entry = out.entry(id).or_insert((None, None, 0.0));
+                    if !mj.trim().is_empty() && mj.trim() != "[]" {
+                        entry.0 = Some(mj);
+                    }
+                    if lnr.is_finite() && lnr > entry.2 {
+                        entry.2 = lnr;
+                    }
+                }
+            }
+        }
+
+        let sql_cache = format!(
+            "SELECT beatmap_id, chordjack_score, speedjack_score, stream_score, tech_score, ln_percent
+             FROM beatmap_analysis_cache WHERE beatmap_id IN ({placeholders})"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql_cache) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, f64>(4)?,
+                    r.get::<_, f64>(5)?,
+                ))
+            }) {
+                for (id, cj, sj, st, te, lnp) in rows.flatten() {
+                    let entry = out.entry(id).or_insert((None, None, 0.0));
+                    entry.1 = Some((cj, sj, st, te, lnp));
+                    if entry.2 <= 0.0 && lnp.is_finite() && lnp > 0.0 {
+                        entry.2 = lnp / 100.0;
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub fn list_sibling_diffs_4k(&self, beatmapset_id: i64) -> SqlResult<Vec<SiblingDiffSummary>> {
+        if beatmapset_id <= 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT b.beatmap_id,
+                    COALESCE(NULLIF(TRIM(c.version), ''), '4K') AS version,
+                    COALESCE(NULLIF(m.rosu_sr, 0), c.star_rating, 0.0) AS star_rating,
+                    b.in_lazer_library
+             FROM beatmaps b
+             LEFT JOIN beatmap_analysis_cache c ON c.beatmap_id = b.beatmap_id
+             LEFT JOIN beatmap_metrics_by_rate m ON m.beatmap_id = b.beatmap_id AND m.rate_pct = 100
+             WHERE b.beatmapset_id = ?1 AND b.key_count = 4
+             ORDER BY star_rating ASC, b.beatmap_id ASC",
+        )?;
+        let rows = stmt.query_map(params![beatmapset_id], |r| {
+            Ok(SiblingDiffSummary {
+                beatmap_id: r.get(0)?,
+                version: r.get(1)?,
+                star_rating: r.get(2)?,
+                in_lazer_library: r.get::<_, i64>(3)? != 0,
             })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())

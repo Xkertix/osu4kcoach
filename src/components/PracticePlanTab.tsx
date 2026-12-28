@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Activity, AlertTriangle, Bookmark, Check, ExternalLink, Flame, Loader2, RefreshCw, Sparkles, TrendingUp } from "lucide-react";
 import { MiniAudioPreview } from "./AudioContext";
+import { StyleMixBar } from "./StyleMixBar";
+import { shouldIgnoreCardClick } from "../utils/styleMix";
 
 interface SkillDiagnosis { skill: string; label: string; comfort_sr: number; comfort_dan: number; dan_label: string; avg_acc: number; total_plays: number; recent_30_plays: number; priority_score: number; reason: string; }
 interface FullSessionItem { block: string; beatmap_id: number; beatmapset_id: number; role: string; target_acc: number; target_rate_pct: number; skill: string; dan_label?: string | null; status: string; rosu_sr: number; bpm: number; ln_percent: number; total_length: number; in_lazer_library: boolean; played: boolean; manual_done: boolean; meta: { title: string; artist: string; version: string; creator: string; density_profile: number[]; }; }
@@ -64,8 +66,9 @@ export const PracticePlanTab: React.FC<{
   playedBeatmapIds?: Set<number>; bestAccByBeatmap?: Record<string, number>;
   rateAccByBeatmap?: Record<string, RateAccEntry[]>; playedIdsLoaded: boolean; liveSyncVersion?: number;
   onOpenBeatmap: (id: number, title?: string) => void; onOpenSimilar: (id: number) => void;
+  onOpenDetails?: (id: number, ratePct?: number, title?: string) => void;
   onToggleQueueById: (id: number, seed?: { beatmap_id: number; beatmapset_id: number; status: string; sr: number; bpm: number; drain_sec: number; ln_ratio: number; style: string; rate_pct?: number; in_lazer_library?: boolean; peer_count?: number; direct: { title: string; artist: string; version: string; creator: string; genre_name: string; language_name: string; tags: string; favourite_count: number; play_count: number; chordjack_score: number; speedjack_score: number; density_profile: number[]; }; }) => void; onNotify: (m: string, t?: "info" | "success" | "error") => void;
-}> = ({ lang, openingMapIds, queueIds, rateAccByBeatmap = {}, playedIdsLoaded, liveSyncVersion = 0, onOpenBeatmap, onOpenSimilar, onToggleQueueById, onNotify }) => {
+}> = ({ lang, openingMapIds, queueIds, rateAccByBeatmap = {}, liveSyncVersion = 0, onOpenBeatmap, onOpenSimilar, onOpenDetails, onToggleQueueById, onNotify }) => {
   const [focus, setFocus] = useState<string>("auto");
   const [lengthMode, setLengthMode] = useState<"short" | "normal" | "long">("normal");
   const [fullSession, setFullSession] = useState<FullSessionPlan | null>(null);
@@ -119,7 +122,7 @@ export const PracticePlanTab: React.FC<{
     role === "push" ? { text: "PUSH", bg: "rgba(248,113,113,0.20)", col: "#fca5a5" }
     : role === "finisher" ? { text: "FINISHER", bg: "rgba(74,222,128,0.18)", col: "#86efac" }
     : { text: lang === "en" ? "FOCUS" : "TRENING", bg: "rgba(244,114,182,0.22)", col: "#f9a8d4" };
-  const isSDone = (m: FullSessionItem) => m.manual_done || (playedIdsLoaded ? (bestAt(m.beatmap_id, m.target_rate_pct) ?? -1) >= m.target_acc : m.played);
+  const isSDone = (m: FullSessionItem) => m.manual_done || m.played;
   const uniqueItems = (() => {
     if (!fullSession) return [] as FullSessionItem[];
     const seen = new Set<number>();
@@ -260,7 +263,12 @@ export const PracticePlanTab: React.FC<{
                     const done = isSDone(m), rb = roleBadge(m.role), inQ = queueIds.has(m.beatmap_id), rm = m.target_rate_pct / 100, bAcc = bestAt(m.beatmap_id, m.target_rate_pct), rk = `s-${m.beatmap_id}`, stLbl = statusLabel(m.status);
                     const cover = m.beatmapset_id > 0 ? `https://assets.ppy.sh/beatmaps/${m.beatmapset_id}/covers/card@2x.jpg` : "";
                     return (
-                      <div key={m.beatmap_id} className={`map-card ${done ? "done" : ""}`} style={{ position: "relative", overflow: "hidden", padding: 14, display: "flex", flexDirection: "column", gap: 8, borderRadius: 14 }}>
+                      <div
+                        key={m.beatmap_id}
+                        className={`map-card ${done ? "done" : ""} ${onOpenDetails ? "is-clickable" : ""}`}
+                        style={{ position: "relative", overflow: "hidden", padding: 14, display: "flex", flexDirection: "column", gap: 8, borderRadius: 14 }}
+                        onClick={onOpenDetails ? (e) => { if (shouldIgnoreCardClick(e)) return; onOpenDetails(m.beatmap_id, m.target_rate_pct, m.meta.title); } : undefined}
+                      >
                         {cover && (<><img src={cover} alt="" loading="lazy" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", opacity: 0.24, pointerEvents: "none" }} /><div style={{ position: "absolute", inset: 0, background: "linear-gradient(180deg, rgba(16,13,28,0.52) 0%, rgba(16,13,28,0.88) 68%, rgba(14,11,24,0.96) 100%)", pointerEvents: "none" }} /></>)}
                         <div style={{ position: "relative", display: "flex", flexDirection: "column", gap: 8, flex: 1 }}>
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6, minHeight: 22 }}>
@@ -273,19 +281,20 @@ export const PracticePlanTab: React.FC<{
                               {done ? <span className="badge done" style={bStyle}>{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bAcc !== undefined ? ` (${bAcc.toFixed(1)}%)` : ""}</span> : bAcc !== undefined ? <span className="badge" style={{ ...bStyle, color: "#fde68a" }}>{lang === "en" ? `Best ${bAcc.toFixed(1)}%` : `Najl. ${bAcc.toFixed(1)}%`}</span> : onlySlow(m.beatmap_id, m.target_rate_pct) ? <span className="badge" style={{ ...bStyle, color: "#fda4af" }}>{`<${rm.toFixed(2)}x`}</span> : null}
                             </div>
                             <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-                              <button type="button" className="btn-secondary" style={{ padding: "3px 6px" }} disabled={rerollingKey === rk} onClick={() => { setRerollingKey(rk); void invoke<FullSessionPlan>("reroll_full_session_map", { beatmapId: m.beatmap_id }).then((r) => { setFullSession(r); onNotify(lang === "en" ? "Replaced map!" : "Wymieniono map\u0119!", "success"); }).catch((e) => onNotify(typeof e === "string" ? e : "Error", "error")).finally(() => setRerollingKey(null)); }} title={lang === "en" ? "Swap this map" : "Wymie\u0144 tylko t\u0119 map\u0119"}>{rerollingKey === rk ? <Loader2 size={12} style={{ animation: "spin 1s linear infinite" }} /> : <RefreshCw size={12} />}</button>
-                              <button type="button" className="btn-secondary" style={{ padding: "3px 6px" }} onClick={() => void invoke<FullSessionPlan>("toggle_full_session_done", { beatmapId: m.beatmap_id }).then(setFullSession).catch((e) => onNotify(String(e), "error"))} title={lang === "en" ? "Toggle completed" : "Odhacz / cofnij"}><Check size={12} color={done ? "#4ade80" : undefined} /></button>
+                              <button type="button" className="btn-secondary" style={{ padding: "3px 6px" }} disabled={rerollingKey === rk} onClick={(e) => { e.stopPropagation(); setRerollingKey(rk); void invoke<FullSessionPlan>("reroll_full_session_map", { beatmapId: m.beatmap_id }).then((r) => { setFullSession(r); onNotify(lang === "en" ? "Replaced map!" : "Wymieniono map\u0119!", "success"); }).catch((e) => onNotify(typeof e === "string" ? e : "Error", "error")).finally(() => setRerollingKey(null)); }} title={lang === "en" ? "Swap this map" : "Wymie\u0144 tylko t\u0119 map\u0119"}>{rerollingKey === rk ? <Loader2 size={12} style={{ animation: "spin 1s linear infinite" }} /> : <RefreshCw size={12} />}</button>
+                              <button type="button" className="btn-secondary" style={{ padding: "3px 6px" }} onClick={(e) => { e.stopPropagation(); void invoke<FullSessionPlan>("toggle_full_session_done", { beatmapId: m.beatmap_id }).then(setFullSession).catch((e) => onNotify(String(e), "error")); }} title={lang === "en" ? "Toggle completed" : "Odhacz / cofnij"}><Check size={12} color={done ? "#4ade80" : undefined} /></button>
                             </div>
                           </div>
                           <div className="card-title">{m.meta.title}</div>
                           <div className="card-subtitle">{`${m.meta.artist}${DOT}[${m.meta.version}]`}</div>
-                          <div className="card-stats-line"><span>{"\u2605"} {m.rosu_sr.toFixed(2)}</span><span className="stat-dot">{"\u2022"}</span><span>{Math.round(m.bpm * rm)} BPM</span><span className="stat-dot">{"\u2022"}</span><span>{fmtLen(m.total_length / rm)}</span><span className="stat-dot">{"\u2022"}</span><span>LN {Math.round(m.ln_percent)}%</span><span className="stat-dot">{"\u2022"}</span><span className="style-badge" data-style={normStyle(m.skill)}>{m.skill.toUpperCase()}</span></div>
+                          <div className="card-stats-line" style={{ flexWrap: "wrap", rowGap: 4 }}><span>{"\u2605"} {m.rosu_sr.toFixed(2)}</span><span className="stat-dot">{"\u2022"}</span><span>{Math.round(m.bpm * rm)} BPM</span><span className="stat-dot">{"\u2022"}</span><span>{fmtLen(m.total_length / rm)}</span><span className="stat-dot">{"\u2022"}</span><span>LN {Math.round(m.ln_percent)}%</span><span className="style-badge" data-style={normStyle(m.skill)} style={{ marginLeft: 2 }}>{m.skill.toUpperCase()}</span></div>
+                          <StyleMixBar beatmapId={m.beatmap_id} fallbackStyle={m.skill} />
                           <MiniBars profile={m.meta.density_profile} />
                           <MiniAudioPreview beatmapsetId={m.beatmapset_id} />
                           <div className="card-actions" style={{ marginTop: "auto" }}>
-                            <button type="button" className="btn-primary" disabled={Boolean(openingMapIds[m.beatmap_id])} onClick={() => onOpenBeatmap(m.beatmap_id, m.meta.title)}>{openingMapIds[m.beatmap_id] ? <Loader2 size={14} style={{ animation: "spin 1s linear infinite" }} /> : <ExternalLink size={14} />}{lang === "en" ? "Open in osu!" : "Otw\u00f3rz w osu!"}</button>
-                            <button type="button" className="btn-secondary" onClick={() => onOpenSimilar(m.beatmap_id)} title={lang === "en" ? "Similar maps" : "Podobne mapy"}><Sparkles size={14} /></button>
-                            <button type="button" className="btn-secondary" onClick={() => onToggleQueueById(m.beatmap_id, { beatmap_id: m.beatmap_id, beatmapset_id: m.beatmapset_id, status: m.status, sr: m.rosu_sr, bpm: m.bpm, drain_sec: m.total_length, ln_ratio: m.ln_percent / 100, style: m.skill, rate_pct: m.target_rate_pct, in_lazer_library: m.in_lazer_library, direct: { title: m.meta.title, artist: m.meta.artist, version: m.meta.version, creator: m.meta.creator || "", genre_name: "", language_name: "", tags: "", favourite_count: 0, play_count: 0, chordjack_score: 0, speedjack_score: 0, density_profile: m.meta.density_profile || [] } })} title={inQ ? (lang === "en" ? "In queue" : "W kolejce") : (lang === "en" ? "Add to queue" : "Dodaj do kolejki")}><Bookmark size={14} fill={inQ ? "currentColor" : "none"} /></button>
+                            <button type="button" className="btn-primary" disabled={Boolean(openingMapIds[m.beatmap_id])} onClick={(e) => { e.stopPropagation(); onOpenBeatmap(m.beatmap_id, m.meta.title); }}>{openingMapIds[m.beatmap_id] ? <Loader2 size={14} style={{ animation: "spin 1s linear infinite" }} /> : <ExternalLink size={14} />}{lang === "en" ? "Open in osu!" : "Otw\u00f3rz w osu!"}</button>
+                            <button type="button" className="btn-secondary" onClick={(e) => { e.stopPropagation(); onOpenSimilar(m.beatmap_id); }} title={lang === "en" ? "Similar maps" : "Podobne mapy"}><Sparkles size={14} /></button>
+                            <button type="button" className="btn-secondary" onClick={(e) => { e.stopPropagation(); onToggleQueueById(m.beatmap_id, { beatmap_id: m.beatmap_id, beatmapset_id: m.beatmapset_id, status: m.status, sr: m.rosu_sr, bpm: m.bpm, drain_sec: m.total_length, ln_ratio: m.ln_percent / 100, style: m.skill, rate_pct: m.target_rate_pct, in_lazer_library: m.in_lazer_library, direct: { title: m.meta.title, artist: m.meta.artist, version: m.meta.version, creator: m.meta.creator || "", genre_name: "", language_name: "", tags: "", favourite_count: 0, play_count: 0, chordjack_score: 0, speedjack_score: 0, density_profile: m.meta.density_profile || [] } }); }} title={inQ ? (lang === "en" ? "In queue" : "W kolejce") : (lang === "en" ? "Add to queue" : "Dodaj do kolejki")}><Bookmark size={14} fill={inQ ? "currentColor" : "none"} /></button>
                           </div>
                         </div>
                       </div>

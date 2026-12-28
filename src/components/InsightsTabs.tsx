@@ -3,6 +3,8 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Activity, ArrowRight, Bookmark, Calendar, ExternalLink, Loader2, RefreshCw, Sparkles, X } from "lucide-react";
 import { MiniAudioPreview } from "./AudioContext";
+import { StyleMixBar } from "./StyleMixBar";
+import { shouldIgnoreCardClick } from "../utils/styleMix";
 
 interface WeeklySkillMetric { avg_sr: number; avg_dan: number; avg_acc: number; avg_ma: number; avg_miss1k: number; count: number; }
 interface WeeklyProgressPoint { week_key: string; week_start_ts: number; plays_count: number; attempts_count: number; avg_acc_305: number; avg_sr: number; avg_dan: number; avg_ma_ratio: number; avg_misses_per_1k: number; best_pp: number; skills: Record<string, WeeklySkillMetric>; }
@@ -385,8 +387,8 @@ export interface QueueCardSeed {
 
 export const WeeklyNewTab: React.FC<{
   lang: string; openingMapIds: Record<number, boolean>; queueIds: Set<number>; playedBeatmapIds: Set<number>; playedIdsLoaded: boolean; openedIds?: Set<number>;
-  onOpenBeatmap: (id: number, title?: string) => void; replayDiag?: ReplayDiagStatus; onOpenSimilar: (id: number) => void; onToggleQueueById: (id: number, seed?: QueueCardSeed) => void; onNotify: (m: string, t?: "info" | "success" | "error") => void;
-}> = ({ lang, openingMapIds, queueIds, playedBeatmapIds, playedIdsLoaded, openedIds, onOpenBeatmap, onOpenSimilar, onToggleQueueById, onNotify }) => {
+  onOpenBeatmap: (id: number, title?: string) => void; replayDiag?: ReplayDiagStatus; onOpenSimilar: (id: number) => void; onOpenDetails?: (id: number, ratePct?: number, title?: string) => void; onToggleQueueById: (id: number, seed?: QueueCardSeed) => void; onNotify: (m: string, t?: "info" | "success" | "error") => void;
+}> = ({ lang, openingMapIds, queueIds, playedBeatmapIds, playedIdsLoaded, openedIds, onOpenBeatmap, onOpenSimilar, onOpenDetails, onToggleQueueById, onNotify }) => {
   const [days, setDays] = useState<number>(7);
   const [onlyUnplayed, setOnlyUnplayed] = useState<boolean>(true);
   const [showAllDiffs, setShowAllDiffs] = useState<boolean>(false);
@@ -449,7 +451,12 @@ export const WeeklyNewTab: React.FC<{
             const isInLazer = Boolean(item.in_lazer_library || openedIds?.has(item.beatmap_id));
             const cover = item.beatmapset_id > 0 ? `https://assets.ppy.sh/beatmaps/${item.beatmapset_id}/covers/card@2x.jpg` : "";
             return (
-              <div key={item.beatmap_id} className="map-card" style={{ position: "relative", overflow: "hidden", padding: 14, display: "flex", flexDirection: "column", gap: 8, borderRadius: 12, border: "1px solid rgba(255,255,255,0.09)" }}>
+              <div
+                key={item.beatmap_id}
+                className={`map-card ${onOpenDetails ? "is-clickable" : ""}`}
+                style={{ position: "relative", overflow: "hidden", padding: 14, display: "flex", flexDirection: "column", gap: 8, borderRadius: 12, border: "1px solid rgba(255,255,255,0.09)" }}
+                onClick={onOpenDetails ? (e) => { if (shouldIgnoreCardClick(e)) return; onOpenDetails(item.beatmap_id, 100, title); } : undefined}
+              >
                 {cover && (<><img src={cover} alt="" loading="lazy" onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", opacity: 0.18, pointerEvents: "none" }} /><div style={{ position: "absolute", inset: 0, background: "linear-gradient(180deg, rgba(20,18,29,0.58) 0%, rgba(20,18,29,0.92) 72%)", pointerEvents: "none" }} /></>)}
                 <div style={{ position: "relative", display: "flex", flexDirection: "column", gap: 8, flex: 1 }}>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -458,7 +465,7 @@ export const WeeklyNewTab: React.FC<{
                     <span className="badge">{item.status ? item.status[0].toUpperCase() + item.status.slice(1) : ""}</span>
                     {item.ranked_at > 0 && <span className="badge">{fmtRelativeDays(item.ranked_at, lang)}</span>}
                     {item.drain_sec >= 270 && <span className="badge push">{lang === "en" ? "Marathon" : "Maraton"}</span>}
-                    {item.downloaded_now && !isInLazer && <span className="badge done" title={lang === "en" ? ".osu file cached in the app for analysis" : "Plik .osu pobrany do analizy w aplikacji"}>{lang === "en" ? "auto-fetched" : "pobrano"}</span>}
+                    {item.downloaded_now && !isInLazer && <span className="badge" style={{ color: "#cbd5e1", background: "rgba(148,163,184,0.12)", borderColor: "rgba(148,163,184,0.28)" }} title={lang === "en" ? ".osu file cached in the app for analysis (not yet in osu!lazer)" : "Plik .osu zapisany w bazie aplikacji do analizy (nie w osu!lazer)"}>{lang === "en" ? "In cache" : "W bazie"}</span>}
                   </div>
                   <div className="card-title">{title}</div>
                   <div className="card-subtitle">{`${item.meta?.artist || ""}${DOT}[${item.meta?.version || "4K"}]`}</div>
@@ -470,15 +477,15 @@ export const WeeklyNewTab: React.FC<{
                     <span>{fmtLen(item.drain_sec)}</span>
                     <span className="stat-dot">{"\u2022"}</span>
                     <span>LN {Math.round(item.ln_ratio * 100)}%</span>
-                    <span className="stat-dot">{"\u2022"}</span>
-                    <span className="style-badge" data-style={normStyle(item.dominant_style)}>{item.dominant_style.toUpperCase()}</span>
+                    <span className="style-badge" data-style={normStyle(item.dominant_style)} style={{ marginLeft: 2 }}>{item.dominant_style.toUpperCase()}</span>
                   </div>
+                  <StyleMixBar beatmapId={item.beatmap_id} fallbackStyle={item.dominant_style} />
                   <MiniBars profile={item.meta?.density_profile} />
                   <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
                   <div className="card-actions" style={{ marginTop: "auto" }}>
-                    <button type="button" className="btn-primary" disabled={Boolean(openingMapIds[item.beatmap_id])} onClick={() => onOpenBeatmap(item.beatmap_id, title)}>{openingMapIds[item.beatmap_id] ? <Loader2 size={14} style={{ animation: "spin 1s linear infinite" }} /> : <ExternalLink size={14} />}{lang === "en" ? "Open in osu!" : "Otw\u00f3rz w osu!"}</button>
-                    <button type="button" className="btn-secondary" onClick={() => onOpenSimilar(item.beatmap_id)} title={lang === "en" ? "Similar maps" : "Podobne mapy"}><Sparkles size={14} /></button>
-                    <button type="button" className="btn-secondary" onClick={() => onToggleQueueById(item.beatmap_id, { beatmap_id: item.beatmap_id, beatmapset_id: item.beatmapset_id, status: item.status, sr: item.rosu_sr, bpm: item.bpm, drain_sec: item.drain_sec, ln_ratio: item.ln_ratio, style: item.dominant_style, in_lazer_library: item.in_lazer_library, direct: { title, artist: item.meta?.artist || "", version: item.meta?.version || "4K", creator: item.meta?.creator || "", genre_name: item.meta?.genre_name || "", language_name: item.meta?.language_name || "", tags: item.meta?.tags || "", favourite_count: item.meta?.favourite_count || 0, play_count: item.meta?.play_count || 0, chordjack_score: item.meta?.chordjack_score || 0, speedjack_score: item.meta?.speedjack_score || 0, density_profile: item.meta?.density_profile || [] } })} title={inQueue ? (lang === "en" ? "In queue" : "W kolejce") : (lang === "en" ? "Add to queue" : "Dodaj do kolejki")}><Bookmark size={14} fill={inQueue ? "currentColor" : "none"} /></button>
+                    <button type="button" className="btn-primary" disabled={Boolean(openingMapIds[item.beatmap_id])} onClick={(e) => { e.stopPropagation(); onOpenBeatmap(item.beatmap_id, title); }}>{openingMapIds[item.beatmap_id] ? <Loader2 size={14} style={{ animation: "spin 1s linear infinite" }} /> : <ExternalLink size={14} />}{lang === "en" ? "Open in osu!" : "Otw\u00f3rz w osu!"}</button>
+                    <button type="button" className="btn-secondary" onClick={(e) => { e.stopPropagation(); onOpenSimilar(item.beatmap_id); }} title={lang === "en" ? "Similar maps" : "Podobne mapy"}><Sparkles size={14} /></button>
+                    <button type="button" className="btn-secondary" onClick={(e) => { e.stopPropagation(); onToggleQueueById(item.beatmap_id, { beatmap_id: item.beatmap_id, beatmapset_id: item.beatmapset_id, status: item.status, sr: item.rosu_sr, bpm: item.bpm, drain_sec: item.drain_sec, ln_ratio: item.ln_ratio, style: item.dominant_style, in_lazer_library: item.in_lazer_library, direct: { title, artist: item.meta?.artist || "", version: item.meta?.version || "4K", creator: item.meta?.creator || "", genre_name: item.meta?.genre_name || "", language_name: item.meta?.language_name || "", tags: item.meta?.tags || "", favourite_count: item.meta?.favourite_count || 0, play_count: item.meta?.play_count || 0, chordjack_score: item.meta?.chordjack_score || 0, speedjack_score: item.meta?.speedjack_score || 0, density_profile: item.meta?.density_profile || [] } }); }} title={inQueue ? (lang === "en" ? "In queue" : "W kolejce") : (lang === "en" ? "Add to queue" : "Dodaj do kolejki")}><Bookmark size={14} fill={inQueue ? "currentColor" : "none"} /></button>
                   </div>
                 </div>
               </div>

@@ -13,6 +13,8 @@ import {
 import { MapCardData } from "../types";
 import { useAudioPlayer } from "./AudioContext";
 import { useI18n } from "../i18n";
+import { StyleMixBar } from "./StyleMixBar";
+import { shouldIgnoreCardClick } from "../utils/styleMix";
 
 interface MapCardProps {
   card: MapCardData;
@@ -25,6 +27,7 @@ interface MapCardProps {
   isPassed?: boolean;
   bestAcc?: number;
   onOpenSimilar?: (card: MapCardData) => void;
+  onOpenDetails?: (beatmapId: number, ratePct?: number, title?: string) => void;
 }
 
 function formatLength(seconds: number): string {
@@ -45,7 +48,13 @@ export const MapCard: React.FC<MapCardProps> = ({
   isPassed = false,
   bestAcc,
   onOpenSimilar,
+  onOpenDetails,
 }) => {
+  const openDetails = () => {
+    if (!onOpenDetails) return;
+    const ratePct = card.recommended_rate ? Math.round(card.recommended_rate * 100) : 100;
+    onOpenDetails(card.beatmap_id, ratePct, card.title);
+  };
   const { lang, t } = useI18n();
   const { playingId, progress, volume, setVolume, togglePlay } = useAudioPlayer();
   const isPlaying = playingId === card.beatmapset_id;
@@ -93,7 +102,10 @@ export const MapCard: React.FC<MapCardProps> = ({
       : `Gęstość nut: śr. ${card.avg_nps.toFixed(1)} NPS · szczyt ${card.peak_nps.toFixed(1)} NPS · LN ${Math.round(card.ln_percent)}%`;
 
   return (
-    <div className={`map-card ${card.warmup_done || isPassed ? "done" : ""}`}>
+    <div
+      className={`map-card ${card.warmup_done || isPassed ? "done" : ""} ${onOpenDetails ? "is-clickable" : ""}`}
+      onClick={onOpenDetails ? (e) => { if (shouldIgnoreCardClick(e)) return; openDetails(); } : undefined}
+    >
       <div className="card-bg">
         {!coverFailed && (
           <img src={coverSrc} alt="" loading="lazy" onError={handleImgError} />
@@ -161,7 +173,7 @@ export const MapCard: React.FC<MapCardProps> = ({
               <button
                 type="button"
                 className="card-dismiss-btn"
-                onClick={() => onDismiss(card)}
+                onClick={(e) => { e.stopPropagation(); onDismiss(card); }}
                 title={t("hideMapBtn")}
                 aria-label={t("hideMapBtn")}
               >
@@ -203,6 +215,11 @@ export const MapCard: React.FC<MapCardProps> = ({
           </span>
         </div>
 
+        <StyleMixBar
+          beatmapId={card.beatmap_id}
+          fallbackStyle={card.style_label}
+        />
+
         <div className="sparkline-wrap" title={densityTooltip}>
           {sparkBars.map((b, i) => (
             <div
@@ -224,7 +241,7 @@ export const MapCard: React.FC<MapCardProps> = ({
           <button
             type="button"
             className={`audio-play-btn ${isPlaying ? "playing" : ""}`}
-            onClick={() => togglePlay(card.beatmapset_id, card.preview_url)}
+            onClick={(e) => { e.stopPropagation(); togglePlay(card.beatmapset_id, card.preview_url); }}
             title={isPlaying ? t("stopAudioPreviewTitle") : t("playAudioPreviewTitle")}
           >
             {isPlaying ? <Pause size={14} /> : <Play size={14} />}
@@ -259,7 +276,7 @@ export const MapCard: React.FC<MapCardProps> = ({
             type="button"
             className="btn-primary"
             disabled={isOpening}
-            onClick={() => onOpenInOsu(card)}
+            onClick={(e) => { e.stopPropagation(); onOpenInOsu(card); }}
           >
             {isOpening ? (
               <Loader2 size={15} style={{ animation: "spin 1s linear infinite" }} />
@@ -273,7 +290,7 @@ export const MapCard: React.FC<MapCardProps> = ({
             <button
               type="button"
               className="icon-btn"
-              onClick={() => onOpenSimilar(card)}
+              onClick={(e) => { e.stopPropagation(); onOpenSimilar(card); }}
               title={lang === "en" ? "Similar maps" : "Podobne mapy"}
             >
               <Sparkles size={15} />
@@ -282,7 +299,7 @@ export const MapCard: React.FC<MapCardProps> = ({
           <button
             type="button"
             className={`icon-btn ${card.in_queue ? "active" : ""}`}
-            onClick={() => onToggleQueue(card)}
+            onClick={(e) => { e.stopPropagation(); onToggleQueue(card); }}
             title={card.in_queue ? t("removeFromQueueTitle") : t("addToQueueTitle")}
           >
             <Bookmark size={16} />

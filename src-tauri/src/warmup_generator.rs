@@ -761,6 +761,30 @@ pub fn get_or_create_warmup_session(
 
     plan.started_at = state.started_at;
     plan.expires_at = state.expires_at;
+    let mut style_updated = false;
+    for item in &mut plan.stages {
+        if let Ok(Some(bm)) = db.get_beatmap(item.beatmap_id) {
+            let dan_opt = db
+                .get_dan_estimate(item.beatmap_id, item.rate_pct)
+                .ok()
+                .flatten()
+                .or_else(|| db.get_dan_estimate(item.beatmap_id, 100).ok().flatten());
+            let resolved = crate::dan_engine::resolve_display_style(
+                &bm.dominant_style,
+                bm.ln_ratio,
+                dan_opt.as_ref(),
+                false,
+            );
+            if !resolved.is_empty() && resolved != item.dominant_style {
+                item.dominant_style = resolved;
+                style_updated = true;
+            }
+        }
+    }
+    if style_updated {
+        state.plan_json = serde_json::to_string(&plan).unwrap_or_default();
+        let _ = db.save_daily_warmup(&state);
+    }
     recompute_stage_flags(&plan, &mut state);
     Ok((plan, state))
 }
