@@ -158,7 +158,7 @@ export const MapCard: React.FC<MapCardProps> = ({
               </span>
             ) : null}
             {(card.peer_count ?? 0) >= 2 && (
-              <span className="badge peers" title={t("peerBadgeTitle")}>
+              <span className="badge peers" title={lang === "en" ? `Played by ${card.peer_count} similar-skill players in Peer Meta` : `Grane przez ${card.peer_count} graczy o podobnym poziomie w Peer Meta`}>
                 🔥 {card.peer_count} {t("peerBadgePlural")}
               </span>
             )}

@@ -194,7 +194,7 @@ export const translations = {
     filterMinCjTitle: "Minimalna gęstość chordjacków",
     filterMaxCjTitle: "Maksymalna gęstość chordjacków",
     filterOnlyPopular:
-      "Tylko wysoko oceniane / popularne kawałki (dużo ulubionych lub zagrań)",
+      "Preferuj popularne / wysoko oceniane kawałki (sortuj wyżej, gdy są statystyki)",
     applyFiltersBtn: "Zastosuj filtry",
 
     // Push & PP tab
@@ -227,7 +227,7 @@ export const translations = {
       "Brak map spełniających aktualne filtry (spróbuj zwiększyć limit długości lub zmienić styl).",
     peerBadgeSingular: "gracz",
     peerBadgePlural: "graczy",
-    peerBadgeTitle: "Popularne wśród graczy 4K o podobnym rankingu",
+    peerBadgeTitle: "Grane przez graczy o podobnym poziomie w Peer Meta",
     hideMapBtn: "Ukryj tę mapę",
     toastMapHidden: "Ukryto mapę z rekomendacji.",
     toastHideMapError: "Nie udało się ukryć mapy.",
@@ -516,7 +516,7 @@ export const translations = {
     filterMinCjTitle: "Minimum chordjack density",
     filterMaxCjTitle: "Maximum chordjack density",
     filterOnlyPopular:
-      "Only highly rated / popular maps (high favourites or playcount)",
+      "Prefer highly rated / popular maps (boost sorting when stats exist)",
     applyFiltersBtn: "Apply filters",
 
     // Push & PP tab
@@ -549,7 +549,7 @@ export const translations = {
       "No maps match the current filters (try increasing max length or changing style).",
     peerBadgeSingular: "peer",
     peerBadgePlural: "peers",
-    peerBadgeTitle: "Popular among 4K peers around your rank",
+    peerBadgeTitle: "Played by similar-skill players in Peer Meta",
     hideMapBtn: "Hide map",
     toastMapHidden: "Map hidden from recommendations.",
     toastHideMapError: "Failed to hide map.",

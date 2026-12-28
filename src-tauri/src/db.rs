@@ -2822,17 +2822,22 @@ impl Database {
                AND b.ln_ratio BETWEEN ?11 AND ?10
                AND (?12 IS NULL OR COALESCE(c.chordjack_score, 0.0) >= ?12)
                AND (?13 IS NULL OR COALESCE(c.chordjack_score, 0.0) <= ?13)
-               AND (?14 = 0 OR COALESCE(c.favourite_count, 0) >= 40 OR COALESCE(c.play_count, 0) >= 45000)
                AND ({status_clause})
                AND ({style_clause})
                AND NOT EXISTS (
                    SELECT 1 FROM played_or_dismissed pod WHERE pod.beatmap_id = b.beatmap_id
                )
                AND (?8 = 0 OR {})
-             ORDER BY (peer_count > 0) DESC,
+             ORDER BY (CASE
+                          WHEN ?14 = 1 AND (COALESCE(c.favourite_count, 0) >= 40 OR COALESCE(c.play_count, 0) >= 45000) THEN 2
+                          WHEN ?14 = 1 AND (COALESCE(c.favourite_count, 0) > 0 OR COALESCE(c.play_count, 0) > 0) THEN 1
+                          ELSE 0
+                       END) DESC,
+                      (peer_count > 0) DESC,
                       (CASE WHEN LOWER(b.ranked_status) IN ('ranked', 'approved', '1', '2') THEN 25 ELSE 0 END
                        + peer_count * 20
-                       + MIN(COALESCE(c.favourite_count, 0) / 30, 40)) DESC,
+                       + MIN(COALESCE(c.favourite_count, 0) / 30, 40)
+                       + (CASE WHEN ?14 = 1 THEN MIN(COALESCE(c.play_count, 0) / 2000, 40) ELSE 0 END)) DESC,
                       COALESCE(c.play_count, 0) DESC,
                       b.indexed_at DESC,
                       b.beatmap_id ASC

@@ -4081,13 +4081,15 @@ mod tests {
         insert_cached(2001, "cj", 80.0, 100, 60_000);
         insert_cached(2002, "cj", 35.0, 10, 5_000);
         insert_cached(2003, "speedjack", 25.0, 50, 50_000);
+        // Catalog-style entry with missing popularity stats must not be excluded by only_popular.
+        insert_cached(2004, "speedjack", 20.0, 0, 0);
 
         let cj_capped = query_discover_cached_advanced(
             &db, false, "ranked", "all", None, 1.0, 10.0, 100.0, 250.0, 30, 300,
             None, None, None, Some(40.0), false, None, 20,
         ).unwrap();
         let ids_cap: Vec<i64> = cj_capped.iter().map(|x| x.beatmap.beatmap_id).collect();
-        assert!(ids_cap.contains(&2002) && ids_cap.contains(&2003));
+        assert!(ids_cap.contains(&2002) && ids_cap.contains(&2003) && ids_cap.contains(&2004));
         assert!(!ids_cap.contains(&2001));
 
         let only_cj = query_discover_cached_advanced(
@@ -4101,8 +4103,9 @@ mod tests {
             &db, false, "ranked", "all", Some("speedjack"), 1.0, 10.0, 100.0, 250.0, 30, 300,
             None, None, None, None, true, None, 20,
         ).unwrap();
-        assert_eq!(only_sj_pop.len(), 1);
+        assert_eq!(only_sj_pop.len(), 2);
         assert_eq!(only_sj_pop[0].beatmap.beatmap_id, 2003);
+        assert_eq!(only_sj_pop[1].beatmap.beatmap_id, 2004);
     }
 }
 

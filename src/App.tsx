@@ -80,7 +80,7 @@ const DEFAULT_FILTERS: FilterParams = {
   min_ln_percent: 0,
   max_ln_percent: 100,
   min_chordjack: 0,
-  max_chordjack: 50,
+  max_chordjack: 100,
   music_vibe: "all",
   only_popular: false,
   batch_size: 24,
@@ -347,6 +347,7 @@ function InnerApp() {
   const [avatarSrc, setAvatarSrc] = useState<string | null>(null);
   const [avatarTriedProxy, setAvatarTriedProxy] = useState(false);
   const [dismissedCount, setDismissedCount] = useState(0);
+  const [totalBeatmaps, setTotalBeatmaps] = useState<number | null>(null);
 
   const [activeTab, setActiveTab] = useState<ExtendedTab>("warmup");
   const navRef = useRef<HTMLElement | null>(null);
@@ -953,6 +954,7 @@ function InnerApp() {
         setProfile(init.profile);
         syncAvatar(init.profile);
         setDismissedCount(init.dismissed_count);
+        setTotalBeatmaps(init.beatmaps_count);
         if (init.configured) {
           await loadQueue();
           await loadSkillProfiles();
@@ -970,6 +972,9 @@ function InnerApp() {
               .then((sum) => {
                 if (sum && sum.indexed_4k > 0) {
                   void loadSkillProfiles();
+                  void invoke<InitialStateResponse>("get_initial_state")
+                    .then((s) => setTotalBeatmaps(s.beatmaps_count))
+                    .catch(() => null);
                   pushToast(
                     `${t("toastAutoLazerScannedPrefix")} ${sum.indexed_4k} ${t("toastAutoLazerScannedSuffix")}`,
                     "success"
@@ -1196,6 +1201,7 @@ function InnerApp() {
     setConfigured(init.configured);
     setHasApiKeys(init.has_api_keys);
     setConfig(init.config);
+    setTotalBeatmaps(init.beatmaps_count);
     setProfile(p);
     syncAvatar(p);
     pushToast(`${t("toastConnectedAs")} ${p.username}!`, "success");
@@ -1271,6 +1277,9 @@ function InnerApp() {
     try {
       const sum = await invoke<LazerScanSummary>("sync_lazer_library");
       await loadSkillProfiles();
+      void invoke<InitialStateResponse>("get_initial_state")
+        .then((s) => setTotalBeatmaps(s.beatmaps_count))
+        .catch(() => null);
       pushToast(
         `${t("toastLazerScannedPrefix")} ${sum.indexed_4k} ${t("toastLazerScannedMid")}${sum.skipped_cached} ${t("toastLazerScannedSuffix")}`,
         "success"
@@ -1956,12 +1965,12 @@ function InnerApp() {
     displayedSkillPills.length > 0 &&
     displayedSkillPills.every((s) => s.comfort_level <= 0.001);
   const noWarmupStages = !loadingWarmup && (!warmupPlan || warmupPlan.stages.length === 0);
-  const isCompletelyEmptyDb = noWarmupStages && coreSkillsAllZero;
+  const isCompletelyEmptyDb =
+    totalBeatmaps !== null ? totalBeatmaps === 0 : noWarmupStages && coreSkillsAllZero;
   const isSmallDb =
-    noWarmupStages ||
-    Boolean(warmupPlan?.library_too_small) ||
-    coreSkillsAllZero ||
-    (activeTab === "discover" && !loadingDiscover && displayedDiscoverItems.length > 0 && displayedDiscoverItems.length <= 3);
+    totalBeatmaps !== null
+      ? totalBeatmaps < 20
+      : noWarmupStages || Boolean(warmupPlan?.library_too_small) || coreSkillsAllZero;
   const showOnboardingGuide =
     (activeTab === "warmup" || activeTab === "discover" || activeTab === "push") &&
     (isCompletelyEmptyDb || (!guideDismissed && isSmallDb));
@@ -2877,7 +2886,7 @@ function InnerApp() {
                         {playedIdsLoaded && playedBeatmapIds.has(row.beatmap.beatmap_id) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}</span> : (row.beatmap.in_lazer_library || sessionOpenedIds.has(row.beatmap.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
                         <span className="badge ln">LN {Math.round(row.beatmap.ln_ratio * 100)}%</span>
                         {(row.peer_count ?? 0) >= 2 && (
-                          <span className="badge peers" title={t("peerBadgeTitle")}>
+                          <span className="badge peers" title={lang === "en" ? `Played by ${row.peer_count} similar-skill players in Peer Meta` : `Grane przez ${row.peer_count} graczy o podobnym poziomie w Peer Meta`}>
                             🔥 {row.peer_count} {t("peerBadgePlural")}
                           </span>
                         )}
@@ -3461,7 +3470,7 @@ function InnerApp() {
                             return dl ? <span className="badge" title={lang === "en" ? "Dan estimate from mania-tracker dan-calc" : "Poziom Dan policzony prawdziwym silnikiem mania-tracker"}>{dl}</span> : null;
                           })()}
                           {(item.peer_count ?? 0) >= 2 && (
-                            <span className="badge peers" title={t("peerBadgeTitle")}>
+                            <span className="badge peers" title={lang === "en" ? `Played by ${item.peer_count} similar-skill players in Peer Meta` : `Grane przez ${item.peer_count} graczy o podobnym poziomie w Peer Meta`}>
                               🔥 {item.peer_count} {t("peerBadgePlural")}
                             </span>
                           )}
@@ -3586,8 +3595,7 @@ function InnerApp() {
                   <div className="card-content">
                     <div className="card-top-badges">
                       <div className="badge-row">
-                        <span className="badge push">{item.push_direction.toUpperCase()}</span>
-                        <span className="badge rate">Rate {(item.rate_pct / 100).toFixed(2)}x</span>
+                        <span className="badge rate">Rate {(item.rate_pct / 100).toFixed(2)}×</span>
                         {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAccAtRate(item.beatmap_id, item.rate_pct) !== undefined ? ` (${bestAccAtRate(item.beatmap_id, item.rate_pct)!.toFixed(1)}%)` : ""}</span> : (item.in_lazer_library || sessionOpenedIds.has(item.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
                         {typeof item.ln_ratio === "number" && <span className="badge ln">LN {Math.round(item.ln_ratio * 100)}%</span>}
                         {item.dan_label && <span className="badge">{item.dan_label}</span>}
@@ -3596,13 +3604,13 @@ function InnerApp() {
                           if (st === "Loved") {
                             return <span className="badge" style={{ color: "#f9a8d4" }}>Loved</span>;
                           }
-                          return <span className="badge">{item.rate_pct !== 100 ? "Custom Rate" : "Unranked"}</span>;
+                          return item.rate_pct === 100 ? <span className="badge">Unranked</span> : null;
                         })()}
                         {item.stamina_warning && (
                           <span className="badge" style={{ color: "#ffd0ab" }}>Acc &lt; 93%</span>
                         )}
                         {(item.peer_count ?? 0) >= 2 && (
-                          <span className="badge peers" title={t("peerBadgeTitle")}>
+                          <span className="badge peers" title={lang === "en" ? `Played by ${item.peer_count} similar-skill players in Peer Meta` : `Grane przez ${item.peer_count} graczy o podobnym poziomie w Peer Meta`}>
                             🔥 {item.peer_count} {t("peerBadgePlural")}
                           </span>
                         )}
@@ -3913,7 +3921,7 @@ function InnerApp() {
                         {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAccAtRate(item.beatmap_id, item.rate_pct) !== undefined ? ` (${bestAccAtRate(item.beatmap_id, item.rate_pct)!.toFixed(1)}%)` : ""}</span> : (item.in_lazer_library || sessionOpenedIds.has(item.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
                         <span className="badge ln">LN {Math.round(item.ln_ratio * 100)}%</span>
                         {item.peer_count >= 2 && (
-                          <span className="badge peers" title={t("peerBadgeTitle")}>
+                          <span className="badge peers" title={lang === "en" ? `Played by ${item.peer_count} similar-skill players in Peer Meta` : `Grane przez ${item.peer_count} graczy o podobnym poziomie w Peer Meta`}>
                             🔥 {item.peer_count} {t("peerBadgePlural")}
                           </span>
                         )}

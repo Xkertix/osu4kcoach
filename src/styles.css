@@ -407,7 +407,7 @@ button {
   border-radius: var(--radius);
   padding: 18px 20px;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(255px, 1fr));
   gap: 16px 20px;
 }
 

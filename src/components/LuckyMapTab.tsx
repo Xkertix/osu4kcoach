@@ -463,7 +463,14 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
                 })()}
                 {bm.is_stamina_trap && <span className="badge push">Stamina</span>}
                 {(state?.peer_count ?? 0) >= 1 && (
-                  <span className="badge peers" title={t("peerBadgeTitle")}>
+                  <span
+                    className="badge peers"
+                    title={
+                      lang === "en"
+                        ? `Played by ${state?.peer_count} similar-skill ${state?.peer_count === 1 ? "player" : "players"} in Peer Meta`
+                        : `Grane przez ${state?.peer_count} ${state?.peer_count === 1 ? "gracza" : "graczy"} o podobnym poziomie w Peer Meta`
+                    }
+                  >
                     🔥 {state?.peer_count}{" "}
                     {state?.peer_count === 1 ? t("peerBadgeSingular") : t("peerBadgePlural")}
                   </span>
