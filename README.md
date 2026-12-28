@@ -125,6 +125,18 @@ Built with **Tauri v2**, **Rust**, **React / TypeScript**, **Vite**, **SQLite** 
 
 ---
 
+## Contact & Feedback
+
+Found a bug, have a feature idea, or want to share feedback? Reach out on Discord or open a GitHub Issue:
+
+<p>
+  <img src="https://img.shields.io/badge/Discord-xkertix__-5865F2?style=flat-square&logo=discord&logoColor=white&labelColor=1b162d" alt="Discord: xkertix_" />
+</p>
+
+- **Discord:** `xkertix_`
+- **Issues:** [github.com/Xkertix/osu4kcoach/issues](https://github.com/Xkertix/osu4kcoach/issues)
+
+---
 ## License & Third-Party Notices
 
 The source code of **osu!mania 4K Coach** is publicly viewable in this repository, **all rights reserved** (no open-source license is granted for the application code itself).
