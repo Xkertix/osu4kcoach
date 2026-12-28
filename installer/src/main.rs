@@ -24,10 +24,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const NSIS_PAYLOAD: &[u8] = include_bytes!(env!("OSU4K_NSIS_PAYLOAD"));
 const APP_ICON_PNG: &[u8] = include_bytes!("../../src-tauri/icons/128x128@2x.png");
 const APP_VERSION: &str = env!("OSU4K_APP_VERSION");
-const APP_DISPLAY_NAME: &str = "osu!mania 4K Coach";
+const APP_DISPLAY_NAME: &str = "Taktix 4K MANIA";
 const APP_EXE_NAME: &str = "osu-mania-coach.exe";
 const UNINSTALL_REG_KEY: &str =
-    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\osu!mania 4K Coach";
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Taktix 4K MANIA";
 
 #[derive(Debug, Clone)]
 enum UserEvent {
@@ -221,7 +221,7 @@ fn start_install_worker(
         send(UserEvent::Progress {
             pct: 18,
             title: "Wypakowywanie...".to_string(),
-            detail: format!("osu!mania 4K Coach {}", opts.version),
+            detail: format!("Taktix 4K MANIA {}", opts.version),
         });
         let payload_path = std::env::temp_dir().join(format!(
             "osu4kcoach-payload-{}.exe",
@@ -312,7 +312,7 @@ fn start_install_worker(
                     pct: 100,
                     title: "Gotowe".to_string(),
                     detail: if auto_launch {
-                        "Uruchamianie osu!mania 4K Coach...".to_string()
+                        "Uruchamianie Taktix 4K MANIA...".to_string()
                     } else {
                         "Możesz zamknąć to okno.".to_string()
                     },
@@ -385,7 +385,7 @@ fn build_html(opts: &CliOpts, install_dir: &Path, already_installed: bool) -> St
 <html lang="pl">
 <head>
 <meta charset="UTF-8" />
-<title>osu!mania 4K Coach</title>
+<title>Taktix 4K MANIA</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
   html, body {
@@ -577,7 +577,7 @@ fn build_html(opts: &CliOpts, install_dir: &Path, already_installed: bool) -> St
 <body>
 <div class="window">
   <div class="titlebar" id="titlebar">
-    <span class="tb-title">osu!mania 4K Coach</span>
+    <span class="tb-title">Taktix 4K MANIA</span>
     <div class="tb-controls">
       <button type="button" class="tb-btn" id="btnMin" aria-label="Minimalizuj">&#8211;</button>
       <button type="button" class="tb-btn close" id="btnClose" aria-label="Zamknij">&#215;</button>
@@ -588,7 +588,7 @@ fn build_html(opts: &CliOpts, install_dir: &Path, already_installed: bool) -> St
     <div class="head">
       <img class="app-icon" src="/icon.png" alt="" draggable="false" />
       <div class="head-text">
-        <h1>osu!mania 4K Coach</h1>
+        <h1>Taktix 4K MANIA</h1>
         <p>__SUB__</p>
       </div>
     </div>

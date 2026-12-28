@@ -317,7 +317,7 @@ async fn connect_with_osu_browser(state: State<'_, AppState>) -> Result<PlayerPr
             .spawn();
     }
 
-    let ok_html = "<!doctype html><meta charset=utf-8><body style='font-family:system-ui,sans-serif;background:#14121d;color:#fff;padding:48px;text-align:center'><h2>\u{2713} Po\u{0142}\u{0105}czono z osu!</h2><p style='color:#a1a1aa'>Mo\u{017c}esz zamkn\u{0105}\u{0107} t\u{0119} kart\u{0119} i wr\u{00f3}ci\u{0107} do osu!mania 4K Coach.</p></body>";
+    let ok_html = "<!doctype html><meta charset=utf-8><body style='font-family:system-ui,sans-serif;background:#14121d;color:#fff;padding:48px;text-align:center'><h2>\u{2713} Po\u{0142}\u{0105}czono z osu!</h2><p style='color:#a1a1aa'>Mo\u{017c}esz zamkn\u{0105}\u{0107} t\u{0119} kart\u{0119} i wr\u{00f3}ci\u{0107} do Taktix 4K MANIA.</p></body>";
     let err_html = "<!doctype html><meta charset=utf-8><body style='font-family:system-ui,sans-serif;background:#14121d;color:#fff;padding:48px;text-align:center'><h2>Anulowano logowanie</h2><p style='color:#a1a1aa'>Mo\u{017c}esz zamkn\u{0105}\u{0107} t\u{0119} kart\u{0119} i spr\u{00f3}bowa\u{0107} ponownie w aplikacji.</p></body>";
 
     let code = tokio::time::timeout(std::time::Duration::from_secs(180), async {

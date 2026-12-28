@@ -51,7 +51,7 @@ export const Onboarding: React.FC<OnboardingProps> = ({ onConnect }) => {
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
           <div>
             <h1 style={{ fontSize: 22, fontWeight: 700, color: "#fff" }}>
-              osu!mania 4K Coach
+              Taktix 4K MANIA
             </h1>
             <p style={{ color: "var(--text-muted)", marginTop: 4, fontSize: 13.5 }}>
               {t("onboardingSubtitle")}

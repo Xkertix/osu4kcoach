@@ -53,7 +53,7 @@ class ErrorBoundary extends React.Component<
             }}
           >
             <h1 style={{ fontSize: 18, marginBottom: 8, color: "#f4a4a4" }}>
-              osu!mania 4K Coach — UI Error
+              Taktix 4K MANIA — UI Error
             </h1>
             <p style={{ fontSize: 13.5, color: "#9aa0b2", marginBottom: 12 }}>
               Wystąpił nieoczekiwany błąd renderowania interfejsu / An unexpected UI error occurred:

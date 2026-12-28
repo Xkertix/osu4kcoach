@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "osu!mania 4K Coach",
-  "version": "0.9.2",
+  "productName": "Taktix 4K MANIA",
+  "version": "0.9.3",
   "identifier": "pl.osumaniacoach.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "osu!mania 4K Coach",
+        "title": "Taktix 4K MANIA",
         "width": 1080,
         "height": 760,
         "minWidth": 420,

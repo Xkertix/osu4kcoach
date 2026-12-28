@@ -1,8 +1,8 @@
 <div align="center">
 
-# osu!mania 4K Coach
+# Taktix 4K MANIA
 
-**Personal coach, training planner, `.osr` replay analyzer & 4K beatmap finder for `osu!lazer`.**
+**Personal osu!mania 4K training planner, `.osr` replay analyzer & 4K beatmap finder for `osu!lazer`.**
 
 [![Release](https://img.shields.io/github/v/release/Xkertix/osu4kcoach?style=for-the-badge&color=f472b6&labelColor=1b162d&label=Release)](https://github.com/Xkertix/osu4kcoach/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-818cf8?style=for-the-badge&labelColor=1b162d)](https://github.com/Xkertix/osu4kcoach/releases/latest)
@@ -13,7 +13,7 @@
 <br />
 
 <a href="https://github.com/Xkertix/osu4kcoach/releases/latest">
-  <img src="https://img.shields.io/badge/Download%20Latest%20Installer-v0.9.2-ec4899?style=for-the-badge&logo=windows&logoColor=white&labelColor=1b162d" alt="Download Latest Installer" />
+  <img src="https://img.shields.io/badge/Download%20Latest%20Installer-v0.9.3-ec4899?style=for-the-badge&logo=windows&logoColor=white&labelColor=1b162d" alt="Download Latest Installer" />
 </a>
 
 [Screenshots](#screenshots) · [Features](#features) · [Installation](#installation) · [First Launch](#first-launch) · [Privacy](#privacy--anti-inflation) · [Tech Stack](#tech-stack)
@@ -26,7 +26,7 @@
 
 <div align="center">
 
-<img width="100%" alt="osu!mania 4K Coach — Warm-up & Profile" src="docs/screenshots/warmup-hero.jpg" />
+<img width="100%" alt="Taktix 4K MANIA — Warm-up & Profile" src="docs/screenshots/warmup-hero.jpg" />
 
 <br /><br />
 
@@ -79,8 +79,8 @@
 
 ## Installation
 
-1. Download **`osu4kcoach-installer-0.9.2.exe`** from the [**Latest Release**](https://github.com/Xkertix/osu4kcoach/releases/latest).
-2. Run the installer — it installs locally for your Windows user (`%LOCALAPPDATA%\osu!mania 4K Coach`) and preserves your scores, cache, and settings across updates.
+1. Download **`osu4kcoach-installer-0.9.3.exe`** from the [**Latest Release**](https://github.com/Xkertix/osu4kcoach/releases/latest).
+2. Run the installer — it installs locally for your Windows user (`%LOCALAPPDATA%\Taktix 4K MANIA`) and preserves your scores, cache, and settings across updates.
 3. The 4K map catalog (`catalog_4k.json.gz`) is downloaded and updated automatically in the background.
 
 <details>
@@ -139,7 +139,7 @@ Found a bug, have a feature idea, or want to share feedback? Reach out on Discor
 ---
 ## License & Third-Party Notices
 
-The source code of **osu!mania 4K Coach** is publicly viewable in this repository, **all rights reserved** (no open-source license is granted for the application code itself).
+The source code of **Taktix 4K MANIA** is publicly viewable in this repository, **all rights reserved** (no open-source license is granted for the application code itself).
 
 This project uses algorithms licensed under the **MIT License** from:
 - [`aleju03/mania-tracker`](https://github.com/aleju03/mania-tracker) (`dan-calc`, `prism`)

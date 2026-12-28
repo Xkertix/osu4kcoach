@@ -2660,7 +2660,7 @@ mod tests {
     #[test]
     fn lucky_cache_cleanup_protects_active_run_and_single_diff_filter() {
         let db = Database::open_in_memory().unwrap();
-        let now = 1_797_500_000;
+        let now = chrono::Utc::now().timestamp();
 
         db.upsert_beatmap(&BeatmapRecord {
             beatmap_id: 7771,

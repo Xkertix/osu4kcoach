@@ -97,7 +97,7 @@ jobs:
             } else {
               $commits = (git log -n 20 --format="- %s") -join "`n"
             }
-            $body = "## osu!mania 4K Coach $tag`n`n### Najważniejsze zmiany`n$commits"
+            $body = "## Taktix 4K MANIA $tag`n`n### Najważniejsze zmiany`n$commits"
           } else {
             $body = $rawNotes.Trim()
           }
@@ -106,7 +106,7 @@ jobs:
               '',
               '### Pliki wydania',
               '- `osu4kcoach-installer.exe` — zalecany instalator (ciemny, minimalistyczny).',
-              '- `osu!mania 4K Coach_X.Y.Z_x64-setup.exe` — tylko dla starszego updatera (można zignorować).',
+              '- `Taktix 4K MANIA_X.Y.Z_x64-setup.exe` — tylko dla starszego updatera (można zignorować).',
               '- `catalog_4k.json.gz` — automatycznie pobierany przez aplikację (można zignorować).'
             ) -join "`n"
             $final = "$body`n$filesSection`n"
