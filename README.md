@@ -13,7 +13,7 @@
 <br />
 
 <a href="https://github.com/Xkertix/osu4kcoach/releases/latest">
-  <img src="https://img.shields.io/badge/Download%20Latest%20Installer-v0.9.0-ec4899?style=for-the-badge&logo=windows&logoColor=white&labelColor=1b162d" alt="Download Latest Installer" />
+  <img src="https://img.shields.io/badge/Download%20Latest%20Installer-v0.9.2-ec4899?style=for-the-badge&logo=windows&logoColor=white&labelColor=1b162d" alt="Download Latest Installer" />
 </a>
 
 [Screenshots](#screenshots) · [Features](#features) · [Installation](#installation) · [First Launch](#first-launch) · [Privacy](#privacy--anti-inflation) · [Tech Stack](#tech-stack)
@@ -79,7 +79,7 @@
 
 ## Installation
 
-1. Download **`osu4kcoach-installer-0.9.0.exe`** from the [**Latest Release**](https://github.com/Xkertix/osu4kcoach/releases/latest).
+1. Download **`osu4kcoach-installer-0.9.2.exe`** from the [**Latest Release**](https://github.com/Xkertix/osu4kcoach/releases/latest).
 2. Run the installer — it installs locally for your Windows user (`%LOCALAPPDATA%\osu!mania 4K Coach`) and preserves your scores, cache, and settings across updates.
 3. The 4K map catalog (`catalog_4k.json.gz`) is downloaded and updated automatically in the background.
 
