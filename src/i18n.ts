@@ -194,7 +194,7 @@ export const translations = {
     filterMinCjTitle: "Minimalna gęstość chordjacków",
     filterMaxCjTitle: "Maksymalna gęstość chordjacków",
     filterOnlyPopular:
-      "Preferuj popularne / wysoko oceniane kawałki (sortuj wyżej, gdy są statystyki)",
+      "Preferuj popularne kawałki (sortuj wyżej, gdy są statystyki)",
     applyFiltersBtn: "Zastosuj filtry",
 
     // Push & PP tab
@@ -220,7 +220,7 @@ export const translations = {
     ppCustomRangeTitle: "Własny zakres PP (kliknij Auto, aby wrócić do automatycznego)",
     maxDurationLabel: "Maks. długość:",
     noLimitLabel: "Bez limitu",
-    mapsLimitLabel: "Ilość map:",
+    mapsLimitLabel: "Liczba map:",
     ppFarmEmptyMinMax:
       "Brak map spełniających wybrane Min/Max PP przy zachowaniu ≥ 95.0% oczekiwanej celności. Obniż Min PP lub przejdź do zakładki Push.",
     ppFarmEmptyFilters:
@@ -231,7 +231,7 @@ export const translations = {
     hideMapBtn: "Ukryj tę mapę",
     toastMapHidden: "Ukryto mapę z rekomendacji.",
     toastHideMapError: "Nie udało się ukryć mapy.",
-    refreshPeersBtn: "Odśwież z graczy",
+    refreshPeersBtn: "Mapy od podobnych graczy",
     refreshingPeersBtn: "Pobieram od graczy...",
     toastPeersSynced: "Zsynchronizowano graczy:",
     toastPeersEntries: "wpisów",
@@ -262,11 +262,11 @@ export const translations = {
     luckyIncludeLoved: "Uwzględnij Loved",
     luckyDrawing: "Losuję...",
     luckyDrawBtn: "Wylosuj Lucky Map",
-    luckyClearedFailed: "Cleared / Failed:",
+    luckyClearedFailed: "Zaliczona / Nie zaliczona:",
     luckyWinRate: "Skuteczność:",
-    luckyStreak: "Streak:",
+    luckyStreak: "Seria:",
     luckyBest: "Rekord:",
-    luckyAutoCheck: "Auto-check co 10 s",
+    luckyAutoCheck: "Auto-sprawdzanie co 10 s",
     luckyRatePaused: "(wstrzymany: 429)",
     luckyMissingKeys:
       "Brak kluczy osu! API v2 — automatyczne sprawdzanie wyników i tryb „Nowe niegrane” wymagają zapisania Client ID/Secret w backendzie.",
@@ -274,11 +274,11 @@ export const translations = {
     luckyEmptySuffix: ") i kliknij „Wylosuj Lucky Map”.",
     luckySourceNewBadge: "Nowa niegrana",
     luckyChances: "Szanse:",
-    luckyGoalClearPrefix: "Cel: Clear \u2265",
+    luckyGoalClearPrefix: "Cel: ≥",
     luckyCheckResultBtn: "Sprawdź wynik",
-    luckyAbandonBtn: "Poddaj / Pomiń (Failed)",
+    luckyAbandonBtn: "Poddaj / Pomiń (Porażka)",
     luckyManualHint: "Mapa unranked / graveyard / lokalna — możesz potwierdzić wynik ręcznie:",
-    luckyManualPassBtn: "Zalicz (Clear \u2265 96%)",
+    luckyManualPassBtn: "Zalicz (≥ 96%)",
     luckyManualFailBtn: "Nie zaliczone",
     luckyWaveTooltip: "Podgląd fali gęstości nut",
 
@@ -329,10 +329,10 @@ export const translations = {
     toastLuckyCheckError: "Błąd sprawdzania wyniku Lucky Map.",
     toastLuckyDrawn: "Wylosowano nową mapę Lucky Map!",
     toastLuckyDrawError: "Nie udało się wylosować mapy.",
-    toastLuckyAbandoned: "Run poddany / pominięty (Failed).",
+    toastLuckyAbandoned: "Run poddany / pominięty (Porażka).",
     toastLuckyAbandonError: "Nie udało się poddać runu.",
     toastLuckyManualCleared: "Lucky Map zaliczona ręcznie!",
-    toastLuckyManualFailed: "Run zakończony jako Failed.",
+    toastLuckyManualFailed: "Run zakończony jako nie zaliczony.",
     toastLuckyManualSaved: "Zapisano próbę ręczną.",
     toastLuckyManualError: "Błąd zapisu próby ręcznej.",
     toastLuckyOpenError: "Nie udało się otworzyć mapy.",
@@ -516,7 +516,7 @@ export const translations = {
     filterMinCjTitle: "Minimum chordjack density",
     filterMaxCjTitle: "Maximum chordjack density",
     filterOnlyPopular:
-      "Prefer highly rated / popular maps (boost sorting when stats exist)",
+      "Prefer popular maps (boost sorting when stats exist)",
     applyFiltersBtn: "Apply filters",
 
     // Push & PP tab
@@ -645,8 +645,8 @@ export const translations = {
     toastRestoredDismissedSuffix: "manually dismissed maps.",
     toastLuckyStateError: "Failed to load Lucky Map state.",
     toastLuckyDisqualifiedPrefix: "Attempt disqualified (mod:",
-    toastLuckyCleared: "Lucky Map cleared! Streak +1.",
-    toastLuckyFailed: "Used 3/3 chances — run marked as Failed.",
+    toastLuckyCleared: "Lucky Map zaliczona! Seria +1.",
+    toastLuckyFailed: "Wykorzystano 3/3 szans — podejście nie zaliczone.",
     toastLuckyNoNewAttempts: "No new attempts since the run started.",
     toastLuckyCheckError: "Failed to check Lucky Map score.",
     toastLuckyDrawn: "Drew a new Lucky Map!",

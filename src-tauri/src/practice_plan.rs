@@ -611,16 +611,18 @@ fn build_practice_plan_with_maps(
         let priority_score = dan_gap * 24.0 + acc_gap * 7.0 + neglect;
         let (dan_lbl, ref_lbl) = (dan_label_from_num(comfort_dan, is_ln), dan_label_from_num(ref_dan, is_ln));
         let reason = if total_plays == 0 {
-            format!("Brak ocenionych gier w tym stylu - warto czasem sprawdzi\u{0107} (ok. {dan_lbl}), ale priorytet maj\u{0105} zmierzone luki.")
+            format!("Brak ocenionych gier w tym stylu \u{2013} warto czasem sprawdzi\u{0107} (ok. {dan_lbl}), ale priorytet maj\u{0105} zmierzone luki.")
         } else if dan_gap >= 0.30 {
             format!("Luka Dan: tu masz ok. {dan_lbl} vs Tw\u{00f3}j poziom {ref_lbl}.")
         } else if acc_gap >= 0.45 && total_plays >= 2 {
             let fam_tag = if is_ln { "LN" } else { "RC" };
-            format!("Ni\u{017c}sza celno\u{015b}\u{0107} ({avg_acc:.1}% vs \u{015b}r. {fam_tag} {fam_avg_acc:.1}%) - warto doszlifowa\u{0107}.")
+            format!("Ni\u{017c}sza celno\u{015b}\u{0107} ({avg_acc:.1}% vs \u{015b}r. {fam_tag} {fam_avg_acc:.1}%) \u{2013} warto doszlifowa\u{0107}.")
         } else if effective_exposure <= 3 {
-            format!("Ma\u{0142}o ograne ({top100_plays} Top 100, {recent_30_plays} ost. 30 gier, {recent_30d_plays} ost. 30 dni) - dobra okazja podbi\u{0107} poziom.")
+            format!("Ma\u{0142}o ograne ({top100_plays} Top 100, {recent_30_plays} ost. 30 gier, {recent_30d_plays} ost. 30 dni) \u{2013} dobra okazja podbi\u{0107} poziom.")
+        } else if adapt_off <= -0.25 {
+            format!("Mocny styl ({dan_lbl}, {avg_acc:.1}% acc) \u{2013} stabilizacja poziomu.")
         } else {
-            format!("Mocny styl ({dan_lbl}, {avg_acc:.1}% acc) - dalsze podnoszenie sufitu.")
+            format!("Mocny styl ({dan_lbl}, {avg_acc:.1}% acc) \u{2013} dalsze podnoszenie sufitu.")
         };
         let mut tags: Vec<String> = Vec::new();
         if adapt_off >= 0.05 {
@@ -787,7 +789,7 @@ fn build_practice_plan_with_maps(
     let plan = PracticePlan {
         plan_version: CURRENT_PLAN_VERSION, created_at: now_utc, global_comfort_sr,
         rc_dan, rc_dan_label, ln_dan, ln_dan_label,
-        global_avg_acc, focus_override: clean_override, priorities: ranked_diags.into_iter().take(4).collect(),
+        global_avg_acc, focus_override: clean_override, priorities: ranked_diags,
         sessions, manual_done_ids: Vec::new(), completed_count, total_count,
     };
     (plan, all_skill_dans, all_skill_srs)
@@ -1487,7 +1489,7 @@ fn pick_fs_budget_with_ids(
             let pen = if let Some(dv) = dv_o {
                 if let Some(sk_c) = sk_c_opt {
                     if blk == "push" {
-                        // Ceiling is always relative to the map's OWN style skill_dan.
+                        // Ceiling is bounded by BOTH the map's own style skill_dan and the global Push target (tdan).
                         let extra_cap = if sk == "cj" && req_sk != Some("cj") {
                             0.45
                         } else if req_sk.is_none() {
@@ -1496,6 +1498,7 @@ fn pick_fs_budget_with_ids(
                             0.85
                         };
                         if dv > sk_c + extra_cap { continue; }
+                        if dv > tdan + 0.55 { continue; }
                         // Keep PUSH strictly above TRENING upper bound (sk_c + 0.30).
                         if dv < sk_c + 0.35 { continue; }
                     } else if blk == "weakness" {
@@ -1613,7 +1616,18 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
     if !force {
         if let Some(mut s) = prev_saved.clone() {
             if s.created_date == today && s.length_mode == mode && s.focus_override == ov && !s.items.is_empty() && !s.priorities.is_empty() {
-                refresh_fs(db, &mut s); s.replay_cue = load_replay_coach_cue(db); return Ok(s);
+                refresh_fs(db, &mut s);
+                // Keep displayed RC/LN Dan synced with the live SQLite Dan cache (no disk I/O).
+                let scores_live = db.list_player_scores().unwrap_or_default();
+                let bms_live: HashMap<i64, _> = db.list_beatmaps().unwrap_or_default().into_iter().map(|b| (b.beatmap_id, b)).collect();
+                let mut d_live: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
+                if let Ok(ad) = db.list_all_dan_estimates() { for r in ad { d_live.insert((r.beatmap_id, r.rate_pct), r); } }
+                if let Some((rc_opt, ln_opt)) = crate::pp_push::compute_cached_dan_summary_with_cache(db, &scores_live, &bms_live, None, &mut d_live) {
+                    if let Some((v, lbl)) = rc_opt { s.rc_dan = v; s.rc_dan_label = lbl; }
+                    if let Some((v, lbl)) = ln_opt { s.ln_dan = v; s.ln_dan_label = lbl; }
+                }
+                s.replay_cue = load_replay_coach_cue(db);
+                return Ok(s);
             }
         }
     }
@@ -1665,7 +1679,7 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
     let sk_sr = dp.priorities.iter().find(|p| p.skill == fsk).map(|p| p.comfort_sr).unwrap_or((dp.global_comfort_sr + fs_adapt * 0.42).max(1.2));
     let w_tacc = ((96.0 + fs_adapt * 0.8).clamp(95.2, 97.5) * 2.0).round() / 2.0;
     let p_tacc = ((94.0 + fs_adapt * 1.0).clamp(93.0, 96.5) * 2.0).round() / 2.0;
-    let p_dan = bdan.max(sk_d) + (0.75 + fs_adapt * 0.30).clamp(0.45, 1.35);
+    let p_dan = (bdan.max(sk_d) + (0.75 + fs_adapt * 0.30).clamp(0.45, 1.35)).min(bdan + 1.15);
     let p_sr = dp.global_comfort_sr.max(sk_sr) + (0.50 + fs_adapt * 0.20).clamp(0.25, 0.90);
     let target_total = fs_target_secs(mode);
     let ((min_w, max_w), (min_p, max_p), (min_f, max_f)) = fs_block_limits(mode);
@@ -2372,5 +2386,27 @@ mod tests {
         refresh_fs(&db, &mut plan);
         assert!(plan.items[0].played, "score played after created_at must complete the session");
         assert_eq!(plan.completed_count, 1);
+    }
+
+    #[test]
+    fn push_block_caps_global_gamma_outlier_even_when_style_dan_is_high() {
+        let meta = vec![
+            mk_meta(3909141, "You Say Run", "Gift", "ranked", 5.52, 185.0, 140, "stream"),
+        ];
+        let mut styles = HashMap::new();
+        styles.insert(3909141, "stream".to_string());
+        let mut dans = HashMap::new();
+        dans.insert((3909141, 100), mk_dan_rec(3909141, 12.82, "gamma-"));
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("stream".to_string(), 12.18); // inflated by DT outlier
+
+        // Global push target tdan clamped to bdan + 1.15 = 12.12 -> 12.82 > 12.12 + 0.55 = 12.67
+        let picked = pick_fs_budget_with_skills(
+            "push", "push", 94.0, 100, None, false, 12.12, 5.8,
+            None, &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &meta, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
+            65, 290, None, None, &HashMap::new(), false, &skill_dans, &HashMap::new(),
+        );
+        assert!(picked.is_none(), "RC Gamma- (12.82) must be blocked from +0.75 Dan Push block");
     }
 }

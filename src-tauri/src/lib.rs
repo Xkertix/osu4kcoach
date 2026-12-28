@@ -21,8 +21,9 @@ use lucky_map::{check_lucky_run_live, get_lucky_state, LuckyStatePayload};
 use osu_api::OsuClient;
 use player_profiler::{recompute_skill_profiles, sync_player_scores, sync_recent_scores_only};
 use pp_push::{
-    query_dan_browser, query_discover_cached_advanced, recommend_pp_farm_with_mode, recover_meta_from_osu_file, DanBrowserResult,
-    recommend_push_with_mode, PpFarmResult, PushResult, DEFAULT_MAX_DURATION_SEC,
+    query_dan_browser, query_discover_cached_advanced, recommend_pp_farm_with_mode,
+    recommend_push_with_mode_and_cache, recover_meta_from_osu_file, DanBrowserResult,
+    PpFarmResult, PushResult, DEFAULT_MAX_DURATION_SEC,
 };
 use recommender::{
     apply_music_vote_weights, build_or_refresh_profile, get_recommendations, get_warmup_cards,
@@ -641,16 +642,13 @@ async fn get_pp_farm_recommendations(
     form_mode: Option<String>,
     mood: Option<String>,
 ) -> Result<PpFarmResult, String> {
+    let _ = mood;
     let eff_max_dur = match max_duration_sec {
         None => Some(DEFAULT_MAX_DURATION_SEC),
         Some(v) if v <= 0 => None,
         Some(v) => Some(v),
     };
-    let mood_sr_offset = match mood.as_deref().map(str::trim) {
-        Some("chill") => Some(-0.35),
-        Some("tryhard") => Some(0.25),
-        _ => Some(0.0),
-    };
+    let mood_sr_offset = Some(0.0);
     let osu_cache_dir = state.data_dir.join("osu_cache");
     let req_limit = limit.unwrap_or(24);
     let mut res = recommend_pp_farm_with_mode(
@@ -672,6 +670,34 @@ async fn get_pp_farm_recommendations(
     )?;
     let mut seen_pp_sets = std::collections::HashSet::new();
     res.items.retain(|it| it.beatmapset_id <= 0 || seen_pp_sets.insert(it.beatmapset_id));
+    // Re-verify live status for top PP Farm candidates so pre-v0.8.2 Loved maps stored as "ranked" get fixed permanently.
+    let check_ids: Vec<i64> = res
+        .items
+        .iter()
+        .map(|it| it.beatmap_id)
+        .filter(|&id| id > 0)
+        .take(50)
+        .collect();
+    if !check_ids.is_empty() {
+        if let Ok(Ok(live_statuses)) = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            state.api.fetch_beatmap_statuses(&check_ids),
+        )
+        .await
+        {
+            if !live_statuses.is_empty() {
+                let mut live_map = std::collections::HashMap::with_capacity(live_statuses.len());
+                for (bmid, set_id, status) in live_statuses {
+                    let _ = state.db.update_beatmap_status_and_set(bmid, set_id, &status);
+                    live_map.insert(bmid, status);
+                }
+                res.items.retain(|it| match live_map.get(&it.beatmap_id) {
+                    Some(st) => pp_push::is_ranked_or_approved_status(st),
+                    None => true,
+                });
+            }
+        }
+    }
     res.items.truncate(req_limit);
     Ok(res)
 }
@@ -704,13 +730,14 @@ async fn get_push_recommendations(
     )
     .await;
     let eff_max_dur = max_duration_sec.filter(|&v| v > 0);
-    let mut res = recommend_push_with_mode(
+    let mut res = recommend_push_with_mode_and_cache(
         &state.db,
         target_style.as_deref(),
         only_new_unplayed.unwrap_or(false),
         eff_max_dur,
         limit.unwrap_or(24),
         nomod_only,
+        Some(&osu_cache_dir),
     )?;
     for it in &mut res.items {
         if it.meta.is_none() {
@@ -820,11 +847,8 @@ async fn get_discover_cached_recommendations(
             }
         }
     }
-    let dan_over_cap = match mood.as_deref().map(str::trim) {
-        Some("chill") => 0.75,
-        Some("tryhard") => 2.00,
-        _ => 1.35,
-    };
+    let _ = mood;
+    let dan_over_cap = 1.35;
 
     let mut deduped: Vec<BeatmapWithMetrics> = Vec::with_capacity(raw_rows.len());
     let mut seen_sets = std::collections::HashSet::new();
@@ -904,6 +928,21 @@ async fn get_discover_cached_recommendations(
                 &row.beatmap.ranked_status,
                 row.metrics.rosu_sr,
                 Some(&osu_cache_dir),
+            );
+        }
+        if let Ok(Some(d)) = state.db.get_dan_estimate(row.beatmap.beatmap_id, 100) {
+            let is_ln = d.family == "ln" || (row.beatmap.ln_ratio >= 0.45 && d.ln_raw_dan.is_some());
+            let disp = if is_ln && d.family != "ln" {
+                d.ln_display_name.as_deref().unwrap_or(&d.display_name)
+            } else {
+                d.display_name.as_str()
+            };
+            row.dan_label = Some(pp_push::pretty_dan_name(disp, is_ln));
+            row.beatmap.dominant_style = dan_engine::resolve_display_style(
+                &row.beatmap.dominant_style,
+                row.beatmap.ln_ratio,
+                Some(&d),
+                false,
             );
         }
     }
@@ -1205,7 +1244,23 @@ pub struct MapDetailsPayload {
 async fn get_style_mix_batch(
     state: State<'_, AppState>,
     beatmap_ids: Vec<i64>,
+    rate_pcts: Option<Vec<i32>>,
 ) -> Result<std::collections::HashMap<String, Vec<dan_engine::StyleMixEntry>>, String> {
+    if let Some(rates) = rate_pcts.filter(|rs| rs.len() == beatmap_ids.len()) {
+        let pairs: Vec<(i64, i32)> = beatmap_ids.into_iter().zip(rates).collect();
+        let inputs = state
+            .db
+            .get_style_mix_inputs_batch_for_rates(&pairs)
+            .map_err(|e| e.to_string())?;
+        let mut out = std::collections::HashMap::with_capacity(inputs.len());
+        for ((id, rate), (msd_json, cache_scores, ln_ratio)) in inputs {
+            let mix = dan_engine::compute_style_mix(msd_json.as_deref(), cache_scores, ln_ratio, 4);
+            if !mix.is_empty() {
+                out.insert(format!("{id}@{rate}"), mix);
+            }
+        }
+        return Ok(out);
+    }
     let inputs = state
         .db
         .get_style_mix_inputs_batch(&beatmap_ids)

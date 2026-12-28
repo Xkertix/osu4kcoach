@@ -54,6 +54,10 @@ pub struct LuckyStatePayload {
     pub last_eval: Option<LuckyEvalOutcome>,
     #[serde(default)]
     pub peer_count: i64,
+    #[serde(default)]
+    pub dan_label: Option<String>,
+    #[serde(default)]
+    pub display_style: Option<String>,
 }
 
 pub fn compute_lucky_stats(runs: &[LuckyRunRecord]) -> LuckyStats {
@@ -350,6 +354,7 @@ pub fn draw_lucky_run(
     let stats = compute_lucky_stats(&runs);
     let meta = load_lucky_meta(db, chosen_bm.beatmap_id);
     let peer_count = peer_counts.get(&chosen_bm.beatmap_id).copied().unwrap_or(0);
+    let (dan_label, display_style) = load_lucky_dan_and_style(db, &chosen_bm);
 
     Ok(LuckyStatePayload {
         active_run: Some(run),
@@ -359,6 +364,8 @@ pub fn draw_lucky_run(
         stats,
         last_eval: None,
         peer_count,
+        dan_label,
+        display_style,
     })
 }
 
@@ -383,6 +390,10 @@ pub fn abandon_lucky_run(db: &Database, now_utc: i64) -> Result<LuckyStatePayloa
         .ok()
         .and_then(|m| m.get(&run.beatmap_id).copied())
         .unwrap_or(0);
+    let (dan_label, display_style) = beatmap
+        .as_ref()
+        .map(|b| load_lucky_dan_and_style(db, b))
+        .unwrap_or((None, None));
 
     Ok(LuckyStatePayload {
         active_run: Some(run),
@@ -392,6 +403,8 @@ pub fn abandon_lucky_run(db: &Database, now_utc: i64) -> Result<LuckyStatePayloa
         stats,
         last_eval: None,
         peer_count,
+        dan_label,
+        display_style,
     })
 }
 
@@ -442,6 +455,10 @@ pub fn manual_lucky_attempt(
         .unwrap_or(0);
 
     let status_changed = run.status != "active";
+    let (dan_label, display_style) = beatmap
+        .as_ref()
+        .map(|b| load_lucky_dan_and_style(db, b))
+        .unwrap_or((None, None));
     Ok(LuckyStatePayload {
         active_run: Some(run),
         beatmap,
@@ -454,6 +471,8 @@ pub fn manual_lucky_attempt(
             status_changed,
         }),
         peer_count,
+        dan_label,
+        display_style,
     })
 }
 
@@ -480,6 +499,10 @@ pub async fn check_lucky_run_live(
             .ok()
             .and_then(|m| m.get(&expired.beatmap_id).copied())
             .unwrap_or(0);
+        let (dan_label, display_style) = beatmap
+            .as_ref()
+            .map(|b| load_lucky_dan_and_style(db, b))
+            .unwrap_or((None, None));
         return Ok(LuckyStatePayload {
             active_run: Some(expired),
             beatmap,
@@ -492,6 +515,8 @@ pub async fn check_lucky_run_live(
                 status_changed: true,
             }),
             peer_count,
+            dan_label,
+            display_style,
         });
     }
     let recent_scores = api
@@ -515,6 +540,10 @@ pub async fn check_lucky_run_live(
         .ok()
         .and_then(|m| m.get(&run.beatmap_id).copied())
         .unwrap_or(0);
+    let (dan_label, display_style) = beatmap
+        .as_ref()
+        .map(|b| load_lucky_dan_and_style(db, b))
+        .unwrap_or((None, None));
 
     Ok(LuckyStatePayload {
         active_run: Some(run),
@@ -524,6 +553,8 @@ pub async fn check_lucky_run_live(
         stats,
         last_eval: Some(outcome),
         peer_count,
+        dan_label,
+        display_style,
     })
 }
 
@@ -549,6 +580,10 @@ pub fn get_lucky_state(db: &Database) -> Result<LuckyStatePayload, String> {
     } else {
         (None, None, None, 0)
     };
+    let (dan_label, display_style) = beatmap
+        .as_ref()
+        .map(|b| load_lucky_dan_and_style(db, b))
+        .unwrap_or((None, None));
     Ok(LuckyStatePayload {
         active_run,
         beatmap,
@@ -557,7 +592,29 @@ pub fn get_lucky_state(db: &Database) -> Result<LuckyStatePayload, String> {
         stats,
         last_eval: None,
         peer_count,
+        dan_label,
+        display_style,
     })
+}
+
+fn load_lucky_dan_and_style(db: &Database, bm: &BeatmapRecord) -> (Option<String>, Option<String>) {
+    let dan_opt = db.get_dan_estimate(bm.beatmap_id, 100).ok().flatten();
+    let display_style = Some(crate::dan_engine::resolve_display_style(
+        &bm.dominant_style,
+        bm.ln_ratio,
+        dan_opt.as_ref(),
+        false,
+    ));
+    let dan_label = dan_opt.map(|d| {
+        let is_ln = d.family == "ln" || (bm.ln_ratio >= 0.45 && d.ln_raw_dan.is_some());
+        let disp = if is_ln && d.family != "ln" {
+            d.ln_display_name.as_deref().unwrap_or(&d.display_name)
+        } else {
+            d.display_name.as_str()
+        };
+        crate::pp_push::pretty_dan_name(disp, is_ln)
+    });
+    (dan_label, display_style)
 }
 
 fn load_lucky_meta(db: &Database, beatmap_id: i64) -> Option<BeatmapCacheMeta> {
@@ -862,6 +919,35 @@ mod tests {
         assert!(expired.is_some());
         assert_eq!(expired.unwrap().status, "failed");
         assert!(db.get_active_lucky_run().unwrap().is_none());
+    }
+
+    #[test]
+    fn lucky_new_excludes_owned_set_and_failed_ht() {
+        let db = Database::open_in_memory().unwrap();
+        let now = 1_797_500_000;
+        let mk = |id: i64, set_id: i64, in_lib: bool| BeatmapRecord {
+            beatmap_id: id, beatmapset_id: set_id, key_count: 4, ranked_status: "ranked".to_string(),
+            total_notes: 800, ln_count: 0, ln_ratio: 0.0, drain_sec: 100.0, bpm_mode: 180.0,
+            bpm_max: 180.0, sv_change_count: 0, sv_multiplier_std: 0.0, has_bpm_gimmick: false,
+            p50_nps: 8.0, p90_nps: 11.0, max_nps: 14.0, active_drain_sec: 75.0,
+            active_drain_ratio: 0.75, max_cont_sec: 50.0, half_split_ratio: 1.0,
+            is_stamina_trap: false, dominant_style: "js".to_string(), style_tags_json: "[]".to_string(),
+            is_vibro_base: false, in_lazer_library: in_lib, sha256_hash: format!("s{id}"),
+            md5_hash: format!("m{id}"), osu_file_path: String::new(), indexed_at: now,
+        };
+        db.upsert_beatmap(&mk(901, 5001, true)).unwrap();  // owned
+        db.upsert_beatmap(&mk(902, 5001, false)).unwrap(); // sibling of owned set
+        db.upsert_beatmap(&mk(903, 5002, false)).unwrap(); // played failed HT
+        db.upsert_beatmap(&mk(904, 5003, false)).unwrap(); // truly new
+        db.upsert_recent_scores(&[crate::db::PlayerScoreRecord {
+            score_id: 9003, beatmap_id: 903, is_lazer: true, passed: false,
+            mods_json: r#"["HT"]"#.to_string(), rate_pct: 75,
+            n320: 100, n300: 50, n200: 10, n100: 0, n50: 0, n_miss: 20,
+            acc_305: 80.0, acc_320: 78.0, pp_official: None, played_at: now, is_top100: false,
+        }]).unwrap();
+        let cands = db.query_lucky_candidates("new", true).unwrap();
+        let ids: Vec<i64> = cands.into_iter().map(|(b, _)| b.beatmap_id).collect();
+        assert_eq!(ids, vec![904], "Only truly new unplayed diff 904 must be eligible");
     }
 }
 

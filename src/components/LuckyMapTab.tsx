@@ -299,7 +299,8 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
             <button
               type="button"
               className={`pill-btn ${sourceMode === "library" ? "active" : ""}`}
-              onClick={() => setSourceMode("library")} title={isRunActive ? "Finish or forfeit active run first / Najpierw doko\u0144cz lub poddaj aktywny run" : undefined}
+              onClick={() => setSourceMode("library")}
+              title={isRunActive ? (lang === "en" ? "Finish or forfeit active run first" : "Najpierw doko\u0144cz lub poddaj aktywny run") : undefined}
               disabled={isRunActive}
             >
               {t("luckySourceLibrary")}
@@ -307,14 +308,23 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
             <button
               type="button"
               className={`pill-btn ${sourceMode === "new" ? "active" : ""}`}
-              onClick={() => setSourceMode("new")} title={isRunActive ? "Finish or forfeit active run first / Najpierw doko\u0144cz lub poddaj aktywny run" : undefined}
+              onClick={() => setSourceMode("new")}
+              title={isRunActive ? (lang === "en" ? "Finish or forfeit active run first" : "Najpierw doko\u0144cz lub poddaj aktywny run") : undefined}
               disabled={isRunActive}
             >
               {t("luckySourceNew")}
             </button>
           </div>
 
-          <label className="checkbox-row" style={{ paddingTop: 0 }}>
+          <label
+            className="checkbox-row"
+            style={{ paddingTop: 0 }}
+            title={
+              lang === "en"
+                ? "Disables SR comfort, SV/gimmick and vibro filters — anything 4K can be drawn!"
+                : "Wy\u0142\u0105cza filtry poziomu SR, SV/gimmick i vibro \u2014 mo\u017ce wypa\u015b\u0107 dowolna mapa 4K!"
+            }
+          >
             <input
               type="checkbox"
               className="dark-checkbox"
@@ -438,7 +448,12 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
           <div className="card-content">
             <div className="card-top-badges">
               <div className="badge-row">
-                <span className="badge">{bm.ranked_status ? bm.ranked_status[0].toUpperCase() + bm.ranked_status.slice(1) : "Local"}</span>
+                <span className="badge">{bm.ranked_status ? bm.ranked_status[0].toUpperCase() + bm.ranked_status.slice(1) : (lang === "en" ? "Local" : "Lokalna")}</span>
+                {state?.dan_label && (
+                  <span className="badge pp" title={lang === "en" ? "Dan estimate from mania-tracker dan-calc" : "Ocena Dan z mania-tracker dan-calc"}>
+                    {state.dan_label}
+                  </span>
+                )}
                 <span className="badge">
                   {activeRun.source_mode === "new" ? t("luckySourceNewBadge") : t("luckySourceLibrary")}
                 </span>
@@ -454,31 +469,17 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
                   const mm = Math.floor((rem % 3600) / 60);
                   const bg = rem < 3600 ? "rgba(248,113,113,0.22)" : rem < 14400 ? "rgba(251,191,36,0.20)" : "rgba(168,85,247,0.18)";
                   const col = rem < 3600 ? "#fca5a5" : rem < 14400 ? "#fde68a" : "#e9d5ff";
-                  const unitH = lang === "en" ? "h" : "g";
                   return (
-                    <span className="badge" style={{ background: bg, color: col }} title={lang === "en" ? "Time left before auto-fail (24h)" : "Pozosta\u0142y czas na zagranie mapy (potem Failed)"}>
-                      {"\u23f1"} {hh}{unitH} {String(mm).padStart(2, "0")}m
+                    <span className="badge" style={{ background: bg, color: col }} title={lang === "en" ? "Time left before auto-fail (24h)" : "Pozosta\u0142y czas na zagranie mapy (potem pora\u017cka)"}>
+                      {"\u23f1"} {hh}h {String(mm).padStart(2, "0")}m
                     </span>
                   );
                 })()}
                 {bm.is_stamina_trap && <span className="badge push">Stamina</span>}
-                {(state?.peer_count ?? 0) >= 1 && (
-                  <span
-                    className="badge peers"
-                    title={
-                      lang === "en"
-                        ? `Played by ${state?.peer_count} similar-skill ${state?.peer_count === 1 ? "player" : "players"} in Peer Meta`
-                        : `Grane przez ${state?.peer_count} ${state?.peer_count === 1 ? "gracza" : "graczy"} o podobnym poziomie w Peer Meta`
-                    }
-                  >
-                    🔥 {state?.peer_count}{" "}
-                    {state?.peer_count === 1 ? t("peerBadgeSingular") : t("peerBadgePlural")}
-                  </span>
-                )}
                 {activeRun.status === "cleared" && (
                   <span className="badge done">
                     <CheckCircle2 size={11} style={{ display: "inline", marginRight: 3 }} />
-                    Cleared
+                    {lang === "en" ? "Cleared" : "Zaliczona"}
                   </span>
                 )}
                 {activeRun.status === "failed" && (
@@ -490,13 +491,19 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
                       borderColor: "rgba(233, 117, 117, 0.45)",
                     }}
                   >
-                    Failed
+                    {lang === "en" ? "Failed" : "Nie zaliczona"}
                   </span>
                 )}
               </div>
 
               <span style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
-                {t("bestAccLabel")} <strong>{activeRun.best_acc_305.toFixed(2)}%</strong>
+                {activeRun.attempts_used === 0 && activeRun.best_acc_305 <= 0 ? (
+                  <strong>{lang === "en" ? "No attempt yet" : "Brak wyniku"}</strong>
+                ) : (
+                  <>
+                    {t("bestAccLabel")} <strong>{activeRun.best_acc_305.toFixed(2)}%</strong>
+                  </>
+                )}
               </span>
             </div>
 
@@ -516,21 +523,22 @@ export const LuckyMapTab: React.FC<LuckyMapTabProps> = ({
               <span className="stat-dot">•</span>
               <span>{`${Math.floor(Math.max(0, Math.round(bm.drain_sec)) / 60)}:${String(Math.max(0, Math.round(bm.drain_sec)) % 60).padStart(2, "0")}`}</span>
               <span className="stat-dot">•</span>
-              <span
-                className="style-badge"
-                data-style={
-                  bm.dominant_style.toLowerCase() === "jumpstream"
+              {(() => {
+                const effStyle = (state?.display_style || bm.dominant_style || "stream").toLowerCase();
+                const styleKey =
+                  effStyle === "jumpstream"
                     ? "js"
-                    : bm.dominant_style.toLowerCase() === "handstream"
+                    : effStyle === "handstream"
                       ? "hs"
-                      : bm.dominant_style.toLowerCase() === "chordjack"
+                      : effStyle === "chordjack"
                         ? "cj"
-                        : bm.dominant_style.toLowerCase()
-                }
-              >
-                {bm.dominant_style.toUpperCase()}
-                {bm.is_stamina_trap ? " \u2022 Stamina" : ""}
-              </span>
+                        : effStyle;
+                return (
+                  <span className="style-badge" data-style={styleKey}>
+                    {styleKey.toUpperCase()}
+                  </span>
+                );
+              })()}
               <span className="stat-dot">•</span>
               <span>LN {Math.round(bm.ln_ratio * 100)}%</span>
             </div>

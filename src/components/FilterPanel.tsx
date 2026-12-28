@@ -101,26 +101,35 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
         <div className="filter-label">
           <span>{t("filterLengthSec")}</span>
           <span>
-            {filters.length_min}s – {filters.length_max}s
+            {filters.length_min}s – {filters.length_max > 0 ? `${filters.length_max}s` : "∞"}
           </span>
         </div>
         <div className="range-row">
           <input
             type="number"
             className="filter-input"
-            min={20}
-            max={600}
+            min={0}
+            max={900}
             value={filters.length_min}
-            onChange={(e) => update("length_min", Number(e.target.value) || 60)}
+            onChange={(e) => update("length_min", Math.max(0, Number(e.target.value) || 0))}
           />
           <span style={{ color: "var(--text-dim)" }}>–</span>
           <input
             type="number"
             className="filter-input"
-            min={30}
-            max={900}
-            value={filters.length_max}
-            onChange={(e) => update("length_max", Number(e.target.value) || 260)}
+            min={0}
+            max={3600}
+            placeholder="∞"
+            value={filters.length_max > 0 ? filters.length_max : ""}
+            onChange={(e) => {
+              const raw = e.target.value.trim();
+              if (!raw) {
+                update("length_max", 0);
+                return;
+              }
+              const v = Number(raw);
+              update("length_max", Number.isFinite(v) && v > 0 ? v : 0);
+            }}
           />
         </div>
       </div>

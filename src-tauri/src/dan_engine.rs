@@ -433,6 +433,14 @@ pub fn resolve_display_style(
         }
     }
 
+    if tile == "tech" && raw_bm != "tech" {
+        if let Some(m) = msd {
+            if m.js > m.tech + 0.5 && m.js >= m.stream && m.js >= m.hs {
+                return "js".to_string();
+            }
+        }
+    }
+
     if !tile.is_empty() {
         tile
     } else {
@@ -586,6 +594,23 @@ mod tests {
         assert_eq!(resolve_display_style("js", 0.02, Some(&jof_vol1), false), "js");
         assert_eq!(resolve_practice_style_override("stamina", 2.0, Some(&jof_vol1)), Some("js"));
         assert_eq!(resolve_display_style("js", 0.02, Some(&mk_dan("stamina", "rice", "[]")), false), "js");
+    }
+
+    #[test]
+    fn resolves_grayedout_js_and_mood_breaker_cj() {
+        let grayedout_130 = mk_dan(
+            "tech",
+            "rice",
+            r#"[["Stream",18.82],["Jumpstream",24.69],["Handstream",23.16],["Stamina",24.34],["JackSpeed",17.06],["Chordjack",20.90],["Technical",23.80]]"#,
+        );
+        assert_eq!(resolve_display_style("js", 0.171, Some(&grayedout_130), false), "js");
+
+        let mood_breaker = mk_dan(
+            "jack",
+            "rice",
+            r#"[["Stream",17.78],["Jumpstream",23.21],["Handstream",19.30],["Stamina",23.05],["JackSpeed",18.82],["Chordjack",24.67],["Technical",21.70]]"#,
+        );
+        assert_eq!(resolve_display_style("hs", 0.016, Some(&mood_breaker), false), "cj");
     }
 
     #[test]

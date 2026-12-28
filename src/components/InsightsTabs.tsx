@@ -43,7 +43,6 @@ function fmtPl(n: number, one: string, few: string, many: string): string {
 }
 const fmtAttempts = (n: number, lang: string) => lang === "en" ? `${n} ${n === 1 ? "attempt" : "attempts"}` : fmtPl(n, "pr\u00f3ba", "pr\u00f3by", "pr\u00f3b");
 const fmtMaps = (n: number, lang: string) => lang === "en" ? `${n} ${n === 1 ? "map" : "maps"}` : fmtPl(n, "mapa", "mapy", "map");
-const fmtSongs = (n: number, lang: string) => lang === "en" ? `${n} ${n === 1 ? "song" : "songs"}` : fmtPl(n, "piosenka", "piosenki", "piosenek");
 const fmtLen = (sec: number) => `${Math.floor(Math.max(0, Math.round(sec)) / 60)}:${String(Math.max(0, Math.round(sec)) % 60).padStart(2, "0")}`;
 const fmtSigned = (v: number, digits = 2, suffix = "") => `${v > 0 ? "+" : ""}${v.toFixed(digits)}${suffix}`;
 
@@ -428,7 +427,7 @@ export const WeeklyNewTab: React.FC<{
           <div>
             <strong style={{ fontSize: 15 }}>{lang === "en" ? "New for you this week" : "Nowe dla Ciebie w tym tygodniu"}</strong>
             <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              {loading ? (lang === "en" ? `Checking osu! API & auto-downloading new 4K .osu files (${days}d)...` : `Sprawdzam nowe mapy z ostatnich ${days} dni i pobieram brakuj\u0105ce .osu...`) : resp ? (lang === "en" ? `Range: ${resp.sr_min.toFixed(2)}-${resp.sr_max.toFixed(2)}\u2605${DOT}Last ${resp.window_days}d${DOT}${showAllDiffs ? fmtMaps(visible.length, lang) : fmtSongs(visible.length, lang)}` : `Zakres: ${resp.sr_min.toFixed(2)}-${resp.sr_max.toFixed(2)}\u2605${DOT}Ostatnie ${resp.window_days} dni${DOT}${showAllDiffs ? fmtMaps(visible.length, lang) : fmtSongs(visible.length, lang)}`) : ""}
+              {loading ? (lang === "en" ? `Checking osu! API & auto-downloading new 4K .osu files (${days}d)...` : `Sprawdzam nowe mapy z ostatnich ${days} dni i pobieram brakuj\u0105ce .osu...`) : resp ? (lang === "en" ? `Range: ${resp.sr_min.toFixed(2)}-${resp.sr_max.toFixed(2)}\u2605${DOT}Last ${resp.window_days}d${DOT}${fmtMaps(visible.length, lang)}` : `Zakres: ${resp.sr_min.toFixed(2)}-${resp.sr_max.toFixed(2)}\u2605${DOT}Ostatnie ${resp.window_days} dni${DOT}${fmtMaps(visible.length, lang)}`) : ""}
             </div>
           </div>
         </div>
@@ -465,7 +464,7 @@ export const WeeklyNewTab: React.FC<{
                     <span className="badge">{item.status ? item.status[0].toUpperCase() + item.status.slice(1) : ""}</span>
                     {item.ranked_at > 0 && <span className="badge">{fmtRelativeDays(item.ranked_at, lang)}</span>}
                     {item.drain_sec >= 270 && <span className="badge push">{lang === "en" ? "Marathon" : "Maraton"}</span>}
-                    {item.downloaded_now && !isInLazer && <span className="badge" style={{ color: "#cbd5e1", background: "rgba(148,163,184,0.12)", borderColor: "rgba(148,163,184,0.28)" }} title={lang === "en" ? ".osu file cached in the app for analysis (not yet in osu!lazer)" : "Plik .osu zapisany w bazie aplikacji do analizy (nie w osu!lazer)"}>{lang === "en" ? "In cache" : "W bazie"}</span>}
+                    {item.downloaded_now && !isInLazer && <span className="badge" style={{ color: "#cbd5e1", background: "rgba(148,163,184,0.12)", borderColor: "rgba(148,163,184,0.28)" }} title={lang === "en" ? "Map is in the app catalog for analysis (.osu cached) — click Open in osu! to download into osu!lazer" : "Mapa jest w katalogu aplikacji do analizy (plik .osu w cache) \u2014 kliknij Otw\u00f3rz w osu!, aby pobra\u0107 j\u0105 do osu!lazer"}>{lang === "en" ? "In catalog" : "W katalogu"}</span>}
                   </div>
                   <div className="card-title">{title}</div>
                   <div className="card-subtitle">{`${item.meta?.artist || ""}${DOT}[${item.meta?.version || "4K"}]`}</div>

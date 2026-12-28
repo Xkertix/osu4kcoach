@@ -157,6 +157,7 @@ export interface BeatmapWithMetrics {
   metrics: BeatmapRateMetricsRecord;
   meta: BeatmapCacheMeta | null;
   peer_count?: number;
+  dan_label?: string | null;
 }
 
 export interface PeerSyncSummary {
@@ -304,6 +305,8 @@ export interface LuckyStatePayload {
   stats: LuckyStats;
   last_eval: LuckyEvalOutcome | null;
   peer_count?: number;
+  dan_label?: string | null;
+  display_style?: string | null;
 }
 
 export interface MapCardData {

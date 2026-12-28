@@ -3,13 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { StyleMixEntry, normStyleKey, styleFullLabel, styleShortLabel } from "../utils/styleMix";
 
 // Shared module-level cache & microtask batcher so rendering 20 cards sends 1 IPC call.
-const mixCache = new Map<number, StyleMixEntry[]>();
-const pendingIds = new Set<number>();
-const listeners = new Map<number, Set<() => void>>();
+const mixCache = new Map<string, StyleMixEntry[]>();
+const pendingKeys = new Map<string, { beatmapId: number; ratePct: number }>();
+const listeners = new Map<string, Set<() => void>>();
 let flushScheduled = false;
 
-function notifyId(id: number) {
-  const subs = listeners.get(id);
+function notifyKey(key: string) {
+  const subs = listeners.get(key);
   if (!subs) return;
   for (const cb of subs) cb();
 }
@@ -19,56 +19,65 @@ function scheduleFlush() {
   flushScheduled = true;
   window.setTimeout(() => {
     flushScheduled = false;
-    if (pendingIds.size === 0) return;
-    const batch = Array.from(pendingIds);
-    pendingIds.clear();
+    if (pendingKeys.size === 0) return;
+    const entries = Array.from(pendingKeys.entries());
+    pendingKeys.clear();
+    const beatmapIds = entries.map(([, v]) => v.beatmapId);
+    const ratePcts = entries.map(([, v]) => v.ratePct);
     void invoke<Record<string, StyleMixEntry[]>>("get_style_mix_batch", {
-      beatmapIds: batch,
+      beatmapIds,
+      ratePcts,
     })
       .then((res) => {
-        for (const id of batch) {
-          const val = res?.[String(id)] ?? [];
-          mixCache.set(id, val);
-          notifyId(id);
+        for (const [key] of entries) {
+          const val = res?.[key] ?? [];
+          mixCache.set(key, val);
+          notifyKey(key);
         }
       })
       .catch(() => {
-        for (const id of batch) {
-          mixCache.set(id, []);
-          notifyId(id);
+        for (const [key] of entries) {
+          mixCache.set(key, []);
+          notifyKey(key);
         }
       });
   }, 16);
 }
 
-function useStyleMix(beatmapId: number, provided?: StyleMixEntry[]): StyleMixEntry[] {
+function useStyleMix(
+  beatmapId: number,
+  ratePct: number,
+  provided?: StyleMixEntry[]
+): StyleMixEntry[] {
+  const cacheKey = `${beatmapId}@${ratePct}`;
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
     if (provided !== undefined || !beatmapId) return;
-    if (mixCache.has(beatmapId)) return;
-    let subs = listeners.get(beatmapId);
+    if (mixCache.has(cacheKey)) return;
+    let subs = listeners.get(cacheKey);
     if (!subs) {
       subs = new Set();
-      listeners.set(beatmapId, subs);
+      listeners.set(cacheKey, subs);
     }
     const cb = () => setTick((n) => n + 1);
     subs.add(cb);
-    pendingIds.add(beatmapId);
+    pendingKeys.set(cacheKey, { beatmapId, ratePct });
     scheduleFlush();
     return () => {
       subs?.delete(cb);
-      if (subs && subs.size === 0) listeners.delete(beatmapId);
+      if (subs && subs.size === 0) listeners.delete(cacheKey);
     };
-  }, [beatmapId, provided]);
+  }, [beatmapId, ratePct, cacheKey, provided]);
 
   if (provided !== undefined) return provided;
   void tick;
-  return mixCache.get(beatmapId) ?? [];
+  return mixCache.get(cacheKey) ?? [];
 }
 
 interface StyleMixBarProps {
   beatmapId: number;
+  ratePct?: number;
   fallbackStyle?: string;
   isStaminaTrap?: boolean;
   entries?: StyleMixEntry[];
@@ -79,6 +88,7 @@ interface StyleMixBarProps {
 
 export const StyleMixBar: React.FC<StyleMixBarProps> = ({
   beatmapId,
+  ratePct = 100,
   fallbackStyle,
   isStaminaTrap = false,
   entries,
@@ -86,7 +96,7 @@ export const StyleMixBar: React.FC<StyleMixBarProps> = ({
   showFallbackBadge = false,
   className = "",
 }) => {
-  const fetched = useStyleMix(beatmapId, entries);
+  const fetched = useStyleMix(beatmapId, ratePct, entries);
   const valid = fetched.filter((e) => Number.isFinite(e.pct) && e.pct > 0);
 
   if (valid.length < 2) {
@@ -140,14 +150,6 @@ export const StyleMixBar: React.FC<StyleMixBarProps> = ({
             </React.Fragment>
           );
         })}
-        {isStaminaTrap && !displayItems.some((e) => normStyleKey(e.key) === "stamina") && (
-          <>
-            <span className="style-mix-sep">·</span>
-            <span className="style-mix-item" data-style="stamina">
-              <span className="style-mix-name">{wide ? "Stamina" : "Stam"}</span>
-            </span>
-          </>
-        )}
       </div>
     </div>
   );

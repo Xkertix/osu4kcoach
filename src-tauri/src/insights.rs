@@ -466,6 +466,66 @@ fn refresh_weekly_flags(db: &Database, resp: &mut WeeklyNewResponse) {
             it.downloaded_now = false;
         }
     }
+    filter_weekly_items_by_dan(db, &mut resp.items);
+}
+
+fn compute_weekly_dan_windows(db: &Database) -> (Option<f64>, Option<f64>) {
+    let scores = db.list_player_scores().unwrap_or_default();
+    if scores.is_empty() {
+        return (None, None);
+    }
+    let mut bms_by_id = HashMap::new();
+    for bm in db.list_beatmaps().unwrap_or_default() {
+        bms_by_id.insert(bm.beatmap_id, bm);
+    }
+    let mut dan_cache = HashMap::new();
+    if let Ok(all_d) = db.list_all_dan_estimates() {
+        for r in all_d {
+            dan_cache.insert((r.beatmap_id, r.rate_pct), r);
+        }
+    }
+    let summary = crate::pp_push::compute_cached_dan_summary_with_cache(
+        db,
+        &scores,
+        &bms_by_id,
+        None,
+        &mut dan_cache,
+    );
+    let Some((rc_opt, ln_opt)) = summary else {
+        return (None, None);
+    };
+    (rc_opt.map(|x| x.0), ln_opt.map(|x| x.0))
+}
+
+fn weekly_item_in_dan_window(
+    raw_dan: f64,
+    is_ln: bool,
+    rc_dan: Option<f64>,
+    ln_dan: Option<f64>,
+) -> bool {
+    const WEEKLY_DAN_BELOW: f64 = 1.50;
+    const WEEKLY_DAN_ABOVE: f64 = 1.50;
+    let ref_dan = if is_ln { ln_dan } else { rc_dan };
+    match ref_dan {
+        Some(rd) if rd > 0.0 => {
+            raw_dan >= rd - WEEKLY_DAN_BELOW && raw_dan <= rd + WEEKLY_DAN_ABOVE
+        }
+        _ => true,
+    }
+}
+
+fn filter_weekly_items_by_dan(db: &Database, items: &mut Vec<WeeklyNewItem>) {
+    let (rc_dan, ln_dan) = compute_weekly_dan_windows(db);
+    if rc_dan.is_none() && ln_dan.is_none() {
+        return;
+    }
+    items.retain(|it| {
+        if let Ok(Some(d)) = db.get_dan_estimate(it.beatmap_id, 100) {
+            let (raw, is_ln, _) = resolve_dan_val(&d, it.ln_ratio);
+            return weekly_item_in_dan_window(raw, is_ln, rc_dan, ln_dan);
+        }
+        true
+    });
 }
 
 pub async fn sync_weekly_new_maps(
@@ -686,7 +746,14 @@ pub async fn sync_weekly_new_maps(
                 })
             });
 
-            let dan_label = state.db.get_dan_estimate(diff.id, 100).ok().flatten().map(|d| resolve_dan_val(&d, ln_ratio).2);
+            let dan_opt = state.db.get_dan_estimate(diff.id, 100).ok().flatten();
+            let dan_label = dan_opt.as_ref().map(|d| resolve_dan_val(d, ln_ratio).2);
+            let dominant_style = crate::dan_engine::resolve_display_style(
+                &dominant_style,
+                ln_ratio,
+                dan_opt.as_ref(),
+                false,
+            );
             items.push(WeeklyNewItem {
                 beatmap_id: diff.id,
                 beatmapset_id: set.id,
@@ -711,6 +778,8 @@ pub async fn sync_weekly_new_maps(
             break;
         }
     }
+
+    filter_weekly_items_by_dan(&state.db, &mut items);
 
     let resp = WeeklyNewResponse {
         checked_at: now_utc,
@@ -752,5 +821,15 @@ mod tests {
         let s_close = compute_similarity_pct(&mk(1,1,5.0,180.0,10.0,"stream",70.0), &mk(2,2,5.1,185.0,12.0,"stream",68.0), Some((9.2,false)), Some((9.3,false)), 5.0, 5.1);
         let s_far = compute_similarity_pct(&mk(1,1,5.0,180.0,10.0,"stream",70.0), &mk(3,3,6.2,140.0,75.0,"ln",10.0), Some((9.2,false)), Some((11.0,true)), 5.0, 6.2);
         assert!(s_close > s_far + 40.0);
+    }
+    #[test]
+    fn weekly_dan_window_filters_outliers_separately_for_rc_and_ln() {
+        let rc = Some(10.97);
+        let ln = Some(11.25);
+        assert!(weekly_item_in_dan_window(11.0, false, rc, ln)); // RC Alpha
+        assert!(!weekly_item_in_dan_window(13.73, false, rc, ln)); // Bury the Light RC Delta-
+        assert!(!weekly_item_in_dan_window(8.7, false, rc, ln)); // RC 9-
+        assert!(weekly_item_in_dan_window(11.6, true, rc, ln)); // Mora LN Yuugure--
+        assert!(!weekly_item_in_dan_window(8.0, true, rc, ln)); // Into Gray LN 8
     }
 }

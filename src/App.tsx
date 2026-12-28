@@ -37,7 +37,6 @@ import {
   LazerScanSummary,
   MainTab,
   MapCardData,
-  MoodMode,
   PeerSyncSummary,
   PlayerProfile,
   PpFarmItem,
@@ -76,7 +75,7 @@ const DEFAULT_FILTERS: FilterParams = {
   bpm_min: 100,
   bpm_max: 240,
   length_min: 45,
-  length_max: 260,
+  length_max: 0,
   min_ln_percent: 0,
   max_ln_percent: 100,
   min_chordjack: 0,
@@ -131,6 +130,7 @@ interface DanBrowserItem {
 
 interface DanBrowserResult {
   items: DanBrowserItem[];
+  total_matched?: number;
   total_analyzed: number;
   total_with_osu: number;
   newly_analyzed: number;
@@ -234,19 +234,20 @@ interface UpdateInfo {
   release_url: string;
   notes: string;
 }
-const MAPS_LIMIT_KEY = "coach_maps_limit";
+const DISCOVER_MAPS_LIMIT_KEY = "coach_discover_maps_limit";
+const PUSH_MAPS_LIMIT_KEY = "coach_push_maps_limit";
 
-function readInitialMapsLimit(): number {
+function readInitialMapsLimitFor(key: string, fallback = 24): number {
   try {
-    const raw = window.localStorage.getItem(MAPS_LIMIT_KEY);
-    const n = raw ? Number(raw) : 24;
+    const raw = window.localStorage.getItem(key);
+    const n = raw ? Number(raw) : fallback;
     if (Number.isFinite(n) && n >= 12 && n <= 120) {
       return Math.round(n / 12) * 12;
     }
   } catch {
     // ignore storage errors
   }
-  return 24;
+  return fallback;
 }
 
 function formatLength(seconds: number): string {
@@ -388,7 +389,6 @@ function InnerApp() {
   const [danOnlyNew, setDanOnlyNew] = useState<boolean>(false);
   const [danResult, setDanResult] = useState<DanBrowserResult | null>(null);
   const [loadingDans, setLoadingDans] = useState<boolean>(false);
-  const [mood, setMood] = useState<MoodMode>("normal");
   const [pushSubTab, setPushSubTab] = useState<PushSubTab>("pp_farm");
   const [formMode, setFormMode] = useState<"recent" | "top100">("recent");
   const [showPpAdvanced, setShowPpAdvanced] = useState(false);
@@ -407,8 +407,12 @@ function InnerApp() {
   const [ppMaxInput, setPpMaxInput] = useState<string>("");
   const [ppMaxDurationSec, setPpMaxDurationSec] = useState<number>(195);
   const [pushMaxDurationSec, setPushMaxDurationSec] = useState<number>(0);
-  const [discoverMaxDurationSec, setDiscoverMaxDurationSec] = useState<number>(0);
-  const [mapsLimit, setMapsLimit] = useState<number>(readInitialMapsLimit);
+  const [discoverMapsLimit, setDiscoverMapsLimit] = useState<number>(() =>
+    readInitialMapsLimitFor(DISCOVER_MAPS_LIMIT_KEY, 24)
+  );
+  const [pushMapsLimit, setPushMapsLimit] = useState<number>(() =>
+    readInitialMapsLimitFor(PUSH_MAPS_LIMIT_KEY, 24)
+  );
   const [pushTargetStyle, setPushTargetStyle] = useState<string>("");
   const [warmupTargetStyle, setWarmupTargetStyle] = useState<string>("");
   const [syncingPeers, setSyncingPeers] = useState(false);
@@ -470,15 +474,6 @@ function InnerApp() {
   const toastSeq = useRef(1);
   const autoNomodStartedRef = useRef(false);
 
-  const moodOptions: { id: MoodMode; label: string }[] = useMemo(
-    () => [
-      { id: "chill", label: t("moodChill") },
-      { id: "normal", label: t("moodNormal") },
-      { id: "tryhard", label: t("moodTryhard") },
-    ],
-    [t]
-  );
-
   const styleOptions = useMemo(
     () =>
       STYLE_IDS.map((s) => ({
@@ -497,10 +492,19 @@ function InnerApp() {
     }
   }, []);
 
-  const updateMapsLimit = useCallback((nextLimit: number) => {
-    setMapsLimit(nextLimit);
+  const updateDiscoverMapsLimit = useCallback((nextLimit: number) => {
+    setDiscoverMapsLimit(nextLimit);
     try {
-      window.localStorage.setItem(MAPS_LIMIT_KEY, String(nextLimit));
+      window.localStorage.setItem(DISCOVER_MAPS_LIMIT_KEY, String(nextLimit));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const updatePushMapsLimit = useCallback((nextLimit: number) => {
+    setPushMapsLimit(nextLimit);
+    try {
+      window.localStorage.setItem(PUSH_MAPS_LIMIT_KEY, String(nextLimit));
     } catch {
       // ignore storage errors
     }
@@ -693,9 +697,8 @@ function InnerApp() {
       minPpArg: number | null = parseOptionalPp(ppMinInput),
       maxPpArg: number | null = parseOptionalPp(ppMaxInput),
       maxDurArg: number = ppMaxDurationSec,
-      limitArg: number = mapsLimit,
-      formArg: "recent" | "top100" = formMode,
-      moodArg: MoodMode = mood
+      limitArg: number = pushMapsLimit,
+      formArg: "recent" | "top100" = formMode
     ) => {
       const reqId = ++ppReqSeqRef.current;
       setLoadingPush(true);
@@ -711,7 +714,7 @@ function InnerApp() {
           maxDurationSec: maxDurArg,
           limit: limitArg,
           formMode: formArg,
-          mood: moodArg,
+          mood: "normal",
         });
         if (reqId !== ppReqSeqRef.current) return;
         setPpFarmResult(res);
@@ -734,7 +737,7 @@ function InnerApp() {
             maxDurationSec: maxDurArg,
             limit: limitArg,
             formMode: formArg,
-            mood: moodArg,
+            mood: "normal",
           });
           if (reqId !== ppReqSeqRef.current) return;
           setPpFarmResult(refreshed);
@@ -757,9 +760,8 @@ function InnerApp() {
       ppMinInput,
       ppMaxInput,
       ppMaxDurationSec,
-      mapsLimit,
+      pushMapsLimit,
       formMode,
-      mood,
       hasApiKeys,
       runShardScan,
       t,
@@ -772,7 +774,7 @@ function InnerApp() {
       onlyNew = pushOnlyNew,
       style = pushTargetStyle,
       maxDurArg: number = pushMaxDurationSec,
-      limitArg: number = mapsLimit,
+      limitArg: number = pushMapsLimit,
       nomodOnlyArg: boolean = pushSubTab === "push"
     ) => {
       const reqId = ++pushReqSeqRef.current;
@@ -799,16 +801,14 @@ function InnerApp() {
         }
       }
     },
-    [pushOnlyNew, pushTargetStyle, pushMaxDurationSec, mapsLimit, pushSubTab, t, translateBackend]
+    [pushOnlyNew, pushTargetStyle, pushMaxDurationSec, pushMapsLimit, pushSubTab, t, translateBackend]
   );
 
   const loadDiscoverCached = useCallback(
     async (
       f = filters,
-      nextMood = mood,
       onlyNew = discoverOnlyNew,
-      maxDurArg: number = discoverMaxDurationSec,
-      limitArg: number = mapsLimit
+      limitArg: number = discoverMapsLimit
     ) => {
       const reqId = ++discoverReqSeqRef.current;
       setLoadingDiscover(true);
@@ -822,9 +822,8 @@ function InnerApp() {
         const rcComfortSr = rcLevels.length >= 2 ? rcLevels[Math.floor(rcLevels.length / 2)] : null;
         const fallbackSr = profile?.comfort_sr && profile.comfort_sr > 0 ? profile.comfort_sr : 4.5;
         const srBase = f.style.toLowerCase() === "ln" ? fallbackSr : (rcComfortSr ?? fallbackSr);
-        const moodAdj = nextMood === "chill" ? -0.3 : nextMood === "tryhard" ? 0.25 : 0;
-        const srMin = Math.max(0.5, srBase + moodAdj - 1.2);
-        const srMax = srBase + moodAdj + 1.2;
+        const srMin = Math.max(0.5, srBase - 1.2);
+        const srMax = srBase + 1.2;
         const rows = await invoke<BeatmapWithMetrics[]>("get_discover_cached_recommendations", {
           onlyNewUnplayed: onlyNew,
           statusFilter: f.status,
@@ -835,14 +834,14 @@ function InnerApp() {
           bpmMin: f.bpm_min,
           bpmMax: f.bpm_max,
           lengthMin: f.length_min,
-          lengthMax: f.length_max,
+          lengthMax: f.length_max > 0 ? f.length_max : 9999,
           minLnPercent: f.min_ln_percent > 0 ? f.min_ln_percent : null,
           maxLnPercent: f.max_ln_percent < 100 ? f.max_ln_percent : null,
           minChordjack: f.min_chordjack > 0 ? f.min_chordjack : null,
           maxChordjack: f.max_chordjack < 100 ? f.max_chordjack : null,
           onlyPopular: f.only_popular,
-          mood: nextMood,
-          maxDurationSec: maxDurArg > 0 ? maxDurArg : null,
+          mood: "normal",
+          maxDurationSec: null,
           limit: limitArg,
         });
         if (reqId !== discoverReqSeqRef.current) return;
@@ -858,7 +857,7 @@ function InnerApp() {
         }
       }
     },
-    [filters, mood, discoverOnlyNew, discoverMaxDurationSec, mapsLimit, profile, skillProfiles, t, translateBackend]
+    [filters, discoverOnlyNew, discoverMapsLimit, profile, skillProfiles, t, translateBackend]
   );
 
   // Poll shard / scan progress (focus-aware to keep CPU at ~0% while playing osu!)
@@ -1737,7 +1736,7 @@ function InnerApp() {
     const next = { ...filters, style: skillName, page_offset: 0 };
     setFilters(next);
     setActiveTab("discover");
-    void loadDiscoverCached(next, mood, discoverOnlyNew);
+    void loadDiscoverCached(next, discoverOnlyNew);
   };
 
   const handleDeepSearch = async () => {
@@ -1929,17 +1928,15 @@ function InnerApp() {
     return <Onboarding onConnect={(u, cid, sec) => handleConnect(u, cid, sec, "")} />;
   }
 
-  const effectiveComfort = profile
-    ? Math.max(1.0, profile.comfort_sr + (mood === "chill" ? -0.3 : mood === "tryhard" ? 0.25 : 0))
-    : 3.0;
+  const effectiveComfort = profile ? Math.max(1.0, profile.comfort_sr) : 3.0;
 
   const displayedSkillPills = (() => {
-    const core = ["tech", "stamina", "speed", "cj", "ln", "stream", "js"];
+    const core = ["tech", "stamina", "speed", "cj", "ln", "stream", "js", "hs"];
     const byName = new Map(skillProfiles.map((s) => [s.skill_name.toLowerCase(), s]));
     const picked = core
       .map((k) => byName.get(k))
       .filter((x): x is SkillProfileRecord => Boolean(x));
-    if (picked.length >= 4) return picked.slice(0, 5);
+    if (picked.length >= 4) return picked;
     if (profile) {
       return [
         { skill_name: "tech", comfort_level: profile.skills.tech / 12, comfort_bpm: profile.comfort_bpm, median_acc_305: 96, misses_per_1k: 0, sample_count: 0, is_estimated: true, updated_at: 0 },
@@ -2371,7 +2368,7 @@ function InnerApp() {
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
                     <div
                       style={{ display: "flex", alignItems: "center", gap: 6 }}
-                      title={`${t("comfortTooltipPrefix")} (${profile.recent_valid_count} ${t("comfortTooltipMaps")}: ${profile.recent_median_sr.toFixed(2)}★) + Top 100 (${profile.top_mid_sr.toFixed(2)}★). ${t("comfortTooltipPeak")}: ${profile.top_peak_sr.toFixed(2)}★.`}
+                      title={`${t("comfortTooltipPrefix")} (${profile.recent_valid_count} ${t("comfortTooltipMaps")}: ${profile.recent_median_sr.toFixed(2)}★) + Top 100 (${profile.top_mid_sr.toFixed(2)}★). ${t("comfortTooltipPeak")}: ${profile.top_peak_sr.toFixed(2)}★. ${lang === "en" ? "Warmup blends recent & Top 100 across all styles; Discover uses RC-only comfort when filtering Rice/All, and New uses Top 100 median." : "Rozgrzewka \u0142\u0105czy ostatnie gry i Top 100 ze wszystkich styl\u00f3w; Odkrywaj u\u017cywa komfortu RC (gdy nie filtrujesz LN), a Nowe mediany Top 100."}`}
                     >
                       <span className="comfort-value">★ {effectiveComfort.toFixed(2)}</span>
                       <Info size={14} style={{ color: "var(--text-dim)" }} />
@@ -2706,7 +2703,7 @@ function InnerApp() {
                   onClick={() => {
                     const next = { ...filters, style: s.id, page_offset: 0 };
                     setFilters(next);
-                    void loadDiscoverCached(next, mood, discoverOnlyNew);
+                    void loadDiscoverCached(next, discoverOnlyNew);
                   }}
                 >
                   {s.label}
@@ -2723,64 +2720,15 @@ function InnerApp() {
                   onChange={(e) => {
                     const nextNew = e.target.checked;
                     setDiscoverOnlyNew(nextNew);
-                    void loadDiscoverCached(filters, mood, nextNew);
+                    void loadDiscoverCached(filters, nextNew);
                   }}
                 />
                 <span>{t("onlyNewUnplayed")}</span>
               </label>
 
-              <div className="pill-group">
-                {moodOptions.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    className={`pill-btn ${mood === m.id ? "active" : ""}`}
-                    onClick={() => {
-                      setMood(m.id);
-                      void loadDiscoverCached(filters, m.id, discoverOnlyNew);
-                    }}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-
               <div className="duration-slider-group">
                 <span>
-                  {t("maxDurationLabel")}{" "}
-                  <strong>
-                    {discoverMaxDurationSec <= 0 ? "\u221e" : formatLength(discoverMaxDurationSec)}
-                  </strong>
-                </span>
-                <input
-                  type="range"
-                  min={90}
-                  max={360}
-                  step={15}
-                  style={{ width: 84 }}
-                  value={discoverMaxDurationSec > 0 ? discoverMaxDurationSec : 360}
-                  onChange={(e) => {
-                    const dur = Number(e.target.value);
-                    setDiscoverMaxDurationSec(dur);
-                    void loadDiscoverCached(filters, mood, discoverOnlyNew, dur);
-                  }}
-                />
-                <button
-                  type="button"
-                  className={`pp-auto-btn ${discoverMaxDurationSec <= 0 ? "active" : ""}`}
-                  onClick={() => {
-                    const nextDur = discoverMaxDurationSec <= 0 ? 195 : 0;
-                    setDiscoverMaxDurationSec(nextDur);
-                    void loadDiscoverCached(filters, mood, discoverOnlyNew, nextDur);
-                  }}
-                >
-                  {t("noLimitLabel")}
-                </button>
-              </div>
-
-              <div className="duration-slider-group">
-                <span>
-                  {t("mapsLimitLabel")} <strong>{mapsLimit}</strong>
+                  {t("mapsLimitLabel")} <strong>{discoverMapsLimit}</strong>
                 </span>
                 <input
                   type="range"
@@ -2788,15 +2736,13 @@ function InnerApp() {
                   max={120}
                   step={12}
                   style={{ width: 84 }}
-                  value={mapsLimit}
+                  value={discoverMapsLimit}
                   onChange={(e) => {
                     const nextLimit = Number(e.target.value);
-                    updateMapsLimit(nextLimit);
+                    updateDiscoverMapsLimit(nextLimit);
                     void loadDiscoverCached(
                       filters,
-                      mood,
                       discoverOnlyNew,
-                      discoverMaxDurationSec,
                       nextLimit
                     );
                   }}
@@ -2843,7 +2789,9 @@ function InnerApp() {
                 setFilters(next);
                 setFiltersDirty(true);
               }}
-              onApply={() => void loadDiscoverCached(filters, mood, discoverOnlyNew)}
+              onApply={() => {
+                void loadDiscoverCached(filters, discoverOnlyNew);
+              }}
             />
           )}
 
@@ -2883,13 +2831,13 @@ function InnerApp() {
                     <div className="card-top-badges">
                       <div className="badge-row">
                         <span className="badge">{statusLabel(row.beatmap.ranked_status)}</span>
-                        {playedIdsLoaded && playedBeatmapIds.has(row.beatmap.beatmap_id) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}</span> : (row.beatmap.in_lazer_library || sessionOpenedIds.has(row.beatmap.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
-                        <span className="badge ln">LN {Math.round(row.beatmap.ln_ratio * 100)}%</span>
-                        {(row.peer_count ?? 0) >= 2 && (
-                          <span className="badge peers" title={lang === "en" ? `Played by ${row.peer_count} similar-skill players in Peer Meta` : `Grane przez ${row.peer_count} graczy o podobnym poziomie w Peer Meta`}>
-                            🔥 {row.peer_count} {t("peerBadgePlural")}
+                        {row.dan_label && (
+                          <span className="badge pp" title={lang === "en" ? "Dan estimate from mania-tracker dan-calc" : "Ocena Dan z mania-tracker dan-calc"}>
+                            {row.dan_label}
                           </span>
                         )}
+                        {playedIdsLoaded && playedBeatmapIds.has(row.beatmap.beatmap_id) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}</span> : (row.beatmap.in_lazer_library || sessionOpenedIds.has(row.beatmap.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
+                        <span className="badge ln">LN {Math.round(row.beatmap.ln_ratio * 100)}%</span>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                         <button
@@ -3001,7 +2949,7 @@ function InnerApp() {
                     if (sub.id === "pp_farm") {
                       void loadPpFarm();
                     } else {
-                      void loadPushMode(pushOnlyNew, pushTargetStyle, pushMaxDurationSec, mapsLimit, sub.id === "push");
+                      void loadPushMode(pushOnlyNew, pushTargetStyle, pushMaxDurationSec, pushMapsLimit, sub.id === "push");
                     }
                   }}
                 >
@@ -3012,50 +2960,32 @@ function InnerApp() {
 
             <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               {pushSubTab === "pp_farm" && (
-                <>
-                  <div className="pill-group" title={lang === "en" ? "Match recent plays or peak Top 100" : "Dopasuj do ostatnich zagrań albo do rekordów Top 100"}>
-                    <button
-                      type="button"
-                      className={`pill-btn ${formMode === "recent" ? "active" : ""}`}
-                      onClick={() => {
-                        setFormMode("recent");
-                        const nextDur = ppMaxDurationSec === 300 ? 195 : ppMaxDurationSec;
-                        if (nextDur !== ppMaxDurationSec) setPpMaxDurationSec(nextDur);
-                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur, mapsLimit, "recent", mood);
-                      }}
-                    >
-                      {lang === "en" ? "Current form" : "Aktualna forma"}
-                    </button>
-                    <button
-                      type="button"
-                      className={`pill-btn ${formMode === "top100" ? "active" : ""}`}
-                      onClick={() => {
-                        setFormMode("top100");
-                        const nextDur = ppMaxDurationSec === 195 ? 300 : ppMaxDurationSec;
-                        if (nextDur !== ppMaxDurationSec) setPpMaxDurationSec(nextDur);
-                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur, mapsLimit, "top100", mood);
-                      }}
-                    >
-                      {lang === "en" ? "Top 100" : "Rekordy"}
-                    </button>
-                  </div>
-
-                  <div className="pill-group">
-                    {moodOptions.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className={`pill-btn ${mood === m.id ? "active" : ""}`}
-                        onClick={() => {
-                          setMood(m.id);
-                          void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, ppMaxDurationSec, mapsLimit, formMode, m.id);
-                        }}
-                      >
-                        {m.label}
-                      </button>
-                    ))}
-                  </div>
-                </>
+                <div className="pill-group" title={lang === "en" ? "Match recent plays or peak Top 100" : "Dopasuj do ostatnich zagrań albo do rekordów Top 100"}>
+                  <button
+                    type="button"
+                    className={`pill-btn ${formMode === "recent" ? "active" : ""}`}
+                    onClick={() => {
+                      setFormMode("recent");
+                      const nextDur = ppMaxDurationSec === 300 ? 195 : ppMaxDurationSec;
+                      if (nextDur !== ppMaxDurationSec) setPpMaxDurationSec(nextDur);
+                      void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur, pushMapsLimit, "recent");
+                    }}
+                  >
+                    {lang === "en" ? "Current form" : "Aktualna forma"}
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn ${formMode === "top100" ? "active" : ""}`}
+                    onClick={() => {
+                      setFormMode("top100");
+                      const nextDur = ppMaxDurationSec === 195 ? 300 : ppMaxDurationSec;
+                      if (nextDur !== ppMaxDurationSec) setPpMaxDurationSec(nextDur);
+                      void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur, pushMapsLimit, "top100");
+                    }}
+                  >
+                    {lang === "en" ? "Top 100" : "Rekordy"}
+                  </button>
+                </div>
               )}
 
               <label className="checkbox-row" style={{ paddingTop: 0 }}>
@@ -3161,49 +3091,37 @@ function InnerApp() {
                 )}
 
                 <div className="duration-slider-group">
-                  <span>
-                    {t("maxDurationLabel")}{" "}
-                    <strong>
-                      {(pushSubTab === "pp_farm" ? ppMaxDurationSec : pushMaxDurationSec) <= 0
-                        ? "\u221e"
-                        : formatLength(pushSubTab === "pp_farm" ? ppMaxDurationSec : pushMaxDurationSec)}
-                    </strong>
-                  </span>
-                  <input
-                    type="range"
-                    min={90}
-                    max={360}
-                    step={15}
-                    style={{ width: 88 }}
-                    value={(pushSubTab === "pp_farm" ? ppMaxDurationSec : pushMaxDurationSec) > 0 ? (pushSubTab === "pp_farm" ? ppMaxDurationSec : pushMaxDurationSec) : 360}
-                    onChange={(e) => {
-                      const dur = Number(e.target.value);
-                      if (pushSubTab === "pp_farm") {
-                        setPpMaxDurationSec(dur);
-                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, dur);
-                      } else {
-                        setPushMaxDurationSec(dur);
-                        void loadPushMode(pushOnlyNew, pushTargetStyle, dur);
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className={`pp-auto-btn ${(pushSubTab === "pp_farm" ? ppMaxDurationSec : pushMaxDurationSec) <= 0 ? "active" : ""}`}
-                    onClick={() => {
-                      if (pushSubTab === "pp_farm") {
-                        const nextDur = ppMaxDurationSec <= 0 ? 195 : 0;
-                        setPpMaxDurationSec(nextDur);
-                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur);
-                      } else {
-                        const nextDur = pushMaxDurationSec <= 0 ? 195 : 0;
-                        setPushMaxDurationSec(nextDur);
-                        void loadPushMode(pushOnlyNew, pushTargetStyle, nextDur);
-                      }
-                    }}
-                  >
-                    {t("noLimitLabel")}
-                  </button>
+                  {(() => {
+                    const curDur = pushSubTab === "pp_farm" ? ppMaxDurationSec : pushMaxDurationSec;
+                    const sliderVal = curDur > 0 && curDur < 600 ? curDur : 600;
+                    return (
+                      <>
+                        <span>
+                          {t("maxDurationLabel")}{" "}
+                          <strong>{sliderVal >= 600 ? "\u221e" : formatLength(sliderVal)}</strong>
+                        </span>
+                        <input
+                          type="range"
+                          min={90}
+                          max={600}
+                          step={15}
+                          style={{ width: 108 }}
+                          value={sliderVal}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            const dur = v >= 600 ? 0 : v;
+                            if (pushSubTab === "pp_farm") {
+                              setPpMaxDurationSec(dur);
+                              void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, dur);
+                            } else {
+                              setPushMaxDurationSec(dur);
+                              void loadPushMode(pushOnlyNew, pushTargetStyle, dur);
+                            }
+                          }}
+                        />
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {pushSubTab === "pp_farm" && (<div className="pp-range-group" title={t("ppCustomRangeTitle")}>
@@ -3255,17 +3173,17 @@ function InnerApp() {
                 </div>)}
 
                 <div className="duration-slider-group">
-                  <span>{lang === "en" ? "Results:" : "Ile map:"} <strong>{mapsLimit}</strong></span>
+                  <span>{t("mapsLimitLabel")} <strong>{pushMapsLimit}</strong></span>
                   <input
                     type="range"
                     min={12}
                     max={120}
                     step={12}
                     style={{ width: 84 }}
-                    value={mapsLimit}
+                    value={pushMapsLimit}
                     onChange={(e) => {
                       const nextLimit = Number(e.target.value);
-                      updateMapsLimit(nextLimit);
+                      updatePushMapsLimit(nextLimit);
                       if (pushSubTab === "pp_farm") {
                         void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, ppMaxDurationSec, nextLimit);
                       } else {
@@ -3457,7 +3375,7 @@ function InnerApp() {
                     )}
                     <div className="card-content">
                       <div className="card-top-badges">
-                        <div className="badge-row" style={{ gap: 4 }}>
+                        <div className="badge-row pp-farm-badge-row">
                           <span className="badge pp" title={lang === "en" ? "Estimated PP at expected accuracy" : "Szacowane PP przy przewidywanym wyniku"}>{item.potential_pp.toFixed(0)} PP</span>
                           <span className={item.delta_pp >= 0.05 ? "badge done" : "badge"} style={item.delta_pp >= 0.05 ? undefined : { color: "var(--text-dim)" }} title={lang === "en" ? "Estimated gain to your total profile PP" : "Ile realnie doda Ci do łącznego PP na profilu"}>+{item.delta_pp.toFixed(1)} ΔPP</span>
                           {item.rate_pct !== 100 && (
@@ -3469,11 +3387,6 @@ function InnerApp() {
                             const dl = (item as PpFarmItem & { dan_label?: string | null }).dan_label;
                             return dl ? <span className="badge" title={lang === "en" ? "Dan estimate from mania-tracker dan-calc" : "Poziom Dan policzony prawdziwym silnikiem mania-tracker"}>{dl}</span> : null;
                           })()}
-                          {(item.peer_count ?? 0) >= 2 && (
-                            <span className="badge peers" title={lang === "en" ? `Played by ${item.peer_count} similar-skill players in Peer Meta` : `Grane przez ${item.peer_count} graczy o podobnym poziomie w Peer Meta`}>
-                              🔥 {item.peer_count} {t("peerBadgePlural")}
-                            </span>
-                          )}
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                           <button
@@ -3526,6 +3439,8 @@ function InnerApp() {
                         <span className="stat-dot">•</span>
                         <span>{Math.round(item.effective_bpm)} BPM</span>
                         <span className="stat-dot">•</span>
+                        <span>{formatLength(item.drain_sec)}</span>
+                        <span className="stat-dot">•</span>
                         <span>Exp. {item.expected_acc.toFixed(1)}%</span>
                         <span className="stat-dot">•</span>
                         <span className="style-badge" data-style={normStyleKey(item.dominant_style)}>
@@ -3537,6 +3452,7 @@ function InnerApp() {
                       </div>
                       <StyleMixBar
                         beatmapId={item.beatmap_id}
+                        ratePct={item.rate_pct}
                         fallbackStyle={item.dominant_style}
                         isStaminaTrap={item.is_stamina_trap}
                       />
@@ -3609,11 +3525,6 @@ function InnerApp() {
                         {item.stamina_warning && (
                           <span className="badge" style={{ color: "#ffd0ab" }}>Acc &lt; 93%</span>
                         )}
-                        {(item.peer_count ?? 0) >= 2 && (
-                          <span className="badge peers" title={lang === "en" ? `Played by ${item.peer_count} similar-skill players in Peer Meta` : `Grane przez ${item.peer_count} graczy o podobnym poziomie w Peer Meta`}>
-                            🔥 {item.peer_count} {t("peerBadgePlural")}
-                          </span>
-                        )}
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                         <button
@@ -3666,6 +3577,8 @@ function InnerApp() {
                       <span className="stat-dot">•</span>
                       <span>{Math.round(item.effective_bpm)} BPM</span>
                       <span className="stat-dot">•</span>
+                      <span>{formatLength(item.drain_sec)}</span>
+                      <span className="stat-dot">•</span>
                       <span>{t("goalLabel")} {item.expected_acc.toFixed(1)}%</span>
                       <span className="stat-dot">•</span>
                       <span className="style-badge" data-style={normStyleKey(item.dominant_style)}>
@@ -3677,6 +3590,7 @@ function InnerApp() {
                     </div>
                     <StyleMixBar
                       beatmapId={item.beatmap_id}
+                      ratePct={item.rate_pct}
                       fallbackStyle={item.dominant_style}
                       isStaminaTrap={item.is_stamina_trap}
                     />
@@ -3841,10 +3755,16 @@ function InnerApp() {
             <div className="warmup-bar" style={{ fontSize: 12.5, color: "var(--text-muted)", flexWrap: "wrap", gap: 10 }}>
               <span>
                 {lang === "en" ? "Found:" : "Znaleziono:"}{" "}
-                <strong style={{ color: "var(--text)" }}>{danResult.items.length}</strong>
+                <strong style={{ color: "var(--text)" }}>
+                  {danResult.total_matched && danResult.total_matched > danResult.items.length
+                    ? `${danResult.items.length} ${lang === "en" ? "of" : "z"} ${danResult.total_matched}`
+                    : danResult.items.length}
+                </strong>
                 {" • "}
-                {lang === "en" ? "Analyzed:" : "Przeliczone w bazie:"}{" "}
-                <strong>{danResult.total_analyzed}</strong> ({danResult.total_with_osu} {lang === "en" ? "with .osu" : "z plikiem .osu"})
+                {danFamily === "ln"
+                  ? (lang === "en" ? "Analyzed LN:" : "Przeliczone LN:")
+                  : (lang === "en" ? "Analyzed Rice:" : "Przeliczone Rice:")}{" "}
+                <strong>{danResult.total_analyzed}</strong> ({danResult.total_with_osu} {lang === "en" ? "total .osu" : "wszystkich .osu"})
                 {danResult.player_dan_regular && (
                   <>{" • "}<strong title={lang === "en" ? "Your Rice Dan rating (mania-tracker)" : "Twój poziom Rice wg mania-tracker"}>{danResult.player_dan_regular}</strong></>
                 )}
@@ -3852,21 +3772,25 @@ function InnerApp() {
                   <>{" • "}<strong title={lang === "en" ? "Your LN Dan rating (mania-tracker)" : "Twój poziom LN wg mania-tracker"}>{danResult.player_dan_ln}</strong></>
                 )}
               </span>
-              {danResult.suggested_dan_lvl !== null && (
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  style={{ padding: "4px 10px", fontSize: 12 }}
-                  onClick={() => {
-                    const maxT = danFamily === "ln" ? 16 : 20;
-                    const myLvl = Math.min(maxT, Math.max(1, Math.round(danResult.suggested_dan_lvl!)));
-                    setDanTier(myLvl);
-                    void loadDanBrowser(danFamily, myLvl, danWide, danSkill, danRate, danOnlyNew, 40);
-                  }}
-                >
-                  {lang === "en" ? "Jump to my Dan" : "Skocz na mój Dan"}
-                </button>
-              )}
+              {danResult.suggested_dan_lvl !== null && (() => {
+                const maxT = danFamily === "ln" ? 16 : 20;
+                const myLvl = Math.min(maxT, Math.max(1, Math.round(danResult.suggested_dan_lvl!)));
+                const onMyDan = danTier === myLvl;
+                return (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={onMyDan}
+                    style={{ padding: "4px 10px", fontSize: 12, opacity: onMyDan ? 0.45 : 1, cursor: onMyDan ? "default" : "pointer" }}
+                    onClick={() => {
+                      setDanTier(myLvl);
+                      void loadDanBrowser(danFamily, myLvl, danWide, danSkill, danRate, danOnlyNew, 40);
+                    }}
+                  >
+                    {lang === "en" ? "Jump to my Dan" : "Skocz na mój Dan"}
+                  </button>
+                );
+              })()}
             </div>
           )}
 
@@ -3920,11 +3844,6 @@ function InnerApp() {
                         )}
                         {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAccAtRate(item.beatmap_id, item.rate_pct) !== undefined ? ` (${bestAccAtRate(item.beatmap_id, item.rate_pct)!.toFixed(1)}%)` : ""}</span> : (item.in_lazer_library || sessionOpenedIds.has(item.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
                         <span className="badge ln">LN {Math.round(item.ln_ratio * 100)}%</span>
-                        {item.peer_count >= 2 && (
-                          <span className="badge peers" title={lang === "en" ? `Played by ${item.peer_count} similar-skill players in Peer Meta` : `Grane przez ${item.peer_count} graczy o podobnym poziomie w Peer Meta`}>
-                            🔥 {item.peer_count} {t("peerBadgePlural")}
-                          </span>
-                        )}
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                         <button
@@ -3987,7 +3906,7 @@ function InnerApp() {
                         {(item.all_tiles.length > 0 ? item.all_tiles.map((tl) => (tl.toLowerCase() === "jack" ? item.primary_tile : tl)) : [item.primary_tile]).filter((v, i, a) => v && a.indexOf(v) === i).map((v) => { const k = v.toLowerCase(); if (k === "lnhybrid") return "LN Hybrid"; if (k === "lnwalls") return "LN Walls"; if (k === "lntechnical" || k === "lntech") return "LN Tech"; if (k === "lnspeed") return "LN Speed"; if (k === "lnrelease") return "LN Release"; if (k === "lninverse" || k === "lninv") return "LN Inverse"; if (k === "lndensity") return "LN Density"; if (k === "lnpattern") return "LN Pattern"; return k.startsWith("ln") && k.length > 2 ? `LN ${v.slice(2).toUpperCase()}` : v.toUpperCase(); }).join(" \u2022 ")}
                       </span>
                     </div>
-                    <StyleMixBar beatmapId={item.beatmap_id} fallbackStyle={item.primary_tile} />
+                    <StyleMixBar beatmapId={item.beatmap_id} ratePct={item.rate_pct} fallbackStyle={item.primary_tile} />
                     <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
                     <MiniAudioPreview beatmapsetId={item.beatmapset_id} />
                     <div style={{ display: "flex", gap: 6, marginTop: "auto", paddingTop: 2 }}>

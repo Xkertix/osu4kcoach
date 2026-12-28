@@ -569,14 +569,26 @@ export const MapDetailsModal: React.FC<MapDetailsModalProps> = ({
                   )}
 
                   {ppEntries.length > 0 && (
-                    <div className="map-details-pp-row">
-                      {ppEntries.map((p) => (
-                        <div key={p.label} className="map-details-pp-pill">
-                          <span className="map-details-pp-acc">{p.label}</span>
-                          <span className="map-details-pp-val">{Math.round(p.val)} pp</span>
+                    <>
+                      {statusLbl === "LOVED" && (
+                        <div style={{ fontSize: 10.5, color: "#f9a8d4", marginBottom: 4 }}>
+                          {lang === "en"
+                            ? "Estimated PP (Loved maps give 0 PP)"
+                            : "Szac. PP (mapy Loved daj\u0105 0 PP)"}
                         </div>
-                      ))}
-                    </div>
+                      )}
+                      <div
+                        className="map-details-pp-row"
+                        style={statusLbl === "LOVED" ? { opacity: 0.58 } : undefined}
+                      >
+                        {ppEntries.map((p) => (
+                          <div key={p.label} className="map-details-pp-pill">
+                            <span className="map-details-pp-acc">{p.label}</span>
+                            <span className="map-details-pp-val">{Math.round(p.val)} pp</span>
+                          </div>
+                        ))}
+                      </div>
+                    </>
                   )}
                 </div>
               )}

@@ -157,11 +157,6 @@ export const MapCard: React.FC<MapCardProps> = ({
                 {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAcc !== undefined ? ` (${bestAcc.toFixed(1)}%)` : ""}
               </span>
             ) : null}
-            {(card.peer_count ?? 0) >= 2 && (
-              <span className="badge peers" title={lang === "en" ? `Played by ${card.peer_count} similar-skill players in Peer Meta` : `Grane przez ${card.peer_count} graczy o podobnym poziomie w Peer Meta`}>
-                🔥 {card.peer_count} {t("peerBadgePlural")}
-              </span>
-            )}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             {card.genre_name && card.genre_name !== "Unspecified" && (

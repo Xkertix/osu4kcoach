@@ -253,6 +253,8 @@ pub struct BeatmapWithMetrics {
     pub meta: Option<BeatmapCacheMeta>,
     #[serde(default)]
     pub peer_count: i64,
+    #[serde(default)]
+    pub dan_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2557,6 +2559,7 @@ impl Database {
             metrics,
             meta,
             peer_count,
+            dan_label: None,
         })
     }
 
@@ -3204,7 +3207,7 @@ impl Database {
     ) -> SqlResult<std::collections::HashMap<i64, i64>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT beatmap_id, SUM(peer_count)
+            "SELECT beatmap_id, MAX(peer_count)
              FROM peer_beatmap_popularity
              GROUP BY beatmap_id",
         )?;
@@ -3572,6 +3575,81 @@ impl Database {
         Ok(out)
     }
 
+    pub fn get_style_mix_inputs_batch_for_rates(
+        &self,
+        items: &[(i64, i32)],
+    ) -> SqlResult<
+        std::collections::HashMap<
+            (i64, i32),
+            (
+                Option<String>,
+                Option<(f64, f64, f64, f64, f64)>,
+                f64,
+            ),
+        >,
+    > {
+        let mut out = std::collections::HashMap::new();
+        if items.is_empty() {
+            return Ok(out);
+        }
+        let unique_ids: Vec<i64> = {
+            let mut set = std::collections::HashSet::new();
+            items.iter().map(|&(id, _)| id).filter(|id| set.insert(*id)).collect()
+        };
+        let base_map = self.get_style_mix_inputs_batch(&unique_ids)?;
+        for &(id, rate_pct) in items {
+            let entry = base_map.get(&id).cloned().unwrap_or((None, None, 0.0));
+            out.insert((id, rate_pct), entry);
+        }
+        // Override msd_json with exact target rate_pct when present in dan_estimates_cache.
+        let non_100_ids: Vec<i64> = items
+            .iter()
+            .filter(|&&(_, r)| r != 100)
+            .map(|&(id, _)| id)
+            .collect();
+        if !non_100_ids.is_empty() {
+            let conn = self.conn.lock().unwrap();
+            let placeholders: String = non_100_ids
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            let params_vec: Vec<rusqlite::types::Value> = non_100_ids
+                .iter()
+                .map(|&id| rusqlite::types::Value::Integer(id))
+                .collect();
+            let sql = format!(
+                "SELECT beatmap_id, rate_pct, msd_json, ln_ratio FROM dan_estimates_cache
+                 WHERE rate_pct != 100 AND beatmap_id IN ({placeholders})"
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(rows) =
+                    stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i32>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, f64>(3)?,
+                        ))
+                    })
+                {
+                    for (id, rp, mj, lnr) in rows.flatten() {
+                        if let Some(entry) = out.get_mut(&(id, rp)) {
+                            if !mj.trim().is_empty() && mj.trim() != "[]" {
+                                entry.0 = Some(mj);
+                            }
+                            if lnr.is_finite() && lnr > entry.2 {
+                                entry.2 = lnr;
+                            }
+                        }
+                    }
+                }
+            };
+        }
+        Ok(out)
+    }
+
     pub fn list_sibling_diffs_4k(&self, beatmapset_id: i64) -> SqlResult<Vec<SiblingDiffSummary>> {
         if beatmapset_id <= 0 {
             return Ok(Vec::new());
@@ -3687,9 +3765,7 @@ impl Database {
             } else {
                 "LOWER(b.ranked_status) IN ('ranked', 'approved', '1', '2')"
             };
-            format!(
-                "({status_part}) AND NOT EXISTS (SELECT 1 FROM player_scores ps WHERE ps.beatmap_id = b.beatmap_id AND ps.passed = 1 AND ps.rate_pct >= 100)"
-            )
+            format!("({status_part}) AND {}", Self::NOT_OWNED_OR_PLAYED_SQL)
         } else {
             "b.in_lazer_library = 1".to_string()
         };
