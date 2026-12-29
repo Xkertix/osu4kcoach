@@ -25,7 +25,7 @@ const NSIS_PAYLOAD: &[u8] = include_bytes!(env!("OSU4K_NSIS_PAYLOAD"));
 const APP_ICON_PNG: &[u8] = include_bytes!("../../src-tauri/icons/128x128@2x.png");
 const APP_VERSION: &str = env!("OSU4K_APP_VERSION");
 const APP_DISPLAY_NAME: &str = "Taktix 4K MANIA";
-const APP_EXE_NAME: &str = "osu-mania-coach.exe";
+const APP_EXE_NAME: &str = "taktix-4k-mania.exe";
 const UNINSTALL_REG_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Taktix 4K MANIA";
 
@@ -224,7 +224,7 @@ fn start_install_worker(
             detail: format!("Taktix 4K MANIA {}", opts.version),
         });
         let payload_path = std::env::temp_dir().join(format!(
-            "osu4kcoach-payload-{}.exe",
+            "taktix-payload-{}.exe",
             std::process::id()
         ));
         if let Err(e) = std::fs::write(&payload_path, NSIS_PAYLOAD) {

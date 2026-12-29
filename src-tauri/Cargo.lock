@@ -2877,26 +2877,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "osu-mania-coach"
-version = "0.9.3"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "dan-calc",
- "flate2",
- "reqwest 0.12.28",
- "rosu-pp",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tauri",
- "tauri-build",
- "tauri-plugin-opener",
- "tokio",
-]
-
-[[package]]
 name = "pango"
 version = "0.22.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3990,6 +3970,26 @@ dependencies = [
  "pkg-config",
  "toml",
  "version-compare",
+]
+
+[[package]]
+name = "taktix-4k-mania"
+version = "0.9.4"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "dan-calc",
+ "flate2",
+ "reqwest 0.12.28",
+ "rosu-pp",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-opener",
+ "tokio",
 ]
 
 [[package]]

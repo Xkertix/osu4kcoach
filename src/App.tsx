@@ -97,12 +97,12 @@ const STYLE_IDS = [
   { id: "ln", label: "LN" },
 ];
 
-const GUIDE_DISMISSED_KEY = "coach_onboarding_guide_dismissed";
+const GUIDE_DISMISSED_KEY = "taktix_onboarding_guide_dismissed";
 
 type ExtendedTab = MainTab | "dans" | "weekly" | "progress" | "practice";
 const TAB_ORDER: ExtendedTab[] = ["warmup", "discover", "weekly", "push", "dans", "progress", "practice", "lucky", "queue"];
 const LOCKED_UNTIL_WARMUP: ExtendedTab[] = ["discover", "weekly", "push", "dans", "practice", "lucky"];
-const WARMUP_SKIP_KEY = "coach_warmup_skip_date";
+const WARMUP_SKIP_KEY = "taktix_warmup_skip_date";
 function todayLocalKey(): string {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -234,8 +234,8 @@ interface UpdateInfo {
   release_url: string;
   notes: string;
 }
-const DISCOVER_MAPS_LIMIT_KEY = "coach_discover_maps_limit";
-const PUSH_MAPS_LIMIT_KEY = "coach_push_maps_limit";
+const DISCOVER_MAPS_LIMIT_KEY = "taktix_discover_maps_limit";
+const PUSH_MAPS_LIMIT_KEY = "taktix_push_maps_limit";
 
 function readInitialMapsLimitFor(key: string, fallback = 24): number {
   try {
@@ -4396,7 +4396,7 @@ function InnerApp() {
         <span style={{ color: "var(--text-muted)", fontSize: 11 }}>
           by{" "}
           <a
-            href="https://github.com/Xkertix/osu4kcoach"
+            href="https://github.com/Xkertix/taktix-4k-mania"
             target="_blank"
             rel="noreferrer"
             style={{ color: "var(--text-muted)", textDecoration: "underline" }}

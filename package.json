@@ -1,7 +1,7 @@
 {
-  "name": "osu-mania-coach",
+  "name": "taktix-4k-mania",
   "private": true,
-  "version": "0.9.3",
+  "version": "0.9.4",
   "type": "module",
   "scripts": {
     "dev": "vite",

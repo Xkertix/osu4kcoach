@@ -7,7 +7,7 @@ import { shouldIgnoreCardClick } from "../utils/styleMix";
 
 interface SkillDiagnosis { skill: string; label: string; comfort_sr: number; comfort_dan: number; dan_label: string; avg_acc: number; total_plays: number; recent_30_plays: number; priority_score: number; reason: string; }
 interface FullSessionItem { block: string; beatmap_id: number; beatmapset_id: number; role: string; target_acc: number; target_rate_pct: number; skill: string; dan_label?: string | null; status: string; rosu_sr: number; bpm: number; ln_percent: number; total_length: number; in_lazer_library: boolean; played: boolean; manual_done: boolean; meta: { title: string; artist: string; version: string; creator: string; density_profile: number[]; }; }
-interface ReplayCoachCue {
+interface ReplayAnalyzerCue {
   sample_plays: number;
   stamina_delta_acc: number;
   avg_offset_ms: number;
@@ -24,7 +24,7 @@ interface ReplayCoachCue {
   ln_release_nudge_active: boolean;
   mashing_nudge_active: boolean;
 }
-interface FullSessionPlan { created_date: string; length_mode: string; focus_override: string | null; focus_skill: string; focus_label: string; rc_dan: number; rc_dan_label: string; ln_dan: number; ln_dan_label: string; est_minutes: number; items: FullSessionItem[]; manual_done_ids: number[]; completed_count: number; total_count: number; priorities?: SkillDiagnosis[]; rotated_reason?: string | null; adaptive_active?: boolean; global_avg_acc?: number; replay_cue?: ReplayCoachCue | null; focus_backfill_note?: string | null; }
+interface FullSessionPlan { created_date: string; length_mode: string; focus_override: string | null; focus_skill: string; focus_label: string; rc_dan: number; rc_dan_label: string; ln_dan: number; ln_dan_label: string; est_minutes: number; items: FullSessionItem[]; manual_done_ids: number[]; completed_count: number; total_count: number; priorities?: SkillDiagnosis[]; rotated_reason?: string | null; adaptive_active?: boolean; global_avg_acc?: number; replay_cue?: ReplayAnalyzerCue | null; focus_backfill_note?: string | null; }
 interface RateAccEntry { rate: number; acc: number; }
 interface TodayMiniStats { today_passed_plays: number; today_avg_acc: number; today_ma_ratio: number; acc_delta_vs_week: number; fatigue_warning: boolean; fatigue_reason: string; current_streak_days: number; }
 interface WarmupStateMini { stage1_done: boolean; stage2_done: boolean; stage3_done: boolean; }
@@ -248,7 +248,7 @@ export const PracticePlanTab: React.FC<{
                 <Activity size={16} color="#a78bfa" style={{ flexShrink: 0, marginTop: 1 }} />
                 <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                   <strong style={{ color: "#ddd6fe", fontSize: 12 }}>
-                    {en ? `Replay coach (${rc.sample_plays} plays, 30d)` : `Wskaz\u00f3wki z powt\u00f3rek (${rc.sample_plays} gier, 30 dni)`}
+                    {en ? `Replay analyzer (${rc.sample_plays} plays, 30d)` : `Wskaz\u00f3wki z powt\u00f3rek (${rc.sample_plays} gier, 30 dni)`}
                   </strong>
                   <div style={{ color: "var(--text-muted)", lineHeight: 1.4 }}>{tips.join(" \u00b7 ")}</div>
                 </div>

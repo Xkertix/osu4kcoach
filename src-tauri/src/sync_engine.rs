@@ -82,13 +82,13 @@ pub fn resolve_lazer_path(db: &Database) -> Option<PathBuf> {
     default_lazer_path()
 }
 
-/// Loads fallback API credentials / lazer path from `.env` or `osu_coach.env` into SQLite
+/// Loads fallback API credentials / lazer path from `.env` or `taktix.env` into SQLite
 /// so `client_secret` never leaves the backend.
 pub fn bootstrap_env_config(db: &Database, app_data_dir: &Path) {
     let mut env_vals: HashMap<String, String> = HashMap::new();
     let candidates = [
         app_data_dir.join(".env"),
-        app_data_dir.join("osu_coach.env"),
+        app_data_dir.join("taktix.env"),
         PathBuf::from(".env"),
         PathBuf::from("src-tauri/.env"),
     ];
@@ -2591,7 +2591,7 @@ mod tests {
     #[test]
     fn lazer_scanner_bom_and_id_migration_and_in_library_preservation() {
         let db = Database::open_in_memory().unwrap();
-        let tmp_root = std::env::temp_dir().join(format!("osu_coach_c1_test_{}", std::process::id()));
+        let tmp_root = std::env::temp_dir().join(format!("taktix_c1_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_root);
 
         // Build mock %APPDATA%/osu/files/{h[0]}/{h[0..2]}/{sha256}
@@ -2728,7 +2728,7 @@ mod tests {
         })
         .unwrap();
 
-        let cache_dir = std::env::temp_dir().join(format!("osu_coach_lucky_cache_{}", std::process::id()));
+        let cache_dir = std::env::temp_dir().join(format!("taktix_lucky_cache_{}", std::process::id()));
         let _ = fs::remove_dir_all(&cache_dir);
         fs::create_dir_all(&cache_dir).unwrap();
         let active_osz = cache_dir.join("8881.osz");
@@ -2804,7 +2804,7 @@ mod tests {
     fn pp_farm_shard_queue_resets_when_sr_window_changes() {
         use crate::pp_push::compute_pp_farm_sr_windows_for_comfort;
 
-        let tmp_cache = std::env::temp_dir().join(format!("osu_coach_shard_reset_{}", std::process::id()));
+        let tmp_cache = std::env::temp_dir().join(format!("taktix_shard_reset_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_cache);
         fs::create_dir_all(&tmp_cache).unwrap();
 
@@ -2948,11 +2948,11 @@ mod tests {
         srv.await.unwrap();
 
         assert!(!osz_hit.load(Ordering::SeqCst), "indexing must NEVER request .osz");
-        assert!(ua_seen.lock().unwrap().contains("OsuManiaCoach/"));
+        assert!(ua_seen.lock().unwrap().contains("Taktix4KMania/"));
         assert!(is_valid_osu_file_bytes(&bytes));
         assert!(!is_valid_osu_file_bytes(b"PK\x03\x04fakeosz"));
 
-        let tmp_cache = std::env::temp_dir().join(format!("osu_coach_raw_osu_{}", std::process::id()));
+        let tmp_cache = std::env::temp_dir().join(format!("taktix_raw_osu_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_cache);
         let now = 1_797_500_000;
         let (bmid, bm_rec, rate_rec) =

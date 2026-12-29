@@ -2,14 +2,14 @@ use dan_calc::{estimate, Family, Options};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use osu_mania_coach_lib::catalog::{CatalogMetaEntry, CatalogPayload};
-use osu_mania_coach_lib::db::{
+use taktix_4k_mania_lib::catalog::{CatalogMetaEntry, CatalogPayload};
+use taktix_4k_mania_lib::db::{
     AppConfig, BeatmapRateMetricsRecord, BeatmapRecord, DanEstimateRecord, Database,
 };
-use osu_mania_coach_lib::hash_utils::{md5_hex, resolve_local_beatmap_id, sha256_hex};
-use osu_mania_coach_lib::osu_api::OsuClient;
-use osu_mania_coach_lib::osu_parser::parse_osu_4k;
-use osu_mania_coach_lib::player_profiler::compute_beatmap_rate_metrics_with_mode;
+use taktix_4k_mania_lib::hash_utils::{md5_hex, resolve_local_beatmap_id, sha256_hex};
+use taktix_4k_mania_lib::osu_api::OsuClient;
+use taktix_4k_mania_lib::osu_parser::parse_osu_4k;
+use taktix_4k_mania_lib::player_profiler::compute_beatmap_rate_metrics_with_mode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read};

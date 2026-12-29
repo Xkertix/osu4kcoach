@@ -2327,7 +2327,7 @@ pub fn run() {
             let _ = std::fs::create_dir_all(data_dir.join("osu_cache"));
             let _ = std::fs::create_dir_all(data_dir.join("osz_cache"));
             let _ = std::fs::create_dir_all(data_dir.join("lucky_cache"));
-            let db_path = data_dir.join("osu_mania_coach.db");
+            let db_path = data_dir.join("taktix_4k_mania.db");
             let db = Arc::new(Database::open(&db_path).expect("Failed to initialize SQLite database"));
             let _ = db.import_embedded_seed_pack_if_needed();
             let _ = catalog::auto_import_local_catalog_if_present(&db, &data_dir);

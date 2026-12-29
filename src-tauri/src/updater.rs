@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 
-pub const GITHUB_REPO: &str = "Xkertix/osu4kcoach";
+pub const GITHUB_REPO: &str = "Xkertix/taktix-4k-mania";
 const MAX_INSTALLER_BYTES: usize = 250 * 1024 * 1024;
 const MAX_SUMS_BYTES: usize = 1024 * 1024;
 
@@ -53,7 +53,7 @@ fn build_api_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     });
 
     reqwest::Client::builder()
-        .user_agent("osu-mania-4k-coach")
+        .user_agent("taktix-4k-mania")
         .timeout(Duration::from_secs(timeout_secs))
         .redirect(redirect_policy)
         .build()
@@ -77,7 +77,7 @@ fn build_download_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     });
 
     reqwest::Client::builder()
-        .user_agent("osu-mania-4k-coach")
+        .user_agent("taktix-4k-mania")
         .timeout(Duration::from_secs(timeout_secs))
         .redirect(redirect_policy)
         .build()
@@ -358,14 +358,14 @@ pub async fn download_and_launch_installer(
     let is_custom_installer = asset_name.to_ascii_lowercase().contains("installer");
     let filename = if is_custom_installer {
         if safe_ver.is_empty() {
-            "osu4kcoach-installer-update.exe".to_string()
+            "taktix-installer-update.exe".to_string()
         } else {
-            format!("osu4kcoach-installer-{safe_ver}.exe")
+            format!("taktix-installer-{safe_ver}.exe")
         }
     } else if safe_ver.is_empty() {
-        "osu-mania-4k-coach-update-setup.exe".to_string()
+        "taktix-4k-mania-update-setup.exe".to_string()
     } else {
-        format!("osu-mania-4k-coach-{safe_ver}-setup.exe")
+        format!("taktix-4k-mania-{safe_ver}-setup.exe")
     };
     let dest = std::env::temp_dir().join(filename);
     std::fs::write(&dest, &bytes)
@@ -403,9 +403,9 @@ pub fn cleanup_stale_temp_installers() {
         };
         let lower = name.to_ascii_lowercase();
         let is_ours = lower.ends_with(".exe")
-            && (lower.starts_with("osu4kcoach-installer-")
-                || lower.starts_with("osu4kcoach-payload-")
-                || lower.starts_with("osu-mania-4k-coach-"));
+            && (lower.starts_with("taktix-installer-")
+                || lower.starts_with("taktix-payload-")
+                || lower.starts_with("taktix-4k-mania-"));
         if !is_ours {
             continue;
         }
@@ -488,9 +488,9 @@ mod tests {
 
     #[test]
     fn parses_sha256sums_formats() {
-        let txt = "\nnot-a-hash file.exe\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA  other.exe\nE3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855 *./osu4kcoach-installer-0.8.3.exe\n";
+        let txt = "\nnot-a-hash file.exe\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA  other.exe\nE3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855 *./taktix-installer-0.8.3.exe\n";
         assert_eq!(
-            parse_sha256sums_for_file(txt, "osu4kcoach-installer-0.8.3.exe"),
+            parse_sha256sums_for_file(txt, "taktix-installer-0.8.3.exe"),
             Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string())
         );
         assert_eq!(parse_sha256sums_for_file(txt, "missing.exe"), None);

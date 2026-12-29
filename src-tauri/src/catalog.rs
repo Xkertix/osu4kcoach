@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// Leave empty until you upload catalog_4k.json.gz to GitHub Releases.
 #[allow(dead_code)]
-pub const DEFAULT_CATALOG_URL: &str = "https://github.com/Xkertix/osu4kcoach/releases/latest/download/catalog_4k.json.gz";
+pub const DEFAULT_CATALOG_URL: &str = "https://github.com/Xkertix/taktix-4k-mania/releases/latest/download/catalog_4k.json.gz";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogMetaEntry {

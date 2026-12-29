@@ -57,7 +57,7 @@ jobs:
           python3 - <<'PY'
           import os, re, urllib.request, urllib.parse
           base = "https://data.ppy.sh/"
-          req = urllib.request.Request(base, headers={"User-Agent": "osu4kcoach-catalog-bot"})
+          req = urllib.request.Request(base, headers={"User-Agent": "taktix-4k-mania-catalog-bot"})
           html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "ignore")
           links = sorted(set(re.findall(r'href=["\']([^"\']*?_osu_files\.tar\.bz2)["\']', html)))
           if not links:

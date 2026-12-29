@@ -1103,7 +1103,7 @@ mod tests {
             let t = 1000 + i * 105;
             osu.push_str(&format!("{x},192,{t},1,0,0:0:0:0:\n"));
         }
-        let tmp_osu = std::env::temp_dir().join(format!("osu_coach_warmup_rate_{}.osu", std::process::id()));
+        let tmp_osu = std::env::temp_dir().join(format!("taktix_warmup_rate_{}.osu", std::process::id()));
         std::fs::write(&tmp_osu, osu.as_bytes()).unwrap();
 
         let m100 = compute_beatmap_rate_metrics(osu.as_bytes(), 8001, 100, &[vec![], vec![], vec![], vec![]]).unwrap();

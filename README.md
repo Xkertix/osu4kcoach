@@ -4,16 +4,16 @@
 
 **Personal osu!mania 4K training planner, `.osr` replay analyzer & 4K beatmap finder for `osu!lazer`.**
 
-[![Release](https://img.shields.io/github/v/release/Xkertix/osu4kcoach?style=for-the-badge&color=f472b6&labelColor=1b162d&label=Release)](https://github.com/Xkertix/osu4kcoach/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-818cf8?style=for-the-badge&labelColor=1b162d)](https://github.com/Xkertix/osu4kcoach/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Xkertix/taktix-4k-mania?style=for-the-badge&color=f472b6&labelColor=1b162d&label=Release)](https://github.com/Xkertix/taktix-4k-mania/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-818cf8?style=for-the-badge&labelColor=1b162d)](https://github.com/Xkertix/taktix-4k-mania/releases/latest)
 [![Mode](https://img.shields.io/badge/osu!mania-4K%20%C2%B7%20lazer-a855f7?style=for-the-badge&labelColor=1b162d)](#features)
 [![Language](https://img.shields.io/badge/UI-PL%20%2F%20EN-38bdf8?style=for-the-badge&labelColor=1b162d)](#features)
 [![Built With](https://img.shields.io/badge/Tauri%20v2-Rust%20%2B%20React-2dd4bf?style=for-the-badge&labelColor=1b162d)](#tech-stack)
 
 <br />
 
-<a href="https://github.com/Xkertix/osu4kcoach/releases/latest">
-  <img src="https://img.shields.io/badge/Download%20Latest%20Installer-v0.9.3-ec4899?style=for-the-badge&logo=windows&logoColor=white&labelColor=1b162d" alt="Download Latest Installer" />
+<a href="https://github.com/Xkertix/taktix-4k-mania/releases/latest">
+  <img src="https://img.shields.io/badge/Download%20Latest%20Installer-v0.9.4-ec4899?style=for-the-badge&logo=windows&logoColor=white&labelColor=1b162d" alt="Download Latest Installer" />
 </a>
 
 [Screenshots](#screenshots) · [Features](#features) · [Installation](#installation) · [First Launch](#first-launch) · [Privacy](#privacy--anti-inflation) · [Tech Stack](#tech-stack)
@@ -79,14 +79,14 @@
 
 ## Installation
 
-1. Download **`osu4kcoach-installer-0.9.3.exe`** from the [**Latest Release**](https://github.com/Xkertix/osu4kcoach/releases/latest).
+1. Download **`taktix-installer-0.9.4.exe`** from the [**Latest Release**](https://github.com/Xkertix/taktix-4k-mania/releases/latest).
 2. Run the installer — it installs locally for your Windows user (`%LOCALAPPDATA%\Taktix 4K MANIA`) and preserves your scores, cache, and settings across updates.
 3. The 4K map catalog (`catalog_4k.json.gz`) is downloaded and updated automatically in the background.
 
 <details>
 <summary><b>Release files & auto-updates</b></summary>
 
-- `osu4kcoach-installer-X.Y.Z.exe` — recommended standalone dark installer.
+- `taktix-installer-X.Y.Z.exe` — recommended standalone dark installer.
 - `SHA256SUMS.txt` — SHA-256 checksums for verifying downloaded binaries.
 - `catalog_4k.json.gz` — prebuilt 4K beatmap catalog fetched automatically by the app.
 - In-app updates (from `v0.8.0+`) download the installer, verify its SHA-256 checksum, close the app, install silently, and relaunch automatically.
@@ -105,7 +105,7 @@
 
 ## Privacy & Anti-Inflation
 
-- **Local-first storage:** no third-party tracking; OAuth credentials and `osu_mania_coach.db` remain local. See [`SECURITY.md`](SECURITY.md) for details.
+- **Local-first storage:** no third-party tracking; OAuth credentials and `taktix_4k_mania.db` remain local. See [`SECURITY.md`](SECURITY.md) for details.
 - **Play-friendly background usage:** automatically pauses CSS animations, heavy blurs, and polling when unfocused or hidden during `osu!lazer` gameplay.
 - **Anti-inflation filters:** excludes failed/incomplete plays, paused replays from diagnostics, excessive-miss passes from upward difficulty bumps, and non-representative mods (`NF`, `EZ`, `NR`, `HO`, `DA`, `AT`, `CN`, `RX`, `AP`, `WD`, `WU`).
 
@@ -134,7 +134,7 @@ Found a bug, have a feature idea, or want to share feedback? Reach out on Discor
 </p>
 
 - **Discord:** `xkertix_`
-- **Issues:** [github.com/Xkertix/osu4kcoach/issues](https://github.com/Xkertix/osu4kcoach/issues)
+- **Issues:** [github.com/Xkertix/taktix-4k-mania/issues](https://github.com/Xkertix/taktix-4k-mania/issues)
 
 ---
 ## License & Third-Party Notices

@@ -3833,7 +3833,7 @@ mod tests {
     #[test]
     fn migration_is_idempotent_on_empty_and_legacy_db() {
         let tmp = std::env::temp_dir().join(format!(
-            "osu_mania_coach_mig_test_{}.db",
+            "taktix_4k_mania_mig_test_{}.db",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&tmp);

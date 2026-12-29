@@ -46,10 +46,10 @@ jobs:
           $env:OSU4K_NSIS_PAYLOAD = $nsis.FullName
           $env:OSU4K_APP_VERSION = $ver
           cargo build --release --manifest-path installer/Cargo.toml
-          $built = "installer/target/release/osu4kcoach-installer.exe"
+          $built = "installer/target/release/taktix-installer.exe"
           if (-not (Test-Path $built)) { throw "Built installer wrapper not found: $built" }
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
-          Copy-Item $built "release-artifacts/osu4kcoach-installer-$ver.exe" -Force
+          Copy-Item $built "release-artifacts/taktix-installer-$ver.exe" -Force
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh
@@ -105,7 +105,7 @@ jobs:
             $filesSection = @(
               '',
               '### Pliki wydania',
-              '- `osu4kcoach-installer.exe` — zalecany instalator (ciemny, minimalistyczny).',
+              '- `taktix-installer.exe` — zalecany instalator (ciemny, minimalistyczny).',
               '- `Taktix 4K MANIA_X.Y.Z_x64-setup.exe` — tylko dla starszego updatera (można zignorować).',
               '- `catalog_4k.json.gz` — automatycznie pobierany przez aplikację (można zignorować).'
             ) -join "`n"

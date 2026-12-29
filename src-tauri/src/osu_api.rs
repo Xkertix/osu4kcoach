@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const USER_AGENT: &str = "OsuManiaCoach/0.1.1";
+const USER_AGENT: &str = "Taktix4KMania/0.1.1";
 const DOWNLOAD_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub const MAX_OSZ_DOWNLOAD_BYTES: usize = 200 * 1024 * 1024;
 pub const MAX_OSU_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
-pub const OAUTH_WORKER_URL: &str = "https://osu4kcoach-auth.xkertix.workers.dev";
-pub const PUBLIC_OSU_CLIENT_ID: &str = "79736";
+pub const OAUTH_WORKER_URL: &str = "https://taktix-auth.xkertix.workers.dev";
+pub const PUBLIC_OSU_CLIENT_ID: &str = "80377";
 const API_MAX_TOKENS: f64 = 15.0;
 const API_REFILL_PER_SEC: f64 = 1.0; // <= 60 req/min
 const MIRROR_MAX_TOKENS: f64 = 24.0;

@@ -1,13 +1,13 @@
 [package]
-name = "osu-mania-coach"
-default-run = "osu-mania-coach"
-version = "0.9.3"
+name = "taktix-4k-mania"
+default-run = "taktix-4k-mania"
+version = "0.9.4"
 description = "Osobisty trener i wyszukiwarka nowych map do osu!mania 4K dla osu!lazer"
-authors = ["osu!mania 4K Coach"]
+authors = ["Taktix 4K MANIA"]
 edition = "2021"
 
 [lib]
-name = "osu_mania_coach_lib"
+name = "taktix_4k_mania_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

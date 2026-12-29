@@ -1099,13 +1099,13 @@ pub struct FullSessionPlan {
     #[serde(default)]
     pub global_avg_acc: f64,
     #[serde(default)]
-    pub replay_cue: Option<ReplayCoachCue>,
+    pub replay_cue: Option<ReplayAnalyzerCue>,
     #[serde(default)]
     pub focus_backfill_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ReplayCoachCue {
+pub struct ReplayAnalyzerCue {
     pub sample_plays: usize,
     pub stamina_delta_acc: f64,
     pub avg_offset_ms: f64,
@@ -1123,7 +1123,7 @@ pub struct ReplayCoachCue {
     pub mashing_nudge_active: bool,
 }
 
-fn load_replay_coach_cue(db: &Database) -> Option<ReplayCoachCue> {
+fn load_replay_analyzer_cue(db: &Database) -> Option<ReplayAnalyzerCue> {
     struct CueRow {
         off: f64, sd: f64, has_rd: bool, ca_j: String, cm_j: String,
         h1: f64, h2: f64, mash: f64, ln_sep: bool, holds: i64,
@@ -1216,7 +1216,7 @@ fn load_replay_coach_cue(db: &Database) -> Option<ReplayCoachCue> {
     let ln_h = if ln_cnt > 0 { ln_h_sum / ln_cnt as f64 } else { 0.0 };
     let ln_t = if ln_cnt > 0 { ln_t_sum / ln_cnt as f64 } else { 0.0 };
 
-    Some(ReplayCoachCue {
+    Some(ReplayAnalyzerCue {
         sample_plays: n,
         stamina_delta_acc: stam_delta,
         avg_offset_ms: off_sum / nf,
@@ -1626,7 +1626,7 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
                     if let Some((v, lbl)) = rc_opt { s.rc_dan = v; s.rc_dan_label = lbl; }
                     if let Some((v, lbl)) = ln_opt { s.ln_dan = v; s.ln_dan_label = lbl; }
                 }
-                s.replay_cue = load_replay_coach_cue(db);
+                s.replay_cue = load_replay_analyzer_cue(db);
                 return Ok(s);
             }
         }
@@ -1634,7 +1634,7 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
     let now = chrono::Utc::now().timestamp();
     let mut adaptive = load_adaptive(data_dir);
     adaptive.recent_fs_beatmapsets.retain(|_, &mut ts| ts >= now.saturating_sub(14 * 86_400));
-    let replay_cue = load_replay_coach_cue(db);
+    let replay_cue = load_replay_analyzer_cue(db);
     let stamina_nudge = replay_cue.as_ref().is_some_and(|c| c.stamina_nudge_active);
     let scores = db.list_player_scores().unwrap_or_default();
     let mut mmap = HashMap::new();
@@ -1800,13 +1800,13 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
     save_adaptive(data_dir, &adaptive);
     let adaptive_active = !adaptive.skill_dan_offset.is_empty() || !adaptive.auto_score_ts.is_empty();
     let mut pl = FullSessionPlan { created_date: today, created_at: now, length_mode: mode.to_string(), focus_override: ov, focus_label: skill_pretty_label(&fsk).to_string(), focus_skill: fsk, rc_dan: dp.rc_dan, rc_dan_label: dp.rc_dan_label, ln_dan: dp.ln_dan, ln_dan_label: dp.ln_dan_label, est_minutes: 0, items, manual_done_ids: Vec::new(), completed_count: 0, total_count: 0, priorities: dp.priorities, rotated_reason, adaptive_active, global_avg_acc: dp.global_avg_acc, replay_cue, focus_backfill_note };
-    refresh_fs(db, &mut pl); pl.replay_cue = load_replay_coach_cue(db); save_fs(&path, &pl); Ok(pl)
+    refresh_fs(db, &mut pl); pl.replay_cue = load_replay_analyzer_cue(db); save_fs(&path, &pl); Ok(pl)
 }
 pub fn toggle_full_session_done(state: &AppState, beatmap_id: i64) -> Result<FullSessionPlan, String> {
     let path = state.data_dir.join("full_session.json");
     let mut pl = load_saved_fs(&path).ok_or_else(|| "Brak zapisanej pelnej sesji.".to_string())?;
     if let Some(pos) = pl.manual_done_ids.iter().position(|&id| id == beatmap_id) { pl.manual_done_ids.remove(pos); } else { pl.manual_done_ids.push(beatmap_id); }
-    refresh_fs(&state.db, &mut pl); pl.replay_cue = load_replay_coach_cue(&state.db); save_fs(&path, &pl); Ok(pl)
+    refresh_fs(&state.db, &mut pl); pl.replay_cue = load_replay_analyzer_cue(&state.db); save_fs(&path, &pl); Ok(pl)
 }
 
 pub fn reroll_full_session_map(state: &AppState, beatmap_id: i64) -> Result<FullSessionPlan, String> {
@@ -1827,7 +1827,7 @@ pub fn reroll_full_session_map(state: &AppState, beatmap_id: i64) -> Result<Full
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as usize).unwrap_or(0);
     let max_len = if old.block == "finisher" { 210 } else if pl.length_mode == "long" { 360 } else if pl.length_mode == "short" { 240 } else { 290 };
     let min_len = if old.block == "push" { if pl.length_mode == "short" { 90 } else if pl.length_mode == "long" { 135 } else { 115 } } else { 65 };
-    let reroll_stamina = load_replay_coach_cue(&state.db).is_some_and(|c| c.stamina_nudge_active);
+    let reroll_stamina = load_replay_analyzer_cue(&state.db).is_some_and(|c| c.stamina_nudge_active);
     let skill_dans: HashMap<String, f64> = pl.priorities.iter().map(|p| (p.skill.clone(), p.comfort_dan)).collect();
     let skill_srs: HashMap<String, f64> = pl.priorities.iter().map(|p| (p.skill.clone(), p.comfort_sr)).collect();
     let rep = pick_fs_budget_with_ids(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, min_len, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs)
@@ -1835,7 +1835,7 @@ pub fn reroll_full_session_map(state: &AppState, beatmap_id: i64) -> Result<Full
         .ok_or_else(|| "Brak innej pasuj\u{0105}cej mapy.".to_string())?;
     pl.manual_done_ids.retain(|&id| id != beatmap_id);
     pl.items[idx] = rep;
-    refresh_fs(&state.db, &mut pl); pl.replay_cue = load_replay_coach_cue(&state.db); save_fs(&path, &pl); Ok(pl)
+    refresh_fs(&state.db, &mut pl); pl.replay_cue = load_replay_analyzer_cue(&state.db); save_fs(&path, &pl); Ok(pl)
 }
 #[cfg(test)]
 mod tests {
@@ -2137,7 +2137,7 @@ mod tests {
     fn full_session_regenerated_3x_same_day_has_no_duplicates_and_matching_counts() {
         let db = Database::open_in_memory().expect("in-memory db");
         let tmp_dir = std::env::temp_dir().join(format!(
-            "osu_coach_fs_dedup_{}_{}",
+            "taktix_fs_dedup_{}_{}",
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         ));
