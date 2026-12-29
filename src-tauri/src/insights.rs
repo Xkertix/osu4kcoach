@@ -433,7 +433,13 @@ pub fn find_similar_maps(db: &Database, beatmap_id: i64, limit: usize) -> Result
     scored.truncate(limit.clamp(1, 30));
     Ok(scored.into_iter().map(|(sim, c, c_sr, dan_label)| SimilarMapItem {
         beatmap_id: c.beatmap_id, beatmapset_id: c.beatmapset_id, similarity_pct: sim.round() as i32,
-        rosu_sr: c_sr, dan_label, bpm: c.bpm, ln_percent: c.ln_percent, style_label: c.style_label.clone(),
+        rosu_sr: c_sr, dan_label, bpm: c.bpm, ln_percent: c.ln_percent,
+        style_label: crate::dan_engine::resolve_display_style(
+            bm_by_id.get(&c.beatmap_id).map(|b| b.dominant_style.as_str()).unwrap_or(&c.style_label),
+            c.ln_percent / 100.0,
+            dan100_map.get(&c.beatmap_id),
+            false,
+        ),
         status: c.status.clone(), title: c.title.clone(), artist: c.artist.clone(), version: c.version.clone(),
         creator: c.creator.clone(), total_length: c.total_length, already_played: played_ids.contains(&c.beatmap_id),
         in_lazer_library: bm_by_id.get(&c.beatmap_id).map(|b| b.in_lazer_library).unwrap_or(false),

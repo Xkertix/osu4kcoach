@@ -372,8 +372,27 @@ fn classify_skill_with_dan(
     dan_opt: Option<&DanEstimateRecord>,
 ) -> String {
     let base = classify_skill(c, db_style);
-    if let Some(ov) = crate::dan_engine::resolve_practice_style_override(&base, c.ln_percent, dan_opt) {
-        return ov.to_string();
+    if let Some(d) = dan_opt {
+        let disp = crate::dan_engine::resolve_display_style(
+            db_style.unwrap_or(&c.style_label),
+            c.ln_percent / 100.0,
+            Some(d),
+            false,
+        );
+        return match disp.as_str() {
+            "speed" | "stream" => "stream".to_string(),
+            "jumpstream" | "js" => "js".to_string(),
+            "handstream" | "hs" => "hs".to_string(),
+            "chordjack" | "cj" => "cj".to_string(),
+            "speedjack" | "tech" | "ln" | "sv" => disp,
+            _ => {
+                if let Some(ov) = crate::dan_engine::resolve_practice_style_override(&base, c.ln_percent, Some(d)) {
+                    ov.to_string()
+                } else {
+                    base
+                }
+            }
+        };
     }
     base
 }
@@ -1080,6 +1099,8 @@ pub struct FullSessionItem {
     pub target_acc: f64, pub target_rate_pct: i32, pub skill: String, pub dan_label: Option<String>,
     pub status: String, pub rosu_sr: f64, pub bpm: f64, pub ln_percent: f64, pub total_length: i64,
     pub in_lazer_library: bool, pub played: bool, pub manual_done: bool, pub meta: BeatmapCacheMeta,
+    #[serde(default)]
+    pub display_style: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullSessionPlan {
@@ -1337,7 +1358,27 @@ fn refresh_fs(db: &Database, plan: &mut FullSessionPlan) {
     for m in &mut plan.items {
         m.played = rows.iter().any(|&(id, r, a)| id == m.beatmap_id && r >= m.target_rate_pct && a >= m.target_acc);
         m.manual_done = man.contains(&m.beatmap_id);
-        if let Ok(Some(bm)) = db.get_beatmap(m.beatmap_id) { m.in_lazer_library = bm.in_lazer_library; if !bm.ranked_status.is_empty() { m.status = bm.ranked_status; } }
+        if let Ok(Some(bm)) = db.get_beatmap(m.beatmap_id) {
+            m.in_lazer_library = bm.in_lazer_library;
+            if !bm.ranked_status.is_empty() { m.status = bm.ranked_status; }
+            let dan_opt = db
+                .get_dan_estimate(m.beatmap_id, m.target_rate_pct)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    if m.target_rate_pct != 100 {
+                        db.get_dan_estimate(m.beatmap_id, 100).ok().flatten()
+                    } else {
+                        None
+                    }
+                });
+            m.display_style = Some(crate::dan_engine::resolve_display_style(
+                &bm.dominant_style,
+                bm.ln_ratio,
+                dan_opt.as_ref(),
+                false,
+            ));
+        }
         sec += (m.total_length.max(30) as f64) / ((m.target_rate_pct.max(50) as f64) / 100.0);
         tot += 1; if m.played || m.manual_done { done += 1; }
     }
@@ -1553,6 +1594,12 @@ fn pick_fs_budget_with_ids(
                 status: eff_st.to_string(), rosu_sr: sr, bpm: c.bpm, ln_percent: c.ln_percent,
                 total_length: c.total_length, in_lazer_library: in_l, played: false, manual_done: false,
                 meta: cache_to_meta(c),
+                display_style: Some(crate::dan_engine::resolve_display_style(
+                    styles.get(&c.beatmap_id).map(|s| s.as_str()).unwrap_or(&c.style_label),
+                    c.ln_percent / 100.0,
+                    dans.get(&(c.beatmap_id, rp)).or_else(|| if rp != 100 { dans.get(&(c.beatmap_id, 100)) } else { None }),
+                    false,
+                )),
             }));
         }
         if !pool.is_empty() {
@@ -2317,6 +2364,7 @@ mod tests {
             ln_dan_label: "8".to_string(),
             est_minutes: 10,
             items: vec![FullSessionItem {
+                display_style: None,
                 block: "finisher".to_string(),
                 beatmap_id: bmid,
                 beatmapset_id: 10,

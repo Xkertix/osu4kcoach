@@ -2630,7 +2630,7 @@ function InnerApp() {
                               <span className="stat-dot">•</span>
                               <span className="style-badge" data-style={normStyleKey(item.dominant_style)}>{item.dominant_style.toUpperCase()}</span>
                             </div>
-                            <StyleMixBar beatmapId={item.beatmap_id} fallbackStyle={item.dominant_style} />
+                            <StyleMixBar beatmapId={item.beatmap_id} ratePct={item.rate_pct} fallbackStyle={item.dominant_style} />
                             <MiniWave profile={item.meta?.density_profile} title={t("densityWaveTooltip")} />
                             {cardDone && achievedAcc !== undefined ? (
                               <div style={{ fontSize: 12, color: "var(--success)" }}>
