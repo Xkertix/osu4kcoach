@@ -1,6 +1,7 @@
 import { listen as listenTauriEvent } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
@@ -63,6 +64,8 @@ import { Onboarding } from "./components/Onboarding";
 import { MapCard } from "./components/MapCard";
 import { FilterPanel } from "./components/FilterPanel";
 import { SettingsModal } from "./components/SettingsModal";
+import { WhatsNewModal } from "./components/WhatsNewModal";
+import { LAST_SEEN_VERSION_KEY, evaluateWhatsNew } from "./changelog";
 import { LuckyMapTab } from "./components/LuckyMapTab";
 import { useI18n } from "./i18n";
 
@@ -435,9 +438,41 @@ function InnerApp() {
   const [searchingMaps, setSearchingMaps] = useState<boolean>(false);
   const [noticesOpen, setNoticesOpen] = useState<boolean>(false);
   const [noticesText, setNoticesText] = useState<string>("");
+  const [appVersion, setAppVersion] = useState<string>("");
+  const [whatsNewOpen, setWhatsNewOpen] = useState<boolean>(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updatingApp, setUpdatingApp] = useState<boolean>(false);
   const [updateDismissed, setUpdateDismissed] = useState<boolean>(false);
+
+  useEffect(() => {
+    void getVersion()
+      .then((ver) => {
+        setAppVersion(ver);
+        try {
+          const stored = window.localStorage.getItem(LAST_SEEN_VERSION_KEY);
+          const decision = evaluateWhatsNew(ver, stored);
+          if (decision.persistVersion) {
+            window.localStorage.setItem(LAST_SEEN_VERSION_KEY, decision.persistVersion);
+          }
+          if (decision.shouldShow) {
+            setWhatsNewOpen(true);
+          }
+        } catch {
+          // ignore storage errors
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleCloseWhatsNew = useCallback(() => {
+    setWhatsNewOpen(false);
+    if (!appVersion) return;
+    try {
+      window.localStorage.setItem(LAST_SEEN_VERSION_KEY, appVersion);
+    } catch {
+      // ignore storage errors
+    }
+  }, [appVersion]);
 
   useEffect(() => {
     void invoke<UpdateInfo>("check_app_update")
@@ -4386,6 +4421,10 @@ function InnerApp() {
           dismissedCount={dismissedCount}
           onDismissedCountChange={(cnt) => setDismissedCount(cnt)}
           onClose={() => setSettingsOpen(false)}
+          onOpenWhatsNew={() => {
+            setSettingsOpen(false);
+            setWhatsNewOpen(true);
+          }}
           onSaveConfig={handleConnect}
           onRefreshProfile={handleRefreshProfile}
           onSyncLazerLibrary={handleSyncLazerLibrary}
@@ -4447,6 +4486,23 @@ function InnerApp() {
         <span style={{ color: "var(--text-muted)", fontSize: 11 }}>|</span>
         <button
           type="button"
+          onClick={() => setWhatsNewOpen(true)}
+          style={{
+            background: "transparent",
+            border: "none",
+            color: "var(--text-muted)",
+            fontSize: 11,
+            cursor: "pointer",
+            textDecoration: "underline",
+          }}
+        >
+          {appVersion
+            ? `v${appVersion} · ${lang === "en" ? "What's new" : "Co nowego"}`
+            : lang === "en" ? "What's new" : "Co nowego"}
+        </button>
+        <span style={{ color: "var(--text-muted)", fontSize: 11 }}>|</span>
+        <button
+          type="button"
           onClick={() => void openNotices()}
           style={{
             background: "transparent",
@@ -4460,6 +4516,13 @@ function InnerApp() {
           {lang === "en" ? "Open-source licenses (MIT)" : "Licencje open-source (MIT)"}
         </button>
       </div>
+
+      {whatsNewOpen && (
+        <WhatsNewModal
+          currentVersion={appVersion}
+          onClose={handleCloseWhatsNew}
+        />
+      )}
 
       {noticesOpen && (
         <div

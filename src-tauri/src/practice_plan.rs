@@ -2441,6 +2441,15 @@ fn pick_fs_budget_with_stamina(
     )
 }
 
+fn compute_push_target_dan(bdan: f64, sk_d: f64, fs_adapt: f64) -> f64 {
+    let step = (0.75 + fs_adapt * 0.30).clamp(0.45, 1.35);
+    // Keep the global outlier cap for balanced styles, but never clamp Push below
+    // a genuinely strong focused style's own Push floor (sk_d + 0.35).
+    let base_cap = bdan + 1.15;
+    let style_floor = sk_d + 0.35;
+    (bdan.max(sk_d) + step).min(base_cap.max(style_floor))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pick_fs_budget_core(
     blk: &str, role: &str, tacc: f64, rp: i32, req_sk: Option<&str>, want_ln: bool, tdan: f64, fb_sr: f64,
@@ -2508,7 +2517,14 @@ fn pick_fs_budget_core(
             let sk_c_opt = skill_dans.get(&sk).copied();
             let eff_tdan = if blk == "push" {
                 sk_c_opt
-                    .map(|sk_c| (sk_c + 0.65).min(tdan))
+                    .map(|sk_c| {
+                        let global_ref = if req_sk == Some(sk.as_str()) {
+                            tdan.max(sk_c + 0.35)
+                        } else {
+                            tdan
+                        };
+                        (sk_c + 0.65).min(global_ref)
+                    })
                     .unwrap_or(tdan)
             } else if blk == "weakness" {
                 sk_c_opt
@@ -2533,7 +2549,12 @@ fn pick_fs_budget_core(
                             0.85
                         };
                         if dv > sk_c + extra_cap { continue; }
-                        if dv > tdan + 0.55 { continue; }
+                        let global_ceil = if req_sk == Some(sk.as_str()) {
+                            tdan.max(sk_c + 0.35) + 0.55
+                        } else {
+                            tdan + 0.55
+                        };
+                        if dv > global_ceil { continue; }
                         // Keep fallback PUSH near the global Push target so weak styles never drop below Fokus dnia.
                         if req_sk.is_none() && dv < tdan - 0.55 { continue; }
                         // Keep PUSH strictly above TRENING upper bound (sk_c + 0.30).
@@ -2756,7 +2777,7 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
     let sk_sr = dp.priorities.iter().find(|p| p.skill == fsk).map(|p| p.comfort_sr).unwrap_or((dp.global_comfort_sr + fs_adapt * 0.42).max(1.2));
     let w_tacc = ((96.0 + fs_adapt * 0.8).clamp(95.2, 97.5) * 2.0).round() / 2.0;
     let p_tacc = ((94.0 + fs_adapt * 1.0).clamp(93.0, 96.5) * 2.0).round() / 2.0;
-    let p_dan = (bdan.max(sk_d) + (0.75 + fs_adapt * 0.30).clamp(0.45, 1.35)).min(bdan + 1.15);
+    let p_dan = compute_push_target_dan(bdan, sk_d, fs_adapt);
     let p_sr = dp.global_comfort_sr.max(sk_sr) + (0.50 + fs_adapt * 0.20).clamp(0.25, 0.90);
     let target_total = fs_target_secs(mode);
     let ((min_w, max_w), (min_p, max_p), (min_f, max_f)) = fs_block_limits(mode);
@@ -4143,5 +4164,41 @@ mod tests {
         assert!(reloaded.recent_fs_beatmapsets.contains_key(&3202), "played mapset must enter 14d cooldown");
         assert!(reloaded.recent_fs_beatmapsets.contains_key(&3203), "manual_done mapset must enter 14d cooldown");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_for_strong_js_above_global_rc_dan_keeps_non_empty_window() {
+        let rc_dan = 11.34;
+        let js_dan = 12.70;
+        let p_dan = compute_push_target_dan(rc_dan, js_dan, 0.02);
+        assert!(
+            p_dan >= js_dan + 0.35,
+            "p_dan ({p_dan:.2}) must stay at or above JS Push floor ({:.2})",
+            js_dan + 0.35
+        );
+
+        let meta = vec![
+            mk_meta(501, "Too Easy JS", "V", "ranked", 6.2, 180.0, 140, "js"),
+            mk_meta(502, "Valid Push JS", "V", "ranked", 6.4, 185.0, 140, "js"),
+            mk_meta(503, "Too Hard JS", "V", "ranked", 6.9, 195.0, 140, "js"),
+        ];
+        let mut styles = HashMap::new();
+        for id in [501, 502, 503] { styles.insert(id, "js".to_string()); }
+        let mut dans = HashMap::new();
+        dans.insert((501, 100), mk_dan_rec(501, 13.00, "js")); // < 13.05
+        dans.insert((502, 100), mk_dan_rec(502, 13.20, "js")); // inside [13.05, 13.55]
+        dans.insert((503, 100), mk_dan_rec(503, 13.70, "js")); // > 13.55
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("js".to_string(), js_dan);
+        let mut skill_srs = HashMap::new();
+        skill_srs.insert("js".to_string(), 6.09);
+
+        let picked = pick_fs_budget_with_skills(
+            "push", "push", 94.0, 100, Some("js"), false, p_dan, 6.59,
+            None, &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &meta, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
+            115, 290, None, None, &HashMap::new(), false, &skill_dans, &skill_srs,
+        ).expect("JS Push must pick a valid map above 12.70 Dan even when rc_dan is 11.34");
+        assert_eq!(picked.beatmap_id, 502);
     }
 }

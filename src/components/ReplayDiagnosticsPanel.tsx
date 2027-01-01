@@ -838,9 +838,9 @@ export const ReplayDiagnosticsPanel: React.FC<{
                     <div style={{ width: `${latePct}%`, background: "#fbbf24" }} />
                   </div>
                   <div className="rdiag-stack-legend">
-                    <span style={{ color: "#93c5fd" }}>{Math.round(earlyPct)}% wcz.</span>
-                    <span style={{ color: "#86efac" }}>{Math.round(exactPct)}% w punkt</span>
-                    <span style={{ color: "#fde68a" }}>{Math.round(latePct)}% póź.</span>
+                    <span style={{ color: "#93c5fd" }}>{Math.round(earlyPct)}% {en ? "early" : "wcz."}</span>
+                    <span style={{ color: "#86efac" }}>{Math.round(exactPct)}% {en ? "on-beat" : "w punkt"}</span>
+                    <span style={{ color: "#fde68a" }}>{Math.round(latePct)}% {en ? "late" : "póź."}</span>
                   </div>
                 </div>
               )}

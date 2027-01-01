@@ -37,6 +37,7 @@ interface SettingsModalProps {
   dismissedCount: number;
   onDismissedCountChange?: (count: number) => void;
   onClose: () => void;
+  onOpenWhatsNew?: () => void;
   onSaveConfig: (
     username: string,
     clientId: string,
@@ -56,6 +57,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   dismissedCount,
   onDismissedCountChange,
   onClose,
+  onOpenWhatsNew,
   onSaveConfig,
   onRefreshProfile,
   onSyncLazerLibrary,
@@ -475,8 +477,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             : (en ? "Save settings" : "Zapisz ustawienia")}
         </button>
         {appVersion && (
-          <div style={{ textAlign: "center", fontSize: 11, color: "var(--text-dim)", marginTop: 2 }}>
-            {en ? `Version v${appVersion}` : `Wersja v${appVersion}`}
+          <div style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 8, fontSize: 11, color: "var(--text-dim)", marginTop: 2 }}>
+            <span>{en ? `Version v${appVersion}` : `Wersja v${appVersion}`}</span>
+            {onOpenWhatsNew && (
+              <>
+                <span>·</span>
+                <button
+                  type="button"
+                  onClick={onOpenWhatsNew}
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    padding: 0,
+                    color: "var(--text-muted)",
+                    fontSize: 11,
+                    cursor: "pointer",
+                    textDecoration: "underline",
+                  }}
+                >
+                  {en ? "What's new" : "Co nowego"}
+                </button>
+              </>
+            )}
           </div>
         )}
       </form>
