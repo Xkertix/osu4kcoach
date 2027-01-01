@@ -27,6 +27,7 @@
 <div align="center">
 
 <img width="100%" alt="Taktix 4K MANIA — Warm-up & Profile" src="docs/screenshots/warmup-hero.jpg" />
+<br /><sub><b>Warm-up &amp; Profile</b> — Comfort SR/Dan overview, 8-style profile bars, Stage 1–3 progress gates &amp; live accuracy checks</sub>
 
 <br /><br />
 
@@ -34,17 +35,17 @@
   <tr>
     <td width="50%" align="center">
       <img width="100%" alt="Training — Daily full session" src="docs/screenshots/train-session.jpg" />
-      <br /><sub><b>Training</b> — Daily focus rotation, adaptive Dan &amp; Style Mix Bars</sub>
+      <br /><sub><b>Training</b> — Daily Focus → Push → Finisher, ±0.25 Dan cap &amp; Style Mix Bars</sub>
     </td>
     <td width="50%" align="center">
       <img width="100%" alt="Push & PP — PP Farm" src="docs/screenshots/pp-farm.jpg" />
-      <br /><sub><b>PP Farm</b> — Current Form / Top 100, ΔPP &amp; comfort windows</sub>
+      <br /><sub><b>PP Farm</b> — Personal Fit / Max PP, Current Form / Top 100 &amp; ΔPP</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <img width="100%" alt="Replay Diagnostics (.osr)" src="docs/screenshots/replay-diagnostics.jpg" />
-      <br /><sub><b>Replay Diagnostics</b> — Timing offset, K1–K4 accuracy, stamina &amp; LN</sub>
+      <br /><sub><b>Replay Diagnostics v3</b> — 6s windows, miss bursts, K1–K4 &amp; Replay Inspector</sub>
     </td>
     <td width="50%" align="center">
       <img width="100%" alt="Discover 4K maps" src="docs/screenshots/discover.jpg" />
@@ -55,8 +56,13 @@
 
 <br />
 
+<img width="100%" alt="Replay Inspector — 6s window timeline SVG" src="docs/screenshots/replay-inspector.jpg" />
+<br /><sub><b>Replay Inspector</b> — Interactive 6s window timeline (NPS by pattern, Acc%, equal-density stamina, push weight, miss bursts &amp; K1–K4)</sub>
+
+<br /><br />
+
 <img width="720" alt="Map Details Modal — sibling 4K diffs, 7x MSD & PP" src="docs/screenshots/map-details-modal.jpg" />
-<br /><sub><b>Map Details Modal</b> — 2-column sibling 4K diff switcher, 7× MSD breakdown, live rate switching &amp; PP</sub>
+<br /><sub><b>Map Details Modal</b> — 2-column sibling 4K diff switcher, 7× MSD breakdown, live rate switching, <code>(from 1.00×)</code> fallback &amp; PP</sub>
 
 </div>
 
@@ -67,13 +73,14 @@
 | Area | What it does |
 | --- | --- |
 | **Warm-up** | 3-stage ramp-up matched to your comfort SR (clean Stage 1 without LN) with live progress gates and per-skill badges (`JS`, `HS`, `STREAM`, `TECH`, `CJ`, `LN`). |
-| **Training** | Daily full session (`FOCUS` → `PUSH` → `FINISHER`) with focus rotation, 14-day beatmapset deduplication, adaptive per-skill Dan progression, and strict session timestamp tracking (`created_at`). |
-| **Map Details Modal** | Click anywhere on a map card to inspect cover art, 2-column sibling 4K difficulty switcher, `DAN EST.`, `OVERALL` + all 7 MSD values, `PP` (`95/97/98/99%`), live rate switching (`0.75×` / `1.00×` / `1.50×`), note density chart, and your local score history. |
+| **Training** | Daily full session (`FOCUS` → `PUSH` → `FINISHER`) with focus rotation, 14-day beatmapset deduplication, strict session timestamp tracking (`created_at`), unified **`±0.25 Dan`** adaptive form cap with **14-day exponential decay**, exact-rate MSD component weighting, dedicated LN baseline (`>=25%` LN), mashing/panic upward-bump brake, and improved style resolution (no false `CJ` tag when non-jack skills dominate). |
+| **Map Details Modal** | Click anywhere on a map card to inspect cover art, 2-column sibling 4K difficulty switcher, `DAN EST.`, `OVERALL` + all 7 MSD values, `PP` (`95/97/98/99%`), live rate switching (`0.75×` / `1.00×` / `1.50×`), honest **`(from 1.00×)`** fallback note when exact-rate MSD isn't cached yet, note density chart, and your local score history. |
 | **Style Mix Bars** | Multi-color 3px proportion bar with percentage breakdown (e.g. `JS 44% · Stam 38% · Tech 11%`) powered by real `msd_json` ratings with smart fallback when unavailable. |
-| **PP Farm & Records** | *Current Form* and *Top 100 Records* with *Chill / Normal / Tryhard*, balanced Rice/LN recommendations, `ΔPP` replacement estimates, and `Only new (unplayed)` filtering. |
+| **PP Farm & Records** | *Current Form* and *Top 100 Records* with **`Personal Fit`** (default — powered by difficulty-weighted v3 replay diagnostics plus density-spike and missing-MSD smoothness guards) alongside classic **`Max PP`**, `ΔPP` replacement estimates, resolved-style filtering, and `Only new (unplayed)` filtering. |
 | **Dans Browser** | Built-in `mania-tracker` / `dan-calc` & `MinaCalc` ratings with a consistent `45%` Rice/LN split and filterable difficulty tiers. |
-| **Replay Diagnostics (`.osr`)** | Background analysis of the last 30 days — early/late offset, stamina drop on longer charts, LN press vs release timing, and denoised `<90%` / pause filtering — fed directly into Training. |
-| **Discovery & Tools** | *Discover*, *Weekly New* (`7d` / `14d`), *Push* (`1.00×`), *Rate Adjust*, *Lucky Map*, *Similar Maps*, *Before → Now* compare, *Queue & Search* with audio previews and live `NEW → Downloaded → Cleared` badges. |
+| **Replay Diagnostics (`.osr`) v3** | 6-second real-time window slicing, per-window pattern classification (`Stream / JS / HS / CJ / Speedjack / Tech / LN`), multi-row miss-burst detection (`>=2` rows), equal-density stamina normalization (diffspike-proof), LN `early` vs `late` & short vs long hold analysis, full `K1–K4` metrics (`acc / miss / offset / std / unmatched`), difficulty & fatigue-day weighting (`push` / `easy` / `fatigue`), background auto-reanalysis, and the clickable **Replay Inspector** SVG timeline. |
+| **Progress / Before → Now** | Weekly trends and attempt comparisons with read-only exact `.osr` rate override when the API omits `speed_change` (without mutating `player_scores`). |
+| **Discovery & Tools** | *Discover*, *Weekly New* (`7d` / `14d`), *Push* (`1.00×`), *Rate Adjust*, *Lucky Map*, *Similar Maps*, *Queue & Search* with audio previews and live `NEW → Downloaded → Cleared` badges. |
 
 ---
 
@@ -107,7 +114,7 @@
 
 - **Local-first storage:** no third-party tracking; OAuth credentials and `taktix_4k_mania.db` remain local. See [`SECURITY.md`](SECURITY.md) for details.
 - **Play-friendly background usage:** automatically pauses CSS animations, heavy blurs, and polling when unfocused or hidden during `osu!lazer` gameplay.
-- **Anti-inflation filters:** excludes failed/incomplete plays, paused replays from diagnostics, excessive-miss passes from upward difficulty bumps, and non-representative mods (`NF`, `EZ`, `NR`, `HO`, `DA`, `AT`, `CN`, `RX`, `AP`, `WD`, `WU`).
+- **Anti-inflation & denoising filters:** excludes failed/incomplete plays, `<90%` / paused replays from diagnostics, excessive-miss passes and mashing/panic windows from upward difficulty bumps, clamps adaptive form within **`±0.25 Dan`** (14-day exponential decay), down-weights over-reach `push` / `fatigue` days and diffspikes (equal-density stamina check + multi-row miss bursts `>=2` rows), never mutates raw `player_scores` (read-only `.osr` rate overrides only), and ignores non-representative mods (`NF`, `EZ`, `NR`, `HO`, `DA`, `AT`, `CN`, `RX`, `AP`, `WD`, `WU`).
 
 ---
 
