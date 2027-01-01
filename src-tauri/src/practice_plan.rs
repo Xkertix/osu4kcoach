@@ -927,7 +927,25 @@ fn record_adaptive_from_fs(data_dir: &Path, db: &Database, plan: &FullSessionPla
         for r in all_d { dan_map.insert((r.beatmap_id, r.rate_pct), r); }
     }
     let replay_signals = load_replay_adaptation_signals(db, &bms_by_id, &dan_map, now.saturating_sub(30 * 86_400));
+    let manual_done_set: HashSet<i64> = plan.manual_done_ids.iter().copied().collect();
     let mut changed = false;
+    // Record 14d cooldown ONLY for maps that were actually played or manually completed.
+    for m in &plan.items {
+        if m.beatmapset_id <= 0 {
+            continue;
+        }
+        let played_hit = scores.iter().find(|s| {
+            s.beatmap_id == m.beatmap_id && s.passed && s.played_at >= min_ts
+        });
+        if manual_done_set.contains(&m.beatmap_id) || played_hit.is_some() {
+            let ts = played_hit.map(|s| s.played_at.max(now)).unwrap_or(now);
+            let prev = st.recent_fs_beatmapsets.get(&m.beatmapset_id).copied().unwrap_or(0);
+            if ts > prev {
+                st.recent_fs_beatmapsets.insert(m.beatmapset_id, ts);
+                changed = true;
+            }
+        }
+    }
     let mut focus_accs: Vec<f64> = Vec::new();
     let mut focus_weight_acc: HashMap<String, f64> = HashMap::new();
     let mut focus_target_acc: f64 = 96.0;
@@ -2211,13 +2229,37 @@ fn pick_weakness_with_related_ids(
     rows: &[(i64, i32, f64)], sd: usize, min_len: i64, max_len: i64,
     max_e: Option<f64>, ideal: Option<f64>, statuses: &HashMap<i64, String>,
     stamina_nudge: bool, skill_dans: &HashMap<String, f64>, skill_srs: &HashMap<String, f64>,
-    stamina_trap_ids: &HashSet<i64>,
+    stamina_trap_ids: &HashSet<i64>, recent_fs_ts: Option<&HashMap<i64, i64>>,
 ) -> Option<(FullSessionItem, bool)> {
-    // 1. Exact focus skill (respecting 14d history, then relaxing length, then relaxing 14d history)
-    if let Some(it) = pick_fs_budget_with_stamina("weakness", "focus", w_tacc, 100, Some(fsk), wln, wt, sk_sr, None, used_hist, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, min_len, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids)
-        .or_else(|| if min_len > 65 { pick_fs_budget_with_stamina("weakness", "focus", w_tacc, 100, Some(fsk), wln, wt, sk_sr, None, used_hist, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids) } else { None })
-        .or_else(|| pick_fs_budget_with_stamina("weakness", "focus", w_tacc, 100, Some(fsk), wln, (wt - 0.35).max(1.0), (sk_sr - 0.20).max(1.2), None, used_cur, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids))
-    {
+    let empty_ts: HashMap<i64, i64> = HashMap::new();
+    let ts_fallback = Some(recent_fs_ts.unwrap_or(&empty_ts));
+    let try_skill = |sk: &str, ln_flag: bool, t_d: f64, t_sr: f64, rsd: usize| -> Option<FullSessionItem> {
+        let pick_len = |used: &HashSet<i64>, ts_opt: Option<&HashMap<i64, i64>>, widen_steps: &[f64], m_len: i64| {
+            pick_fs_budget_core(
+                "weakness", "focus", w_tacc, 100, Some(sk), ln_flag, t_d, t_sr, None,
+                used, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd,
+                m_len, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs,
+                stamina_trap_ids, widen_steps, ts_opt,
+            )
+        };
+        // Priority: difficulty BEFORE 14-day cooldown.
+        // a) tight window (w=0.00, ±0.45 Dan, max_ln=28%) with full cooldown
+        pick_len(used_hist, None, &[0.00], min_len)
+            .or_else(|| if min_len > 65 { pick_len(used_hist, None, &[0.00], 65) } else { None })
+            // b) slightly widened window (w=0.30, ±0.75 Dan, max_ln=28%) with full cooldown
+            .or_else(|| pick_len(used_hist, None, &[0.30], min_len))
+            .or_else(|| if min_len > 65 { pick_len(used_hist, None, &[0.30], 65) } else { None })
+            // c) relax 14d cooldown (keep current session excluded, oldest used first) in tight/mild window
+            .or_else(|| pick_len(used_cur, ts_fallback, &[0.00], min_len))
+            .or_else(|| if min_len > 65 { pick_len(used_cur, ts_fallback, &[0.00], 65) } else { None })
+            .or_else(|| pick_len(used_cur, ts_fallback, &[0.30], min_len))
+            .or_else(|| if min_len > 65 { pick_len(used_cur, ts_fallback, &[0.30], 65) } else { None })
+            // d) only if truly empty in [target ± 0.75] (e.g. Speedjack), widen further
+            .or_else(|| pick_len(used_cur, ts_fallback, &[1.05, 1.75], 65))
+    };
+
+    // 1. Exact focus skill
+    if let Some(it) = try_skill(fsk, wln, wt, sk_sr, sd) {
         return Some((it, false));
     }
     // 2. Related-style fallback within the same TRENING Dan window (avoids dumping rare styles into Finisher)
@@ -2226,9 +2268,7 @@ fn pick_weakness_with_related_ids(
         let rel_d = skill_dans.get(rel).copied().unwrap_or(wt).min(wt + 0.10);
         let rel_sr = skill_srs.get(rel).copied().unwrap_or(sk_sr);
         let rsd = sd.wrapping_add(53 * (ri + 1));
-        if let Some(it) = pick_fs_budget_with_stamina("weakness", "focus", w_tacc, 100, Some(rel), rel_ln, rel_d, rel_sr, None, used_hist, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids)
-            .or_else(|| pick_fs_budget_with_stamina("weakness", "focus", w_tacc, 100, Some(rel), rel_ln, rel_d, rel_sr, None, used_cur, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids))
-        {
+        if let Some(it) = try_skill(rel, rel_ln, rel_d, rel_sr, rsd) {
             return Some((it, true));
         }
     }
@@ -2252,7 +2292,7 @@ fn pick_weakness_with_related(
     pick_weakness_with_related_ids(
         fsk, wln, w_tacc, wt, sk_sr, used_hist, used_cur, &empty_ids,
         dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, min_len, max_len,
-        max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, &empty_traps,
+        max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, &empty_traps, None,
     )
 }
 
@@ -2393,8 +2433,27 @@ fn pick_fs_budget_with_stamina(
     statuses: &HashMap<i64, String>, stamina_nudge: bool, skill_dans: &HashMap<String, f64>,
     skill_srs: &HashMap<String, f64>, stamina_trap_ids: &HashSet<i64>,
 ) -> Option<FullSessionItem> {
-    let mut pool: Vec<(f64, FullSessionItem)> = Vec::new();
-    for w in [0.0_f64, 0.50, 1.05, 1.75] {
+    pick_fs_budget_core(
+        blk, role, tacc, rp, req_sk, want_ln, tdan, fb_sr, excl, used, used_ids, dism, blocked,
+        meta, styles, sr100, dans, lazer, rows, seed, min_len, max_len, max_est_secs, ideal_est_secs,
+        statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids,
+        &[0.0_f64, 0.50, 1.05, 1.75], None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_fs_budget_core(
+    blk: &str, role: &str, tacc: f64, rp: i32, req_sk: Option<&str>, want_ln: bool, tdan: f64, fb_sr: f64,
+    excl: Option<i64>, used: &HashSet<i64>, used_ids: &HashSet<i64>, dism: &HashSet<i64>, blocked: &HashSet<i64>,
+    meta: &[CachedMapAnalysis], styles: &HashMap<i64, String>, sr100: &HashMap<i64, f64>,
+    dans: &HashMap<(i64, i32), DanEstimateRecord>, lazer: &HashSet<i64>, rows: &[(i64, i32, f64)], seed: usize,
+    min_len: i64, max_len: i64, max_est_secs: Option<f64>, ideal_est_secs: Option<f64>,
+    statuses: &HashMap<i64, String>, stamina_nudge: bool, skill_dans: &HashMap<String, f64>,
+    skill_srs: &HashMap<String, f64>, stamina_trap_ids: &HashSet<i64>,
+    widen_steps: &[f64], recent_set_ts: Option<&HashMap<i64, i64>>,
+) -> Option<FullSessionItem> {
+    let mut pool: Vec<(i64, f64, FullSessionItem)> = Vec::new();
+    for &w in widen_steps {
         for c in meta {
             if Some(c.beatmap_id) == excl || used_ids.contains(&c.beatmap_id) || c.title.trim().is_empty() { continue; }
             if c.beatmapset_id > 0 && used.contains(&c.beatmapset_id) { continue; }
@@ -2538,7 +2597,10 @@ fn pick_fs_budget_with_stamina(
                 0.0
             };
             let q = ((c.play_count.max(1) as f64).log10() * 2.2).min(14.0) + if ok { -28.0 } else { 14.0 } + if in_l { 6.0 } else { 0.0 } + if dv_o.is_some() { 8.0 } else { 0.0 } + stam_bonus + status_bonus - rated_pen - style_flow_pen;
-            pool.push((q - pen - len_pen, FullSessionItem {
+            let last_ts = recent_set_ts
+                .and_then(|m| if c.beatmapset_id > 0 { m.get(&c.beatmapset_id).copied() } else { None })
+                .unwrap_or(0);
+            pool.push((last_ts, q - pen - len_pen, FullSessionItem {
                 block: blk.to_string(), beatmap_id: c.beatmap_id, beatmapset_id: c.beatmapset_id,
                 role: role.to_string(), target_acc: tacc, target_rate_pct: rp, skill: sk, dan_label: dlbl,
                 status: eff_st.to_string(), rosu_sr: sr, bpm: c.bpm, ln_percent: c.ln_percent,
@@ -2553,9 +2615,19 @@ fn pick_fs_budget_with_stamina(
             }));
         }
         if !pool.is_empty() {
-            pool.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            let n = pool.len().min(if blk == "finisher" { 24 } else if ideal_est_secs.is_some() { 4 } else { 8 });
-            return Some(pool.into_iter().nth(seed % n).unwrap().1);
+            let max_pick = if blk == "finisher" { 24 } else if ideal_est_secs.is_some() { 4 } else { 8 };
+            if recent_set_ts.is_some() {
+                pool.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+                });
+                let oldest_ts = pool[0].0;
+                let oldest_n = pool.iter().take_while(|x| x.0 == oldest_ts).count().min(max_pick);
+                return Some(pool.into_iter().nth(seed % oldest_n).unwrap().2);
+            }
+            pool.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let n = pool.len().min(max_pick);
+            return Some(pool.into_iter().nth(seed % n).unwrap().2);
         }
     }
     None
@@ -2693,7 +2765,20 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
     let base_min_len: i64 = if mode == "short" { 65 } else { 95 };
     let push_min_len: i64 = if mode == "short" { 90 } else if mode == "long" { 135 } else { 115 };
     let mut used_cur: HashSet<i64> = HashSet::new();
+    // On "+ Nowa sesja", avoid repeating today's previous session immediately without poisoning the 14d cooldown.
+    if force {
+        if let Some(ref prev_fs) = prev_saved {
+            if prev_fs.created_date == today {
+                for it in &prev_fs.items {
+                    if it.beatmapset_id > 0 {
+                        used_cur.insert(it.beatmapset_id);
+                    }
+                }
+            }
+        }
+    }
     let mut used_hist: HashSet<i64> = adaptive.recent_fs_beatmapsets.keys().copied().collect();
+    used_hist.extend(used_cur.iter().copied());
     let mut used_ids: HashSet<i64> = HashSet::new();
     let mut items: Vec<FullSessionItem> = Vec::new();
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as usize).unwrap_or(now as usize);
@@ -2711,6 +2796,7 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
             &fsk, wln, w_tacc, wt, sk_sr, &used_hist, &used_cur, &used_ids, &dism, &blocked,
             &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, base_max_len,
             max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids,
+            Some(&adaptive.recent_fs_beatmapsets),
         );
         if let Some((it, is_rel)) = picked {
             if is_rel { related_w_cnt += 1; }
@@ -2769,6 +2855,7 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
                 &fsk, wln, w_tacc, wt, sk_sr, &used_hist, &used_cur, &used_ids, &dism, &blocked,
                 &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, base_max_len,
                 max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids,
+                Some(&adaptive.recent_fs_beatmapsets),
             )
         } else if cur_p < hard_max_p {
             pick_fs_budget_with_stamina("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(5), 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids)
@@ -2800,7 +2887,7 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
         adaptive.last_fs_skills.push(fsk.clone());
         if adaptive.last_fs_skills.len() > 4 { let d = adaptive.last_fs_skills.len() - 4; adaptive.last_fs_skills.drain(0..d); }
     }
-    for it in &items { if it.beatmapset_id > 0 { adaptive.recent_fs_beatmapsets.insert(it.beatmapset_id, now); } }
+    // Do not bulk-add unplayed generated maps to the 14d cooldown; played/completed maps are recorded in record_adaptive_from_fs.
     adaptive.fs_created_at = now; adaptive.fs_created_date = today.clone(); adaptive.last_updated_at = now;
     save_adaptive(data_dir, &adaptive);
     let adaptive_active = !adaptive.skill_dan_offset.is_empty() || !adaptive.auto_score_ts.is_empty();
@@ -3942,5 +4029,119 @@ mod tests {
         assert_eq!(cue.mashing_hard_plays_count, sig.mashing_hard_plays);
         assert_eq!(cue.mashing_soft_plays_count, sig.mashing_soft_plays);
         assert_eq!(cue.panic_windows_total, sig.panic_windows_total);
+    }
+
+    #[test]
+    fn focus_prefers_oldest_cooldown_in_tight_window_over_easy_map_and_blocks_ln34() {
+        let now = 1_800_000_000_i64;
+        let mut ln34 = mk_meta(104, "Stream LN34", "Hard", "ranked", 4.90, 175.0, 130, "stream");
+        ln34.ln_percent = 34.0;
+        let meta = vec![
+            mk_meta(101, "Old Cooldown 10d", "Exp", "ranked", 5.05, 175.0, 130, "stream"),
+            mk_meta(102, "Recent Cooldown 2d", "Exp", "ranked", 5.10, 175.0, 130, "stream"),
+            mk_meta(103, "Too Easy Free", "Norm", "ranked", 4.40, 150.0, 130, "stream"),
+            ln34,
+        ];
+        let mut styles = HashMap::new();
+        let mut dans = HashMap::new();
+        for (id, d) in [(101, 10.30), (102, 10.45), (103, 8.55), (104, 10.35)] {
+            styles.insert(id, "stream".to_string());
+            dans.insert((id, 100), mk_dan_rec(id, d, "10"));
+        }
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("stream".to_string(), 10.56);
+        let mut skill_srs = HashMap::new();
+        skill_srs.insert("stream".to_string(), 5.80);
+
+        let mut recent_ts = HashMap::new();
+        recent_ts.insert(2101_i64, now - 10 * 86_400); // mk_meta sets beatmapset_id = 2000 + id
+        recent_ts.insert(2102_i64, now - 2 * 86_400);
+        let used_hist: HashSet<i64> = recent_ts.keys().copied().collect();
+        let mut used_cur = HashSet::new();
+        let mut used_ids = HashSet::new();
+
+        // First pick must prefer oldest cooldown (101, 10d ago) over easy free map (103) and LN 34% (104).
+        let (first, is_rel1) = pick_weakness_with_related_ids(
+            "stream", false, 96.0, 10.99, 5.80,
+            &used_hist, &used_cur, &used_ids,
+            &HashSet::new(), &HashSet::new(),
+            &meta, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 3,
+            95, 290, None, None, &HashMap::new(), false,
+            &skill_dans, &skill_srs, &HashSet::new(), Some(&recent_ts),
+        ).expect("should pick oldest cooldown map in tight window");
+        assert!(!is_rel1);
+        assert_eq!(first.beatmap_id, 101);
+
+        // After excluding 101 in current session, second pick must take 102 (2d ago), still NOT 103 or 104.
+        used_cur.insert(first.beatmapset_id);
+        used_ids.insert(first.beatmap_id);
+        let (second, is_rel2) = pick_weakness_with_related_ids(
+            "stream", false, 96.0, 10.99, 5.80,
+            &used_hist, &used_cur, &used_ids,
+            &HashSet::new(), &HashSet::new(),
+            &meta, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
+            95, 290, None, None, &HashMap::new(), false,
+            &skill_dans, &skill_srs, &HashSet::new(), Some(&recent_ts),
+        ).expect("should pick second cooldown map in tight window");
+        assert!(!is_rel2);
+        assert_eq!(second.beatmap_id, 102);
+    }
+
+    #[test]
+    fn recent_fs_cooldown_records_only_played_or_manual_done_maps() {
+        let dir = std::env::temp_dir().join(format!("taktix_cd_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+
+        let st = AdaptiveState {
+            schema_version: ADAPT_SCHEMA_VERSION,
+            fs_created_at: now - 600,
+            fs_created_date: today.clone(),
+            last_updated_at: now - 600,
+            ..Default::default()
+        };
+        save_adaptive(&dir, &st);
+
+        // Only 202 has a passed score after fs_created_at.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO player_scores (
+                    score_id, beatmap_id, is_lazer, passed, mods_json, rate_pct,
+                    n320, n300, n200, n100, n50, n_miss, acc_305, acc_320,
+                    pp_official, played_at, is_top100
+                ) VALUES (99001, 202, 1, 1, '[]', 100, 500, 200, 5, 0, 0, 2, 96.2, 96.2, 200.0, ?1, 0)",
+                rusqlite::params![now - 100],
+            ).unwrap();
+        }
+
+        let mk_item = |id: i64| FullSessionItem {
+            block: "weakness".to_string(), beatmap_id: id, beatmapset_id: 3000 + id,
+            role: "focus".to_string(), target_acc: 96.0, target_rate_pct: 100,
+            skill: "stream".to_string(), dan_label: Some("RC 10+".to_string()),
+            status: "ranked".to_string(), rosu_sr: 5.0, bpm: 170.0, ln_percent: 2.0,
+            total_length: 120, in_lazer_library: false, played: false, manual_done: false,
+            meta: cache_to_meta(&mk_meta(id, "T", "V", "ranked", 5.0, 170.0, 120, "stream")),
+            display_style: Some("speed".to_string()),
+        };
+        let plan = FullSessionPlan {
+            created_date: today, created_at: now - 600, length_mode: "normal".to_string(),
+            focus_override: None, focus_skill: "stream".to_string(), focus_label: "Stream / Speed".to_string(),
+            rc_dan: 11.3, rc_dan_label: "RC Alpha++".to_string(), ln_dan: 11.2, ln_dan_label: "LN Yoake+".to_string(),
+            est_minutes: 30, items: vec![mk_item(201), mk_item(202), mk_item(203)],
+            manual_done_ids: vec![203], completed_count: 2, total_count: 3,
+            priorities: Vec::new(), rotated_reason: None, adaptive_active: true,
+            global_avg_acc: 96.0, replay_cue: None, focus_backfill_note: None,
+        };
+
+        record_adaptive_from_fs(&dir, &db, &plan);
+        let reloaded = load_adaptive(&dir);
+        assert!(!reloaded.recent_fs_beatmapsets.contains_key(&3201), "unplayed mapset must not enter 14d cooldown");
+        assert!(reloaded.recent_fs_beatmapsets.contains_key(&3202), "played mapset must enter 14d cooldown");
+        assert!(reloaded.recent_fs_beatmapsets.contains_key(&3203), "manual_done mapset must enter 14d cooldown");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
