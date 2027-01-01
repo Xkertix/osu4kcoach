@@ -104,7 +104,17 @@ pub struct PpFarmItem {
     pub peer_count: i64,
     #[serde(default)]
     pub dan_label: Option<String>,
+    #[serde(default = "default_one_f64")]
+    pub replay_fit_mult: f64,
+    #[serde(default = "default_one_f64")]
+    pub smoothness_mult: f64,
+    #[serde(default)]
+    pub personal_badge: Option<String>,
     pub meta: Option<BeatmapCacheMeta>,
+}
+
+fn default_one_f64() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1087,6 +1097,165 @@ pub fn compute_pp_farm_rank_score(
     delta_pp * risk_mult * s_rank_mult + potential_pp * 1e-4 * s_rank_mult
 }
 
+pub const REPLAY_FIT_MIN: f64 = 0.60;
+pub const REPLAY_FIT_MAX: f64 = 1.30;
+pub const PERSONAL_BADGE_THRESHOLD: f64 = 1.12;
+pub const SMOOTHNESS_SPIKE_RATIO_THRESHOLD: f64 = 2.20;
+pub const SMOOTHNESS_MISSING_EXACT_DAN_MULT: f64 = 0.85;
+
+pub fn compute_candidate_style_weights(
+    resolved_style: &str,
+    msd_json: Option<&str>,
+    ln_ratio: f64,
+) -> Vec<(String, f64)> {
+    let mix = crate::dan_engine::compute_style_mix(msd_json, None, ln_ratio, 4);
+    if !mix.is_empty() {
+        let mut weights: Vec<(String, f64)> = mix
+            .into_iter()
+            .map(|e| (crate::replay_diag::normalize_pattern_key(&e.key).to_string(), e.pct / 100.0))
+            .collect();
+        if ln_ratio >= 0.45 {
+            let ln_target = ln_ratio.clamp(0.50, 0.85);
+            let rem = (1.0 - ln_target).max(0.0);
+            let mut other_sum = 0.0;
+            for (k, w) in &weights {
+                if k != "ln" {
+                    other_sum += *w;
+                }
+            }
+            let mut blended = vec![("ln".to_string(), ln_target)];
+            if other_sum > 0.0 && rem > 0.0 {
+                for (k, w) in weights {
+                    if k != "ln" {
+                        blended.push((k, (w / other_sum) * rem));
+                    }
+                }
+            }
+            return blended;
+        }
+        let sum: f64 = weights.iter().map(|(_, w)| *w).sum();
+        if sum > 0.0 {
+            for (_, w) in &mut weights {
+                *w /= sum;
+            }
+            return weights;
+        }
+    }
+    let key = if ln_ratio >= 0.45 {
+        "ln"
+    } else {
+        crate::replay_diag::normalize_pattern_key(resolved_style)
+    };
+    vec![(key.to_string(), 1.0)]
+}
+
+/// Computes bounded personal replay-fit multiplier in `[0.60, 1.30]`.
+/// - Bonuses apply for strong/clean styles (low weighted `bursts_per_100_windows` + high comfort/acc).
+/// - Penalties (high bursts/100 and active `ln_release_issue` on `ln_ratio >= 0.25`) apply ONLY when
+///   `allow_style_penalty` is true (i.e. `style_filter == "all"`).
+pub fn compute_replay_fit_mult(
+    fit: &crate::replay_diag::ReplayPersonalFitProfile,
+    style_weights: &[(String, f64)],
+    ln_ratio: f64,
+    profiles: &[SkillProfileRecord],
+    global_acc_ref: f64,
+    allow_style_penalty: bool,
+) -> f64 {
+    if fit.analyzed_plays < 3 || style_weights.is_empty() {
+        return 1.0;
+    }
+    let mut weighted_delta = 0.0_f64;
+    let mut total_w = 0.0_f64;
+    for (skill_key, w) in style_weights {
+        if !w.is_finite() || *w <= 0.0 {
+            continue;
+        }
+        total_w += *w;
+        let rel_opt = fit.pattern_rel_ratio.get(skill_key).copied();
+        let win_cnt = fit.pattern_windows.get(skill_key).copied().unwrap_or(0);
+        let pat_acc = fit.pattern_avg_acc.get(skill_key).copied().unwrap_or(0.0);
+        let prof_acc = profiles
+            .iter()
+            .find(|p| crate::replay_diag::normalize_pattern_key(&p.skill_name) == skill_key.as_str())
+            .filter(|p| p.sample_count > 0 && p.median_acc_305 > 0.0)
+            .map(|p| p.median_acc_305)
+            .unwrap_or(global_acc_ref);
+
+        let conf = if win_cnt >= 6 {
+            1.0
+        } else if win_cnt > 0 {
+            (win_cnt as f64 / 6.0).clamp(0.25, 1.0)
+        } else {
+            0.35
+        };
+
+        let mut delta = 0.0_f64;
+        if let Some(rel) = rel_opt {
+            if rel <= 0.85 {
+                let clean = ((0.95 - rel) / 0.95).clamp(0.0, 1.0);
+                let acc_bonus = ((prof_acc - global_acc_ref) * 0.03).clamp(-0.01, 0.07);
+                let pat_acc_bonus = if fit.avg_windows_acc > 0.0 && pat_acc > 0.0 {
+                    ((pat_acc - fit.avg_windows_acc) * 0.03).clamp(0.0, 0.06)
+                } else {
+                    0.0
+                };
+                delta += (clean * 0.22 + acc_bonus + pat_acc_bonus) * conf;
+            } else if allow_style_penalty && rel > 1.05 {
+                delta -= ((rel - 1.05) * 0.16).clamp(0.0, 0.28) * conf;
+            }
+        } else if prof_acc > global_acc_ref + 0.3 {
+            delta += ((prof_acc - global_acc_ref) * 0.03).clamp(0.0, 0.06);
+        }
+        weighted_delta += delta * *w;
+    }
+
+    let base_mult = if total_w > 0.0 {
+        1.0 + (weighted_delta / total_w)
+    } else {
+        1.0
+    };
+
+    let ln_pen = if allow_style_penalty
+        && ln_ratio >= crate::replay_diag::LN_ISSUE_MIN_RATIO
+        && fit.ln_release_issue
+    {
+        let ratio_scale = ((ln_ratio - 0.20) / 0.60).clamp(0.35, 1.0);
+        let sev = (0.08 + 0.08 * fit.ln_release_severity.clamp(0.0, 1.0)) * ratio_scale;
+        (1.0 - sev).clamp(0.80, 1.0)
+    } else {
+        1.0
+    };
+
+    (base_mult.clamp(REPLAY_FIT_MIN, REPLAY_FIT_MAX) * ln_pen).clamp(REPLAY_FIT_MIN, REPLAY_FIT_MAX)
+}
+
+/// Computes smoothness & confidence multiplier for `PP Farm -> Pode mnie`:
+/// - Penalizes extreme density spikes (`max_nps / p50_nps > 2.2`, e.g. 2.58x -> ~0.78).
+/// - Slightly penalizes candidates missing exact `dan_estimates_cache` for the target `rate_pct` (`×0.85`).
+pub fn compute_comfort_smoothness_mult(
+    p50_nps: f64,
+    max_nps: f64,
+    has_exact_dan: bool,
+) -> f64 {
+    let spike_mult = if p50_nps.is_finite() && p50_nps > 0.5 && max_nps.is_finite() && max_nps > 0.0 {
+        let ratio = max_nps / p50_nps;
+        if ratio > SMOOTHNESS_SPIKE_RATIO_THRESHOLD {
+            let pen = ((ratio - SMOOTHNESS_SPIKE_RATIO_THRESHOLD) * 0.45 + 0.05).clamp(0.08, 0.30);
+            1.0 - pen
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+    let dan_conf_mult = if has_exact_dan {
+        1.0
+    } else {
+        SMOOTHNESS_MISSING_EXACT_DAN_MULT
+    };
+    (spike_mult * dan_conf_mult).clamp(0.55, 1.0)
+}
+
 fn resolve_style_comfort_bpm(
     dominant_style: &str,
     profiles: &[SkillProfileRecord],
@@ -1250,6 +1419,43 @@ pub fn recommend_pp_farm_with_mode(
     form_mode: Option<&str>,
     mood_sr_offset: Option<f64>,
 ) -> Result<PpFarmResult, String> {
+    recommend_pp_farm_with_rank_mode(
+        db,
+        only_new_unplayed,
+        include_stamina_traps,
+        style_filter,
+        max_ln_percent,
+        min_pp,
+        max_pp,
+        max_duration_sec,
+        osu_cache_dir,
+        limit,
+        form_mode,
+        mood_sr_offset,
+        Some("max_pp"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn recommend_pp_farm_with_rank_mode(
+    db: &Database,
+    only_new_unplayed: bool,
+    include_stamina_traps: bool,
+    style_filter: Option<&str>,
+    max_ln_percent: Option<f64>,
+    min_pp: Option<f64>,
+    max_pp: Option<f64>,
+    max_duration_sec: Option<i32>,
+    osu_cache_dir: Option<&std::path::Path>,
+    limit: usize,
+    form_mode: Option<&str>,
+    mood_sr_offset: Option<f64>,
+    rank_mode: Option<&str>,
+) -> Result<PpFarmResult, String> {
+    let is_personal_rank = !matches!(
+        rank_mode.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("max_pp") | Some("raw") | Some("legacy")
+    );
     let total_4k = db.count_beatmaps().unwrap_or(0);
     let scores = db
         .list_player_scores()
@@ -1463,6 +1669,21 @@ pub fn recommend_pp_farm_with_mode(
             dan_cache_map.insert((r.beatmap_id, r.rate_pct), r);
         }
     }
+    let replay_fit_profile = if is_personal_rank {
+        let ln_by_bm: HashMap<i64, f64> = all_beatmaps_by_id
+            .iter()
+            .map(|(&id, b)| (id, b.ln_ratio))
+            .collect();
+        crate::replay_diag::load_personal_fit_profile(
+            db,
+            &dan_cache_map,
+            &ln_by_bm,
+            chrono::Utc::now().timestamp(),
+            30,
+        )
+    } else {
+        crate::replay_diag::ReplayPersonalFitProfile::default()
+    };
     let real_dan = compute_real_dan_profile(
         db,
         &scores,
@@ -1605,13 +1826,35 @@ pub fn recommend_pp_farm_with_mode(
             continue;
         }
         if let Some(ref st) = style_req {
+            let filter_dan = dan_cache_map
+                .get(&(bm.beatmap_id, m.rate_pct))
+                .or_else(|| {
+                    if m.rate_pct != 100 {
+                        dan_cache_map.get(&(bm.beatmap_id, 100))
+                    } else {
+                        None
+                    }
+                });
+            let resolved_for_filter = if filter_dan
+                .map(|d| d.family == "ln" || (bm.ln_ratio >= 0.45 && d.ln_raw_dan.is_some()))
+                .unwrap_or(bm.ln_ratio >= 0.45)
+            {
+                "ln".to_string()
+            } else {
+                crate::dan_engine::resolve_display_style(
+                    &bm.dominant_style,
+                    bm.ln_ratio,
+                    filter_dan,
+                    false,
+                )
+            };
             let ok = if st == "stream" {
                 matches!(
-                    bm.dominant_style.to_ascii_lowercase().as_str(),
+                    resolved_for_filter.to_ascii_lowercase().as_str(),
                     "stream" | "speed" | "stamina"
                 )
             } else {
-                bm.dominant_style.eq_ignore_ascii_case(st)
+                resolved_for_filter.eq_ignore_ascii_case(st)
             };
             if !ok {
                 continue;
@@ -2048,13 +2291,47 @@ pub fn recommend_pp_farm_with_mode(
         } else {
             1.0
         };
-        let rank_score =
+        let base_rank_score =
             compute_pp_farm_rank_score(delta_pp, potential_pp, expected_acc, risk_mult)
                 * rate_pref
                 * ev_mult
                 * peer_mult
                 * stamina_trap_mult
                 + peer_flat;
+        let has_exact_dan = dan_cache_map.contains_key(&(bm.beatmap_id, m.rate_pct));
+        let (replay_fit_mult, smoothness_mult, rank_score, personal_badge) = if is_personal_rank {
+            let msd_ref = dan_cache_map
+                .get(&(bm.beatmap_id, m.rate_pct))
+                .or_else(|| {
+                    if m.rate_pct != 100 {
+                        dan_cache_map.get(&(bm.beatmap_id, 100))
+                    } else {
+                        None
+                    }
+                })
+                .map(|d| d.msd_json.as_str());
+            let style_weights =
+                compute_candidate_style_weights(&cand_display_style, msd_ref, bm.ln_ratio);
+            let allow_style_penalty = style_req.is_none();
+            let rfit = compute_replay_fit_mult(
+                &replay_fit_profile,
+                &style_weights,
+                bm.ln_ratio,
+                &profiles,
+                top100_acc_305,
+                allow_style_penalty,
+            );
+            let eff_p50 = bm.p50_nps * rate_mult;
+            let smooth = compute_comfort_smoothness_mult(eff_p50, eff_max_nps, has_exact_dan);
+            let badge = if rfit >= PERSONAL_BADGE_THRESHOLD {
+                Some("Pod Twój skill".to_string())
+            } else {
+                None
+            };
+            (rfit, smooth, base_rank_score * rfit * smooth, badge)
+        } else {
+            (1.0, 1.0, base_rank_score, None)
+        };
         let is_new_unplayed = !bm.in_lazer_library && !played_bmids.contains(&bm.beatmap_id);
 
         items.push(PpFarmItem {
@@ -2077,6 +2354,9 @@ pub fn recommend_pp_farm_with_mode(
             is_new_unplayed,
             peer_count,
             dan_label: Some(cand_dan_label),
+            replay_fit_mult,
+            smoothness_mult,
+            personal_badge,
             meta: row.meta,
         });
     }
@@ -2094,7 +2374,9 @@ pub fn recommend_pp_farm_with_mode(
         }
     }
     let max_out = limit.max(1);
-    if style_req.is_none() && items.len() > 1 {
+    // In `personal` (`Pode mnie`) mode, keep strict `rank_score` order so the forced RC/LN
+    // diversity interleaver never pushes penalized LN/DT maps above cleaner RC picks.
+    if !is_personal_rank && style_req.is_none() && items.len() > 1 {
         let allow_fam_balance = max_ln_percent.unwrap_or(100.0) >= 45.0;
         let is_ln_item = |it: &PpFarmItem| -> bool {
             it.ln_ratio >= 0.45 || it.dominant_style.eq_ignore_ascii_case("ln")
@@ -4758,6 +5040,274 @@ mod tests {
         let ids: Vec<i64> = capped.iter().map(|x| x.beatmap.beatmap_id).collect();
         assert!(ids.contains(&6101));
         assert!(!ids.contains(&6102), "length_max=260 must NOT be overridden to 600 when max_duration_sec is None");
+    }
+
+    #[test]
+    fn pp_farm_personal_mode_ranks_clean_js_above_bursty_ln_tech_and_spiky_dt() {
+        let db = Database::open_in_memory().unwrap();
+        let now_ts = chrono::Utc::now().timestamp();
+
+        // Seed Top100 anchor scores so player comfort ~5.5*, top1_pp ~300
+        let mut seed_scores = Vec::new();
+        for i in 0..8 {
+            let bmid = 7000 + i;
+            let mut bm = make_bm(bmid, "ranked", if i < 4 { "js" } else { "tech" }, false, false);
+            bm.in_lazer_library = true;
+            bm.p50_nps = 14.0;
+            bm.max_nps = 19.0;
+            db.upsert_beatmap(&bm).unwrap();
+            db.upsert_beatmap_rate_metrics(&make_rate_metrics(bmid, 100, 5.5, 290.0)).unwrap();
+            seed_scores.push(make_score(70000 + i, bmid, 97.2, Some(285.0 - i as f64), true));
+        }
+        db.replace_top100_scores(&seed_scores).unwrap();
+        // Skill profiles: JS strongest & cleanest
+        db.replace_skill_profiles(&[
+            ("js", 98.1),
+            ("tech", 96.4),
+            ("ln", 95.8),
+        ]
+        .into_iter()
+        .map(|(sk, acc)| SkillProfileRecord {
+            skill_name: sk.to_string(),
+            comfort_level: 5.5,
+            comfort_bpm: 185.0,
+            median_acc_305: acc,
+            misses_per_1k: 3.0,
+            sample_count: 8,
+            is_estimated: false,
+            updated_at: now_ts,
+        })
+        .collect::<Vec<_>>())
+        .unwrap();
+
+        // Candidate 1: clean JS 1.00x with exact MSD and no density spike (1.35x)
+        let mut bm_js = make_bm(7101, "ranked", "js", false, false);
+        bm_js.p50_nps = 14.0;
+        bm_js.max_nps = 18.9;
+        db.upsert_beatmap(&bm_js).unwrap();
+        db.upsert_beatmap_rate_metrics(&make_rate_metrics(7101, 100, 5.5, 300.0)).unwrap();
+        db.upsert_dan_estimate(&crate::db::DanEstimateRecord {
+            beatmap_id: 7101,
+            rate_pct: 100,
+            family: "rice".to_string(),
+            display_name: "Alpha".to_string(),
+            raw_dan: 10.8,
+            confidence: 0.72,
+            rice_raw_dan: Some(10.8),
+            rice_display_name: Some("Alpha".to_string()),
+            ln_raw_dan: None,
+            ln_display_name: None,
+            is_hybrid: false,
+            primary_tile: "js".to_string(),
+            tiles_json: r#"["js"]"#.to_string(),
+            msd_json: r#"[["Jumpstream",25.5],["Stream",21.0],["Technical",19.5],["Chordjack",18.0]]"#.to_string(),
+            ln_ratio: 0.0,
+        })
+        .unwrap();
+
+        // Candidate 2: Tech 1.00x slightly higher raw PP (304), exact MSD, normal spike
+        let mut bm_tech = make_bm(7102, "ranked", "tech", false, false);
+        bm_tech.p50_nps = 14.0;
+        bm_tech.max_nps = 19.0;
+        db.upsert_beatmap(&bm_tech).unwrap();
+        db.upsert_beatmap_rate_metrics(&make_rate_metrics(7102, 100, 5.5, 304.0)).unwrap();
+        db.upsert_dan_estimate(&crate::db::DanEstimateRecord {
+            beatmap_id: 7102,
+            rate_pct: 100,
+            family: "rice".to_string(),
+            display_name: "Alpha".to_string(),
+            raw_dan: 10.8,
+            confidence: 0.72,
+            rice_raw_dan: Some(10.8),
+            rice_display_name: Some("Alpha".to_string()),
+            ln_raw_dan: None,
+            ln_display_name: None,
+            is_hybrid: false,
+            primary_tile: "tech".to_string(),
+            tiles_json: r#"["tech"]"#.to_string(),
+            msd_json: r#"[["Technical",25.8],["Stream",20.0],["Jumpstream",18.0],["Chordjack",17.0]]"#.to_string(),
+            ln_ratio: 0.0,
+        })
+        .unwrap();
+
+        // Candidate 3: LN 1.00x slightly higher raw PP (305), ln_ratio = 0.65, exact MSD
+        let mut bm_ln = make_bm(7103, "ranked", "ln", false, false);
+        bm_ln.ln_ratio = 0.65;
+        bm_ln.p50_nps = 14.0;
+        bm_ln.max_nps = 18.5;
+        db.upsert_beatmap(&bm_ln).unwrap();
+        db.upsert_beatmap_rate_metrics(&make_rate_metrics(7103, 100, 5.5, 305.0)).unwrap();
+        db.upsert_dan_estimate(&crate::db::DanEstimateRecord {
+            beatmap_id: 7103,
+            rate_pct: 100,
+            family: "ln".to_string(),
+            display_name: "9".to_string(),
+            raw_dan: 9.0,
+            confidence: 0.65,
+            rice_raw_dan: None,
+            rice_display_name: None,
+            ln_raw_dan: Some(9.0),
+            ln_display_name: Some("9".to_string()),
+            is_hybrid: false,
+            primary_tile: "lntechnical".to_string(),
+            tiles_json: r#"["lntechnical"]"#.to_string(),
+            msd_json: r#"[["LN",27.0],["Technical",21.0],["Jumpstream",17.0]]"#.to_string(),
+            ln_ratio: 0.65,
+        })
+        .unwrap();
+
+        // Candidate 4: DT 1.50x without exact MSD and extreme density spike (2.6x)
+        let mut bm_dt = make_bm(7104, "ranked", "js", false, false);
+        bm_dt.p50_nps = 10.0;
+        bm_dt.max_nps = 26.0;
+        bm_dt.bpm_mode = 130.0;
+        db.upsert_beatmap(&bm_dt).unwrap();
+        db.upsert_beatmap_rate_metrics(&make_rate_metrics(7104, 150, 5.5, 308.0)).unwrap();
+
+        // Candidate 5: mislabeled "cj" in beatmaps whose dan_estimates_cache resolves to "js"
+        let mut bm_mis = make_bm(7105, "ranked", "cj", false, false);
+        bm_mis.p50_nps = 14.0;
+        bm_mis.max_nps = 18.0;
+        db.upsert_beatmap(&bm_mis).unwrap();
+        db.upsert_beatmap_rate_metrics(&make_rate_metrics(7105, 100, 5.5, 299.0)).unwrap();
+        db.upsert_dan_estimate(&crate::db::DanEstimateRecord {
+            beatmap_id: 7105,
+            rate_pct: 100,
+            family: "rice".to_string(),
+            display_name: "Alpha".to_string(),
+            raw_dan: 10.8,
+            confidence: 0.72,
+            rice_raw_dan: Some(10.8),
+            rice_display_name: Some("Alpha".to_string()),
+            ln_raw_dan: None,
+            ln_display_name: None,
+            is_hybrid: false,
+            primary_tile: "jack".to_string(),
+            tiles_json: r#"["jack"]"#.to_string(),
+            msd_json: r#"[["Jumpstream",25.5],["Stream",24.0],["Technical",23.5],["Chordjack",20.0],["JackSpeed",19.0]]"#.to_string(),
+            ln_ratio: 0.0,
+        })
+        .unwrap();
+
+        // Inject 30d replay diagnostics: JS very clean (0 bursts / 12 windows, 98.2%),
+        // Tech & LN bursty (4 bursts / 10 windows each, 94.5%), plus LN release issue.
+        {
+            let conn = db.conn.lock().unwrap();
+            let mk_segs = |pat: &str, acc: f64, n: usize| -> String {
+                let v: Vec<serde_json::Value> = (0..n)
+                    .map(|i| serde_json::json!({
+                        "seg_idx": i, "start_sec": i as f64 * 6.0, "end_sec": (i + 1) as f64 * 6.0,
+                        "real_sec": 6.0, "notes": 80, "nps": 13.3, "ln_ratio": if pat == "ln" { 0.65 } else { 0.0 },
+                        "has_pause_or_break": false, "acc": acc, "miss_count": 0, "bad_count": 0,
+                        "judged_count": 80, "unmatched_taps": 0, "dominant_patterns": [pat], "pattern_weights": {}
+                    }))
+                    .collect();
+                serde_json::to_string(&v).unwrap()
+            };
+            let mk_bursts = |pat: &str, count: usize| -> String {
+                let v: Vec<serde_json::Value> = (0..count)
+                    .map(|i| serde_json::json!({
+                        "start_sec": i as f64 * 10.0, "end_sec": i as f64 * 10.0 + 1.0,
+                        "miss_count": 3, "bad_count": 1, "unmatched_taps": 0, "near_pause": false,
+                        "dominant_patterns": [pat], "col_misses": [1, 1, 1, 0]
+                    }))
+                    .collect();
+                serde_json::to_string(&v).unwrap()
+            };
+            for (idx, pat, acc, b_cnt, ln_r, ln_sep, hb, tb) in [
+                (1, "js", 98.2, 0, 0.0, 0, 0, 0),
+                (2, "js", 98.0, 0, 0.0, 0, 0, 0),
+                (3, "tech", 94.5, 4, 0.0, 0, 0, 0),
+                (4, "ln", 94.8, 4, 0.65, 1, 2, 16),
+                (5, "ln", 94.6, 4, 0.65, 1, 2, 18),
+            ] {
+                conn.execute(
+                    "INSERT INTO replay_diagnostics (
+                        sha256, beatmap_md5, beatmap_id, rate_pct, played_at, acc_hdr,
+                        ln_has_separate, hold_count, ln_head_bad, ln_head_miss, ln_tail_bad, ln_tail_miss,
+                        ln_ratio, segments_json, miss_bursts_json, analyzed_at, analyzer_version
+                     ) VALUES (?1, ?2, ?3, 100, ?4, ?5, ?6, 200, ?7, 0, ?8, 0, ?9, ?10, ?11, ?4, 3)",
+                    rusqlite::params![
+                        format!("sha_{idx}"),
+                        format!("md5_{idx}"),
+                        7101,
+                        now_ts - idx as i64 * 3600,
+                        acc,
+                        ln_sep,
+                        hb,
+                        tb,
+                        ln_r,
+                        mk_segs(pat, acc, 6),
+                        mk_bursts(pat, b_cnt),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        // Verify direct smoothness multiplier for spiky DT without exact MSD
+        let smooth_clean = compute_comfort_smoothness_mult(14.0, 18.9, true);
+        let smooth_spiky_dt = compute_comfort_smoothness_mult(15.0, 39.0, false); // 2.6x + no exact MSD
+        assert!((smooth_clean - 1.0).abs() < 1e-6);
+        assert!(smooth_spiky_dt < 0.70, "expected ~0.65 for 2.6x spike without exact MSD, got {smooth_spiky_dt}");
+
+        // 1. Personal mode (style_filter = None): clean JS (7101) MUST beat Tech (7102), LN (7103), and spiky DT (7104)
+        let personal = recommend_pp_farm_with_rank_mode(
+            &db, false, false, None, None, None, None, None, None, 20, Some("records"), Some(0.0), Some("personal"),
+        )
+        .unwrap();
+        let p_ids: Vec<i64> = personal.items.iter().map(|x| x.beatmap_id).collect();
+        let pos_js = p_ids.iter().position(|&id| id == 7101).expect("clean JS must be present");
+        let pos_tech = p_ids.iter().position(|&id| id == 7102).expect("Tech must be present");
+        let pos_ln = p_ids.iter().position(|&id| id == 7103).expect("LN must be present");
+        assert!(pos_js < pos_tech, "personal: clean JS ({pos_js}) should beat bursty Tech ({pos_tech})");
+        assert!(pos_js < pos_ln, "personal: clean JS ({pos_js}) should beat bursty LN ({pos_ln})");
+        if let Some(pos_dt) = p_ids.iter().position(|&id| id == 7104) {
+            assert!(pos_js < pos_dt, "personal: clean JS ({pos_js}) should beat spiky DT ({pos_dt})");
+        }
+        let js_item = personal.items.iter().find(|x| x.beatmap_id == 7101).unwrap();
+        assert!(js_item.replay_fit_mult >= 1.12, "clean JS should earn strong fit mult, got {}", js_item.replay_fit_mult);
+        assert!(js_item.personal_badge.is_some(), "clean JS should carry personal badge");
+        let ln_item_all = personal.items.iter().find(|x| x.beatmap_id == 7103).unwrap();
+        assert!(ln_item_all.replay_fit_mult < 1.0, "LN should be penalized when style_filter is all");
+
+        // 2. Explicit style_filter = "ln": LN map MUST NOT receive style or LN release penalty
+        let ln_only = recommend_pp_farm_with_rank_mode(
+            &db, false, false, Some("ln"), None, None, None, None, None, 20, Some("records"), Some(0.0), Some("personal"),
+        )
+        .unwrap();
+        let ln_item_filtered = ln_only.items.iter().find(|x| x.beatmap_id == 7103).expect("LN map must appear under LN filter");
+        assert!(ln_item_filtered.replay_fit_mult >= 1.0, "explicit LN filter must disable penalties, got {}", ln_item_filtered.replay_fit_mult);
+
+        // 3. Explicit style_filter uses resolve_display_style: mislabeled CJ (7105) appears under "js", not "cj"
+        let js_only = recommend_pp_farm_with_rank_mode(
+            &db, false, false, Some("js"), None, None, None, None, None, 20, Some("records"), Some(0.0), Some("personal"),
+        )
+        .unwrap();
+        assert!(js_only.items.iter().any(|x| x.beatmap_id == 7105), "resolved JS map must match style_filter=js");
+        let cj_only = recommend_pp_farm_with_rank_mode(
+            &db, false, false, Some("cj"), None, None, None, None, None, 20, Some("records"), Some(0.0), Some("personal"),
+        )
+        .unwrap();
+        assert!(!cj_only.items.iter().any(|x| x.beatmap_id == 7105), "resolved JS map must NOT match style_filter=cj");
+
+        // 4. Max PP mode: matches legacy rank_score (neutral multipliers, no badge, higher PP beats JS)
+        let max_pp = recommend_pp_farm_with_rank_mode(
+            &db, false, false, None, None, None, None, None, None, 20, Some("records"), Some(0.0), Some("max_pp"),
+        )
+        .unwrap();
+        let legacy = recommend_pp_farm_with_mode(
+            &db, false, false, None, None, None, None, None, None, 20, Some("records"), Some(0.0),
+        )
+        .unwrap();
+        let max_ids: Vec<i64> = max_pp.items.iter().map(|x| x.beatmap_id).collect();
+        let leg_ids: Vec<i64> = legacy.items.iter().map(|x| x.beatmap_id).collect();
+        assert_eq!(max_ids, leg_ids, "max_pp order must match legacy recommend_pp_farm_with_mode");
+        for it in &max_pp.items {
+            assert!((it.replay_fit_mult - 1.0).abs() < 1e-6);
+            assert!((it.smoothness_mult - 1.0).abs() < 1e-6);
+            assert!(it.personal_badge.is_none());
+        }
     }
 }
 

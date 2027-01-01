@@ -23,6 +23,16 @@ interface ReplayAnalyzerCue {
   stamina_nudge_active: boolean;
   ln_release_nudge_active: boolean;
   mashing_nudge_active: boolean;
+  stamina_norm_eligible?: number;
+  stamina_norm_drop_pct?: number;
+  top_choke_patterns?: string[];
+  ln_tail_early_bad?: number;
+  ln_tail_late_bad?: number;
+  mashing_hard_plays_count?: number;
+  mashing_soft_plays?: number;
+  mashing_soft_plays_count?: number;
+  panic_windows_total?: number;
+  stamina_uses_normalized?: boolean;
 }
 interface FullSessionPlan { created_date: string; length_mode: string; focus_override: string | null; focus_skill: string; focus_label: string; rc_dan: number; rc_dan_label: string; ln_dan: number; ln_dan_label: string; est_minutes: number; items: FullSessionItem[]; manual_done_ids: number[]; completed_count: number; total_count: number; priorities?: SkillDiagnosis[]; rotated_reason?: string | null; adaptive_active?: boolean; global_avg_acc?: number; replay_cue?: ReplayAnalyzerCue | null; focus_backfill_note?: string | null; }
 interface RateAccEntry { rate: number; acc: number; }
@@ -70,7 +80,14 @@ export const PracticePlanTab: React.FC<{
   onToggleQueueById: (id: number, seed?: { beatmap_id: number; beatmapset_id: number; status: string; sr: number; bpm: number; drain_sec: number; ln_ratio: number; style: string; rate_pct?: number; in_lazer_library?: boolean; peer_count?: number; direct: { title: string; artist: string; version: string; creator: string; genre_name: string; language_name: string; tags: string; favourite_count: number; play_count: number; chordjack_score: number; speedjack_score: number; density_profile: number[]; }; }) => void; onNotify: (m: string, t?: "info" | "success" | "error") => void;
 }> = ({ lang, openingMapIds, queueIds, rateAccByBeatmap = {}, liveSyncVersion = 0, onOpenBeatmap, onOpenSimilar, onOpenDetails, onToggleQueueById, onNotify }) => {
   const [focus, setFocus] = useState<string>("auto");
-  const [lengthMode, setLengthMode] = useState<"short" | "normal" | "long">("normal");
+  const [lengthMode, setLengthMode] = useState<"short" | "normal" | "long">(() => {
+    try {
+      const v = window.localStorage.getItem("taktix_fs_length_mode");
+      return v === "short" || v === "long" ? v : "normal";
+    } catch {
+      return "normal";
+    }
+  });
   const [fullSession, setFullSession] = useState<FullSessionPlan | null>(null);
   const [loadingSession, setLoadingSession] = useState<boolean>(true);
   const [sessionGen, setSessionGen] = useState<number>(0);
@@ -116,7 +133,7 @@ export const PracticePlanTab: React.FC<{
   }, [liveSyncVersion]);
   useEffect(() => {
     if (liveSyncVersion <= 0) return;
-    void invoke<FullSessionPlan>("get_full_session_plan", { lengthMode, focusSkill: focus === "auto" ? null : focus, forceNew: false }).then(setFullSession).catch(() => {});
+    void invoke<FullSessionPlan>("get_full_session_plan", { lengthMode: null, focusSkill: null, forceNew: false }).then(setFullSession).catch(() => {});
   }, [liveSyncVersion, lengthMode, focus]);
 
   const roleBadge = (role: string) =>
@@ -151,7 +168,7 @@ export const PracticePlanTab: React.FC<{
             : <span className="badge" style={{ fontSize: 11, color: "#fde68a", borderColor: "rgba(251,191,36,0.4)" }}><AlertTriangle size={11} style={{ display: "inline", marginRight: 4, verticalAlign: "-1px" }} />{lang === "en" ? `Warm-up ${warmupCnt}/3 skipped` : `Rozgrzewka ${warmupCnt}/3 pomini\u0119ta`}</span>)}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <div className="pill-group">{([["short", "~20m"], ["normal", "~40m"], ["long", "~60m"]] as const).map(([id, lbl]) => (<button key={id} type="button" className={`pill-btn ${lengthMode === id ? "active" : ""}`} onClick={() => setLengthMode(id)}>{lbl}</button>))}</div>
+          <div className="pill-group">{([["short", "~20m"], ["normal", "~40m"], ["long", "~60m"]] as const).map(([id, lbl]) => (<button key={id} type="button" className={`pill-btn ${lengthMode === id ? "active" : ""}`} onClick={() => { try { window.localStorage.setItem("taktix_fs_length_mode", id); } catch {} setLengthMode(id); }}>{lbl}</button>))}</div>
           <select value={focus} onChange={(e) => setFocus(e.target.value)} style={{ padding: "6px 10px", borderRadius: 8, background: "#231e33", color: "#fff", border: "1px solid rgba(255,255,255,0.14)", fontSize: 12.5 }}>
             <option value="auto">{lang === "en" ? "Auto (rotate weak skills)" : "Auto (rotacja s\u0142abszych)"}</option>
             <option value="stream">Stream / Speed</option><option value="js">Jumpstream (JS)</option><option value="hs">Handstream (HS)</option><option value="cj">Chordjack (CJ)</option><option value="speedjack">Speedjack</option><option value="tech">Tech</option><option value="ln">{lang === "en" ? "LN (Holds)" : "LN (Holdy)"}</option>
@@ -204,14 +221,25 @@ export const PracticePlanTab: React.FC<{
             const en = lang === "en";
             const tips: string[] = [];
             if (rc.stamina_nudge_active) {
-              tips.push(en
-                ? `Stamina ${rc.stamina_delta_acc.toFixed(2)}% in 2nd half -> Push/Finisher favor longer maps (\u2265140s)`
-                : `Stamina ${rc.stamina_delta_acc.toFixed(2)}% w 2. po\u0142. \u2192 Push/Finisher promuj\u0105 d\u0142u\u017csze mapy (\u2265140s)`);
+              if (rc.stamina_uses_normalized && (rc.stamina_norm_eligible ?? 0) >= 5) {
+                tips.push(en
+                  ? `Stamina drop on ${(rc.stamina_norm_drop_pct ?? 0).toFixed(0)}% density-matched maps (${rc.stamina_delta_acc.toFixed(1)}% acc) -> Push/Finisher favor longer maps (\u2265140s)`
+                  : `Spadek staminy w ${(rc.stamina_norm_drop_pct ?? 0).toFixed(0)}% r\u00f3wnych map (${rc.stamina_delta_acc.toFixed(1)}% acc) \u2192 Push/Finisher promuj\u0105 d\u0142u\u017csze mapy (\u2265140s)`);
+              } else {
+                tips.push(en
+                  ? `Stamina ${rc.stamina_delta_acc.toFixed(2)}% in 2nd half -> Push/Finisher favor longer maps (\u2265140s)`
+                  : `Stamina ${rc.stamina_delta_acc.toFixed(2)}% w 2. po\u0142. \u2192 Push/Finisher promuj\u0105 d\u0142u\u017csze mapy (\u2265140s)`);
+              }
             }
             if (rc.ln_release_nudge_active) {
+              const eb = rc.ln_tail_early_bad ?? 0;
+              const lb = rc.ln_tail_late_bad ?? 0;
+              const lnDetail = eb + lb > 0
+                ? (en ? ` (LN \u226525%: early ${eb} / late ${lb} bad)` : ` (LN \u226525%: early ${eb} / late ${lb} bad)`)
+                : (en ? ` (${rc.ln_tail_avg_ms.toFixed(1)} ms)` : ` (${rc.ln_tail_avg_ms.toFixed(1)} ms)`);
               tips.push(en
-                ? `LN release ${rc.ln_tail_avg_ms.toFixed(1)} ms early -> hold tails a touch longer`
-                : `LN release ${rc.ln_tail_avg_ms.toFixed(1)} ms za wcze\u015bnie \u2192 przytrzymuj ko\u0144c\u00f3wki chwil\u0119 d\u0142u\u017cej`);
+                ? `LN release errors${lnDetail} -> tighten tail control`
+                : `B\u0142\u0119dy LN release${lnDetail} \u2192 kontroluj puszczanie ko\u0144c\u00f3wek`);
             } else if (rc.ln_sample_plays >= 10 && rc.ln_head_avg_ms <= -4.0 && rc.ln_tail_avg_ms <= -4.0) {
               tips.push(en
                 ? `LN: rushing whole holds slightly (press ${rc.ln_head_avg_ms.toFixed(1)} / rel ${rc.ln_tail_avg_ms.toFixed(1)} ms)`
@@ -221,16 +249,33 @@ export const PracticePlanTab: React.FC<{
                 ? `LN: hitting whole holds slightly late (press +${rc.ln_head_avg_ms.toFixed(1)} / rel +${rc.ln_tail_avg_ms.toFixed(1)} ms)`
                 : `LN: lekko sp\u00f3\u017aniasz ca\u0142e d\u0142ugie nuty (wci\u015b. +${rc.ln_head_avg_ms.toFixed(1)} / puszcz. +${rc.ln_tail_avg_ms.toFixed(1)} ms)`);
             }
+            if (rc.top_choke_patterns && rc.top_choke_patterns.length > 0) {
+              tips.push(en
+                ? `Chokes: ${rc.top_choke_patterns.join(", ")}`
+                : `Choke'i: ${rc.top_choke_patterns.join(", ")}`);
+            }
             if (rc.weakest_col || rc.most_miss_col) {
               const parts: string[] = [];
               if (rc.weakest_col) parts.push(`K${rc.weakest_col} (${rc.weakest_col_acc.toFixed(1)}% acc)`);
               if (rc.most_miss_col && rc.most_miss_col !== rc.weakest_col) parts.push(`K${rc.most_miss_col} (${rc.most_miss_count} m)`);
               tips.push(en ? `Finger focus: ${parts.join(", ")}` : `Pilnuj palc\u00f3w: ${parts.join(", ")}`);
             }
-            if (rc.mashing_nudge_active) {
+            if (rc.mashing_nudge_active || (rc.mashing_hard_plays_count ?? 0) > 0 || (rc.panic_windows_total ?? 0) > 0) {
+              const hardCnt = rc.mashing_hard_plays_count ?? 0;
+              const panicCnt = rc.panic_windows_total ?? 0;
+              const overallClean = rc.avg_unmatched_pct < 0.5;
+              const detailParts: string[] = [];
+              if (hardCnt > 0) detailParts.push(en ? `${hardCnt} plays \u22650.85%` : `${hardCnt} gier \u22650.85%`);
+              if (panicCnt > 0) detailParts.push(en ? `${panicCnt} panic win.` : `${panicCnt} okien paniki`);
+              const detailStr = detailParts.length > 0 ? ` (${detailParts.join(" / ")})` : "";
               tips.push(en
-                ? `Mashing ${rc.avg_unmatched_pct.toFixed(2)}% -> prioritize acc over pushing rate`
-                : `Mashing ${rc.avg_unmatched_pct.toFixed(2)}% \u2192 skup si\u0119 na celno\u015bci przed rate'em`);
+                ? `Mashing ${rc.avg_unmatched_pct.toFixed(2)}%${overallClean ? " avg clean" : ""}${detailStr} -> prioritize acc over pushing rate`
+                : `Mashing ${rc.avg_unmatched_pct.toFixed(2)}%${overallClean ? " (\u015br. czysto)" : ""}${detailStr} \u2192 skup si\u0119 na celno\u015bci przed rate'em`);
+            } else if ((rc.mashing_soft_plays_count ?? rc.mashing_soft_plays ?? 0) > 0) {
+              const softCnt = rc.mashing_soft_plays_count ?? rc.mashing_soft_plays ?? 0;
+              tips.push(en
+                ? `Tapping ${rc.avg_unmatched_pct.toFixed(2)}% (clean avg, ${softCnt} plays 0.5\u20130.85%)`
+                : `Tapping ${rc.avg_unmatched_pct.toFixed(2)}% (czysto og\u00f3lnie, ${softCnt} gier 0.5\u20130.85%)`);
             }
             if (Math.abs(rc.avg_offset_ms) >= 4.0) {
               const sign = rc.avg_offset_ms > 0 ? "+" : "";

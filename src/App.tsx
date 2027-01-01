@@ -391,6 +391,7 @@ function InnerApp() {
   const [loadingDans, setLoadingDans] = useState<boolean>(false);
   const [pushSubTab, setPushSubTab] = useState<PushSubTab>("pp_farm");
   const [formMode, setFormMode] = useState<"recent" | "top100">("recent");
+  const [ppRankMode, setPpRankMode] = useState<"personal" | "max_pp">("personal");
   const [showPpAdvanced, setShowPpAdvanced] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [filters, setFilters] = useState<FilterParams>(DEFAULT_FILTERS);
@@ -698,7 +699,8 @@ function InnerApp() {
       maxPpArg: number | null = parseOptionalPp(ppMaxInput),
       maxDurArg: number = ppMaxDurationSec,
       limitArg: number = pushMapsLimit,
-      formArg: "recent" | "top100" = formMode
+      formArg: "recent" | "top100" = formMode,
+      rankArg: "personal" | "max_pp" = ppRankMode
     ) => {
       const reqId = ++ppReqSeqRef.current;
       setLoadingPush(true);
@@ -714,6 +716,7 @@ function InnerApp() {
           maxDurationSec: maxDurArg,
           limit: limitArg,
           formMode: formArg,
+          rankMode: rankArg,
           mood: "normal",
         });
         if (reqId !== ppReqSeqRef.current) return;
@@ -737,6 +740,7 @@ function InnerApp() {
             maxDurationSec: maxDurArg,
             limit: limitArg,
             formMode: formArg,
+            rankMode: rankArg,
             mood: "normal",
           });
           if (reqId !== ppReqSeqRef.current) return;
@@ -762,6 +766,7 @@ function InnerApp() {
       ppMaxDurationSec,
       pushMapsLimit,
       formMode,
+      ppRankMode,
       hasApiKeys,
       runShardScan,
       t,
@@ -1148,7 +1153,7 @@ function InnerApp() {
   useEffect(() => {
     if (!configured) return;
     void invoke<{ rc_dan: number; rc_dan_label: string; ln_dan: number; ln_dan_label: string }>("get_full_session_plan", {
-      lengthMode: "normal",
+      lengthMode: null,
       focusSkill: null,
       forceNew: false,
     })
@@ -1811,11 +1816,13 @@ function InnerApp() {
     }
   };
 
-  // Sort PP Farm so maps with real PP gain (+ΔPP > 0) always appear before +0.0 ΔPP
+  // In "personal" mode preserve backend order strictly (fit + smoothness multipliers).
+  // In "max_pp" mode keep legacy grouping (+ΔPP >= 0.05 before 0.0 ΔPP sorted by potential_pp).
   // Must stay above any conditional returns to preserve React hook call order.
   const sortedPpFarmItems: PpFarmItem[] = useMemo(() => {
     const items = ppFarmResult?.items ?? [];
     if (items.length <= 1) return items;
+    if (ppRankMode === "personal") return items;
     const positive: PpFarmItem[] = [];
     const zeroOrNegative: PpFarmItem[] = [];
     for (const item of items) {
@@ -1827,7 +1834,7 @@ function InnerApp() {
     }
     zeroOrNegative.sort((a, b) => b.potential_pp - a.potential_pp);
     return [...positive, ...zeroOrNegative];
-  }, [ppFarmResult?.items]);
+  }, [ppFarmResult?.items, ppRankMode]);
 
   // Must stay above any conditional returns to preserve React hook call order.
   const displayedDiscoverItems = useMemo(() => {
@@ -2960,32 +2967,56 @@ function InnerApp() {
 
             <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               {pushSubTab === "pp_farm" && (
-                <div className="pill-group" title={lang === "en" ? "Match recent plays or peak Top 100" : "Dopasuj do ostatnich zagrań albo do rekordów Top 100"}>
-                  <button
-                    type="button"
-                    className={`pill-btn ${formMode === "recent" ? "active" : ""}`}
-                    onClick={() => {
-                      setFormMode("recent");
-                      const nextDur = ppMaxDurationSec === 300 ? 195 : ppMaxDurationSec;
-                      if (nextDur !== ppMaxDurationSec) setPpMaxDurationSec(nextDur);
-                      void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur, pushMapsLimit, "recent");
-                    }}
-                  >
-                    {lang === "en" ? "Current form" : "Aktualna forma"}
-                  </button>
-                  <button
-                    type="button"
-                    className={`pill-btn ${formMode === "top100" ? "active" : ""}`}
-                    onClick={() => {
-                      setFormMode("top100");
-                      const nextDur = ppMaxDurationSec === 195 ? 300 : ppMaxDurationSec;
-                      if (nextDur !== ppMaxDurationSec) setPpMaxDurationSec(nextDur);
-                      void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur, pushMapsLimit, "top100");
-                    }}
-                  >
-                    {lang === "en" ? "Top 100" : "Rekordy"}
-                  </button>
-                </div>
+                <>
+                  <div className="pill-group" title={lang === "en" ? "Sort by your cleanest replay strengths or raw Max PP" : "Sortuj pod Twoje najczystsze skille z powtórek albo po Max PP"}>
+                    <button
+                      type="button"
+                      className={`pill-btn ${ppRankMode === "personal" ? "active" : ""}`}
+                      onClick={() => {
+                        setPpRankMode("personal");
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, ppMaxDurationSec, pushMapsLimit, formMode, "personal");
+                      }}
+                    >
+                      {lang === "en" ? "For me" : "Pode mnie"}
+                    </button>
+                    <button
+                      type="button"
+                      className={`pill-btn ${ppRankMode === "max_pp" ? "active" : ""}`}
+                      onClick={() => {
+                        setPpRankMode("max_pp");
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, ppMaxDurationSec, pushMapsLimit, formMode, "max_pp");
+                      }}
+                    >
+                      Max PP
+                    </button>
+                  </div>
+                  <div className="pill-group" title={lang === "en" ? "Match recent plays or peak Top 100" : "Dopasuj do ostatnich zagrań albo do rekordów Top 100"}>
+                    <button
+                      type="button"
+                      className={`pill-btn ${formMode === "recent" ? "active" : ""}`}
+                      onClick={() => {
+                        setFormMode("recent");
+                        const nextDur = ppMaxDurationSec === 300 ? 195 : ppMaxDurationSec;
+                        if (nextDur !== ppMaxDurationSec) setPpMaxDurationSec(nextDur);
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur, pushMapsLimit, "recent", ppRankMode);
+                      }}
+                    >
+                      {lang === "en" ? "Current form" : "Aktualna forma"}
+                    </button>
+                    <button
+                      type="button"
+                      className={`pill-btn ${formMode === "top100" ? "active" : ""}`}
+                      onClick={() => {
+                        setFormMode("top100");
+                        const nextDur = ppMaxDurationSec === 195 ? 300 : ppMaxDurationSec;
+                        if (nextDur !== ppMaxDurationSec) setPpMaxDurationSec(nextDur);
+                        void loadPpFarm(ppOnlyNew, includeStaminaTraps, ppStyleFilter, maxLnPercent, false, parsedMinPp, parsedMaxPp, nextDur, pushMapsLimit, "top100", ppRankMode);
+                      }}
+                    >
+                      {lang === "en" ? "Top 100" : "Rekordy"}
+                    </button>
+                  </div>
+                </>
               )}
 
               <label className="checkbox-row" style={{ paddingTop: 0 }}>
@@ -3387,6 +3418,15 @@ function InnerApp() {
                             const dl = (item as PpFarmItem & { dan_label?: string | null }).dan_label;
                             return dl ? <span className="badge" title={lang === "en" ? "Dan estimate from mania-tracker dan-calc" : "Poziom Dan policzony prawdziwym silnikiem mania-tracker"}>{dl}</span> : null;
                           })()}
+                          {ppRankMode === "personal" && (item.replay_fit_mult ?? 1) >= 1.12 && (
+                            <span
+                              className="badge"
+                              style={{ background: "rgba(52, 211, 153, 0.14)", color: "#6ee7b7", borderColor: "rgba(52, 211, 153, 0.35)" }}
+                              title={lang === "en" ? `Cleanest fit from your 30d replays (×${(item.replay_fit_mult ?? 1).toFixed(2)})` : `Najczystsze dopasowanie z Twoich powtórek 30d (×${(item.replay_fit_mult ?? 1).toFixed(2)})`}
+                            >
+                              {lang === "en" ? "Your strength" : "Pod Twój skill"}
+                            </span>
+                          )}
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                           <button

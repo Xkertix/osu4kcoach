@@ -572,7 +572,13 @@ impl Database {
                 ln_tail_bad INTEGER NOT NULL DEFAULT 0,
                 ln_tail_miss INTEGER NOT NULL DEFAULT 0,
                 analyzed_at INTEGER NOT NULL,
-                pause_count INTEGER NOT NULL DEFAULT 0
+                pause_count INTEGER NOT NULL DEFAULT 0,
+                analyzer_version INTEGER NOT NULL DEFAULT 1,
+                segments_json TEXT,
+                miss_bursts_json TEXT,
+                col_stats_json TEXT,
+                ln_detail_json TEXT,
+                stamina_norm_delta_acc REAL
              );
              CREATE INDEX IF NOT EXISTS idx_replay_diag_played ON replay_diagnostics(played_at DESC);
 
@@ -673,7 +679,15 @@ impl Database {
         ensure_columns(
             &conn,
             "replay_diagnostics",
-            &[("pause_count", "INTEGER NOT NULL DEFAULT 0")],
+            &[
+                ("pause_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("analyzer_version", "INTEGER NOT NULL DEFAULT 1"),
+                ("segments_json", "TEXT"),
+                ("miss_bursts_json", "TEXT"),
+                ("col_stats_json", "TEXT"),
+                ("ln_detail_json", "TEXT"),
+                ("stamina_norm_delta_acc", "REAL"),
+            ],
         )?;
         ensure_columns(
             &conn,

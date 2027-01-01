@@ -598,6 +598,11 @@ export const MapDetailsModal: React.FC<MapDetailsModalProps> = ({
                 <div className="map-details-section">
                   <div className="map-details-section-label">
                     {lang === "en" ? "STYLE BREAKDOWN" : "ROZKŁAD STYLÓW"}
+                    {!activeDan && activeMix.length >= 2 && selectedRate !== 100 && data.dan_estimates.some((d) => d.rate_pct === 100) && (
+                      <span style={{ marginLeft: 6, fontWeight: 400, opacity: 0.72, textTransform: "none" }}>
+                        {lang === "en" ? "(from 1.00×)" : "(z 1.00×)"}
+                      </span>
+                    )}
                   </div>
                   {activeMix.length >= 2 && (
                     <StyleMixBar

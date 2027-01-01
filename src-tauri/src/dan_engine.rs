@@ -141,6 +141,13 @@ impl MsdScores {
         self.stream.max(self.js).max(self.hs).max(self.tech)
     }
 
+    fn count_non_jack_above(&self, threshold: f64) -> usize {
+        [self.stream, self.js, self.hs, self.tech]
+            .into_iter()
+            .filter(|&v| v > threshold)
+            .count()
+    }
+
     fn is_clear_hs(&self) -> bool {
         self.hs >= 12.0
             && self.hs > self.sj + 2.0
@@ -394,10 +401,12 @@ pub fn resolve_display_style(
     if tile == "jack" {
         if let Some(m) = msd {
             let best_nj = m.best_non_jack();
-            if raw_bm == "hs" && m.hs >= m.cj.max(m.sj) {
+            let best_jack = m.cj.max(m.sj);
+            let jack_outclassed = m.count_non_jack_above(best_jack + 1.0) >= 2 && best_jack < best_nj - 2.5;
+            if raw_bm == "hs" && m.hs >= best_jack {
                 return "hs".to_string();
-            } else if m.cj.max(m.sj) < best_nj - 4.5 {
-                if !raw_bm.is_empty() && raw_bm != "jack" && raw_bm != "speedjack" {
+            } else if best_jack < best_nj - 4.5 || jack_outclassed {
+                if !matches!(raw_bm.as_str(), "" | "jack" | "speedjack" | "cj" | "stamina" | "speed") {
                     return raw_bm;
                 }
                 return m.top_non_jack().to_string();
@@ -478,10 +487,15 @@ pub fn resolve_practice_style_override(
     let tile = d.primary_tile.trim().to_ascii_lowercase();
     if tile == "jack" {
         let best_nj = m.best_non_jack();
-        if raw_bm == "hs" && m.hs >= m.cj.max(m.sj) {
+        let best_jack = m.cj.max(m.sj);
+        let jack_outclassed = m.count_non_jack_above(best_jack + 1.0) >= 2 && best_jack < best_nj - 2.5;
+        if raw_bm == "hs" && m.hs >= best_jack {
             return Some("hs");
-        } else if m.cj.max(m.sj) < best_nj - 4.5 {
-            return None;
+        } else if best_jack < best_nj - 4.5 || jack_outclassed {
+            if !matches!(raw_bm.as_str(), "" | "jack" | "speedjack" | "cj" | "stamina" | "speed") {
+                return None;
+            }
+            return Some(m.top_non_jack());
         } else if m.sj > m.cj + 0.3 {
             return Some("speedjack");
         } else {
@@ -642,5 +656,32 @@ mod tests {
         assert_eq!(fb[0].key, "stream");
         let fb_sum: f64 = fb.iter().map(|e| e.pct).sum();
         assert!((fb_sum - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn resolves_edamame_not_cj_when_jack_is_outclassed_by_mix() {
+        let edamame_14 = mk_dan(
+            "jack",
+            "rice",
+            r#"[["Stream",16.58],["Jumpstream",22.52],["Handstream",22.19],["Stamina",22.73],["JackSpeed",12.42],["Chordjack",19.46],["Technical",23.52],["Overall",23.88],["LN",0.0]]"#,
+        );
+        let disp = resolve_display_style("js", 0.001, Some(&edamame_14), false);
+        assert_eq!(disp, "js", "edamame 1.4x must not be labeled CJ");
+        assert_eq!(resolve_practice_style_override("js", 0.1, Some(&edamame_14)), None);
+        // When raw_bm is missing or "cj", should pick top non-jack ("tech")
+        let disp_no_bm = resolve_display_style("cj", 0.001, Some(&edamame_14), false);
+        assert_eq!(disp_no_bm, "tech");
+
+        let doraemon = mk_dan(
+            "jack",
+            "rice",
+            r#"[["Stream",10.7],["Jumpstream",14.8],["Handstream",10.5],["JackSpeed",10.7],["Chordjack",11.1],["Technical",15.2]]"#,
+        );
+        assert_eq!(resolve_display_style("cj", 0.0, Some(&doraemon), false), "tech");
+
+        // Consistency with Style Mix top-3
+        let mix = compute_style_mix(Some(&edamame_14.msd_json), None, 0.001, 3);
+        let mix_keys: Vec<&str> = mix.iter().map(|e| e.key.as_str()).collect();
+        assert!(mix_keys.contains(&disp.as_str()), "badge '{disp}' should appear in style mix {mix_keys:?}");
     }
 }

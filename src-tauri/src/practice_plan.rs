@@ -11,11 +11,28 @@ use std::path::Path;
 
 const TRAINABLE_SKILLS: [&str; 7] = ["stream", "js", "hs", "cj", "speedjack", "tech", "ln"];
 const CURRENT_PLAN_VERSION: u32 = 7;
+const ADAPT_MAX_ABS: f64 = 0.25;
+const ADAPT_HALF_LIFE_DAYS: f64 = 14.0;
+const ADAPT_SCHEMA_VERSION: u32 = 2;
+const MSD_WEIGHT_MIN_SHARE: f64 = 0.15;
+const LN_COMPONENT_MIN_RATIO: f64 = 0.25;
+const STAMINA_DROP_MIN_DRAIN_SEC: f64 = 90.0;
+use crate::replay_diag::{
+    classify_mashing_level, compute_difficulty_weight, compute_family_base_comfort_dan,
+    compute_fatigue_days, compute_normalized_burst_score_weighted, exact_dan_for_family,
+    is_panic_segment, replay_family_key, replay_utc_day,
+    LN_ISSUE_MIN_RATIO, MASH_UNMATCHED_PCT_THRESHOLD,
+};
+const LN_TIMING_MED_SPLIT_MS: f64 = 12.0;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AdaptiveState {
     #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
     skill_dan_offset: HashMap<String, f64>,
+    #[serde(default)]
+    skill_dan_updated_at: HashMap<String, i64>,
     #[serde(default)]
     applied_map_steps: HashMap<String, f64>,
     #[serde(default)]
@@ -32,21 +49,655 @@ struct AdaptiveState {
     last_updated_at: i64,
 }
 
+fn clamp_adapt(v: f64) -> f64 {
+    if !v.is_finite() { 0.0 } else { v.clamp(-ADAPT_MAX_ABS, ADAPT_MAX_ABS) }
+}
+
+fn decayed_skill_offset(st: &AdaptiveState, skill: &str, now_ts: i64) -> f64 {
+    let raw = match st.skill_dan_offset.get(skill).copied() {
+        Some(v) if v.is_finite() => v,
+        _ => return 0.0,
+    };
+    let clamped = clamp_adapt(raw);
+    let updated_at = st.skill_dan_updated_at.get(skill).copied().unwrap_or(st.last_updated_at);
+    if updated_at <= 0 || now_ts <= updated_at {
+        return clamped;
+    }
+    let age_days = (now_ts - updated_at) as f64 / 86_400.0;
+    let out = clamped * 0.5_f64.powf(age_days / ADAPT_HALF_LIFE_DAYS);
+    if out.abs() < 1e-4 { 0.0 } else { clamp_adapt(out) }
+}
+
+fn apply_skill_delta(st: &mut AdaptiveState, skill: &str, delta: f64, event_ts: i64) {
+    if !delta.is_finite() || delta.abs() < 1e-9 {
+        return;
+    }
+    let prev_ts = st.skill_dan_updated_at.get(skill).copied().unwrap_or(0);
+    let ref_ts = if event_ts > 0 { event_ts } else { prev_ts };
+    let cur = decayed_skill_offset(st, skill, ref_ts);
+    let next = clamp_adapt(cur + delta);
+    st.skill_dan_offset.insert(skill.to_string(), next);
+    let new_ts = prev_ts.max(event_ts);
+    if new_ts > 0 {
+        st.skill_dan_updated_at.insert(skill.to_string(), new_ts);
+    }
+}
+
 fn adaptive_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("adaptive_training.json")
 }
 
+fn load_adaptive_migrated(data_dir: &Path, now_ts: i64) -> (AdaptiveState, bool) {
+    let path = adaptive_path(data_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        let fresh = AdaptiveState {
+            schema_version: ADAPT_SCHEMA_VERSION,
+            ..Default::default()
+        };
+        return (fresh, false);
+    };
+    let Ok(mut st) = serde_json::from_str::<AdaptiveState>(&raw) else {
+        let fresh = AdaptiveState {
+            schema_version: ADAPT_SCHEMA_VERSION,
+            ..Default::default()
+        };
+        return (fresh, false);
+    };
+    if st.schema_version < ADAPT_SCHEMA_VERSION {
+        let bak_path = data_dir.join("adaptive_training.v1.bak");
+        if !bak_path.exists() {
+            let _ = fs::copy(&path, &bak_path);
+        }
+        // Preserve rotation, cooldowns and applied_map_steps; reset inflated v1 offsets
+        // and auto_score_ts so sync_adaptive_from_all_scores recomputes clean v2 values.
+        st.skill_dan_offset.clear();
+        st.skill_dan_updated_at.clear();
+        st.auto_score_ts.clear();
+        st.schema_version = ADAPT_SCHEMA_VERSION;
+        st.last_updated_at = now_ts;
+        save_adaptive(data_dir, &st);
+        (st, true)
+    } else {
+        for v in st.skill_dan_offset.values_mut() {
+            *v = clamp_adapt(*v);
+        }
+        (st, false)
+    }
+}
+
+#[cfg(test)]
 fn load_adaptive(data_dir: &Path) -> AdaptiveState {
-    fs::read_to_string(adaptive_path(data_dir))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_adaptive_migrated(data_dir, chrono::Utc::now().timestamp()).0
 }
 
 fn save_adaptive(data_dir: &Path, st: &AdaptiveState) {
-    if let Ok(j) = serde_json::to_string(st) {
+    let mut to_save = st.clone();
+    to_save.schema_version = ADAPT_SCHEMA_VERSION;
+    for v in to_save.skill_dan_offset.values_mut() {
+        *v = clamp_adapt(*v);
+    }
+    if let Ok(j) = serde_json::to_string(&to_save) {
         let _ = fs::write(adaptive_path(data_dir), j);
     }
+}
+
+fn map_msd_key_to_trainable(k: &str) -> Option<&'static str> {
+    match k {
+        "Stream" => Some("stream"),
+        "Jumpstream" => Some("js"),
+        "Handstream" => Some("hs"),
+        "Chordjack" => Some("cj"),
+        "JackSpeed" => Some("speedjack"),
+        "Technical" => Some("tech"),
+        "LN" => Some("ln"),
+        _ => None,
+    }
+}
+
+/// Computes normalized weights summing to 1.0 across the 7 TRAINABLE_SKILLS from msd_json.
+/// Drops components with <15% share and excludes `ln` whenever `ln_ratio < 0.25`.
+fn compute_msd_component_weights(msd_json: &str, ln_ratio: f64) -> Vec<(String, f64)> {
+    let mut raw: Vec<(String, f64)> = Vec::new();
+    for (k, v) in crate::dan_engine::parse_msd_entries(msd_json) {
+        if !v.is_finite() || v <= 0.0 {
+            continue;
+        }
+        let Some(sk) = map_msd_key_to_trainable(&k) else {
+            continue;
+        };
+        if sk == "ln" && (!ln_ratio.is_finite() || ln_ratio < LN_COMPONENT_MIN_RATIO) {
+            continue;
+        }
+        if let Some(ex) = raw.iter_mut().find(|(ek, _)| ek == sk) {
+            if v > ex.1 {
+                ex.1 = v;
+            }
+        } else {
+            raw.push((sk.to_string(), v));
+        }
+    }
+    let total: f64 = raw.iter().map(|(_, v)| *v).sum();
+    if !total.is_finite() || total <= 0.0 {
+        return Vec::new();
+    }
+    let mut kept: Vec<(String, f64)> = raw
+        .iter()
+        .filter(|(_, v)| (*v / total) >= MSD_WEIGHT_MIN_SHARE)
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        // Edge case: e.g. all 7 components almost identical (~14.3% each) -> keep max tied entries.
+        let max_v = raw.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
+        kept = raw
+            .into_iter()
+            .filter(|(_, v)| (v - max_v).abs() <= 1e-6)
+            .collect();
+    }
+    let kept_sum: f64 = kept.iter().map(|(_, v)| *v).sum();
+    if !kept_sum.is_finite() || kept_sum <= 0.0 {
+        return Vec::new();
+    }
+    kept.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    kept.into_iter().map(|(k, v)| (k, v / kept_sum)).collect()
+}
+
+fn map_stamina_share(msd_json: &str) -> f64 {
+    let mut stamina = 0.0_f64;
+    let mut max_other = 0.0_f64;
+    for (k, v) in crate::dan_engine::parse_msd_entries(msd_json) {
+        if !v.is_finite() || v <= 0.0 {
+            continue;
+        }
+        match k.as_str() {
+            "Stamina" => stamina = v,
+            "Overall" | "LN" => {}
+            _ => max_other = max_other.max(v),
+        }
+    }
+    if stamina <= 0.0 || max_other <= 0.0 {
+        return 0.0;
+    }
+    (stamina / max_other).clamp(0.0, 1.5)
+}
+
+/// Separate expected accuracy curve for LN (~95% is neutral) vs RC (~96% via credit_dan_pass_for_tile).
+fn compute_adaptive_nudge_for_component(
+    dv: f64,
+    ref_dan: f64,
+    acc_for_skill: f64,
+    is_ln_skill: bool,
+    tile_opt: Option<&str>,
+) -> Option<f64> {
+    if !dv.is_finite() || !ref_dan.is_finite() || !acc_for_skill.is_finite() || acc_for_skill < 91.0 {
+        return None;
+    }
+    let credited = if is_ln_skill {
+        let offset = if acc_for_skill >= 97.5 {
+            0.50
+        } else if acc_for_skill >= 95.5 {
+            ((acc_for_skill - 95.5) / 2.0) * 0.50
+        } else if acc_for_skill >= 94.2 {
+            // Normal LN accuracy band (~94.2%..95.5%) is neutral rather than punished like weak RC.
+            0.0
+        } else {
+            ((acc_for_skill - 94.2) / 3.2) * 0.65
+        };
+        (dv + offset).clamp(0.5, 17.0)
+    } else {
+        crate::pp_push::credit_dan_pass_for_tile(dv, acc_for_skill, false, tile_opt)?
+    };
+    Some(((credited - ref_dan) * 0.08).clamp(-0.06, 0.12))
+}
+
+fn apply_mashing_guard(raw_nudge: f64, is_mash: bool) -> f64 {
+    if !is_mash {
+        return raw_nudge;
+    }
+    if raw_nudge >= 0.0 {
+        -0.025
+    } else {
+        raw_nudge.max(-0.06)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReplayAdaptationSignals {
+    mash_flag_by_beatmap: HashSet<(i64, i32)>,
+    mash_priority_boost: HashMap<String, f64>,
+    pattern_priority_boost: HashMap<String, f64>,
+    pattern_dan_nudge: HashMap<String, f64>,
+    top_choke_patterns: Vec<String>,
+    stamina_drop_by_beatmap: HashSet<(i64, i32)>,
+    stamina_weakness: f64,
+    stamina_drop_count: usize,
+    stamina_eligible_count: usize,
+    stamina_norm_median_delta_acc: f64,
+    stamina_uses_normalized: bool,
+    ln_release_issue: f64,
+    ln_release_priority_boost: f64,
+    ln_release_dan_nudge: f64,
+    ln_tail_early_bad: i64,
+    ln_tail_late_bad: i64,
+    mashing_pressure: f64,
+    mashing_hard_plays: usize,
+    mashing_soft_plays: usize,
+    panic_windows_total: usize,
+    mashing_hard_by_skill: HashMap<String, usize>,
+    panic_windows_by_skill: HashMap<String, usize>,
+    pattern_bursts_per_100: HashMap<String, f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_ln_release_issue_replay(
+    ln_has_separate: bool,
+    hold_count: i64,
+    ln_ratio: f64,
+    head_bad: i64,
+    head_miss: i64,
+    tail_bad: i64,
+    tail_miss: i64,
+    head_median_ms: Option<f64>,
+    tail_median_ms: Option<f64>,
+    head_early_bad: i64,
+    head_late_bad: i64,
+    tail_early_bad: i64,
+    tail_late_bad: i64,
+) -> bool {
+    if !ln_has_separate || hold_count < 30 || ln_ratio < LN_ISSUE_MIN_RATIO {
+        return false;
+    }
+    let head_err = (head_bad + head_miss).max(0) as f64;
+    let tail_err = (tail_bad + tail_miss).max(0) as f64;
+    let tail_worse = tail_err > head_err * 1.3 && (tail_err - head_err) >= 4.0;
+    let head_dir = (head_early_bad + head_late_bad).max(0) as f64;
+    let tail_dir = (tail_early_bad + tail_late_bad).max(0) as f64;
+    let dir_worse = tail_dir > head_dir * 1.3 && (tail_dir - head_dir) >= 4.0;
+    let timing_med_split = match (head_median_ms, tail_median_ms) {
+        (Some(hm), Some(tm)) if hm.is_finite() && tm.is_finite() => {
+            (tm - hm).abs() >= LN_TIMING_MED_SPLIT_MS && tail_err >= 4.0 && tail_err > head_err
+        }
+        _ => false,
+    };
+    tail_worse || dir_worse || timing_med_split
+}
+
+fn is_stamina_drop_replay(
+    pause_count: i64,
+    drain_sec: f64,
+    first_half_acc: f64,
+    second_half_acc: f64,
+    first_half_miss: i64,
+    second_half_miss: i64,
+) -> bool {
+    if pause_count > 0 || drain_sec < STAMINA_DROP_MIN_DRAIN_SEC {
+        return false;
+    }
+    let acc_drop = first_half_acc.is_finite()
+        && second_half_acc.is_finite()
+        && (second_half_acc - first_half_acc) <= -1.5;
+    let miss_spike = (second_half_miss as f64) > (first_half_miss.max(0) as f64) * 1.3
+        && (second_half_miss - first_half_miss) >= 3;
+    acc_drop || miss_spike
+}
+
+fn load_replay_adaptation_signals(
+    db: &Database,
+    bms_by_id: &HashMap<i64, crate::db::BeatmapRecord>,
+    dan_map: &HashMap<(i64, i32), DanEstimateRecord>,
+    min_ts: i64,
+) -> ReplayAdaptationSignals {
+    let mut sig = ReplayAdaptationSignals::default();
+    // Compute honest base comfort Dan per family BEFORE taking db.conn lock (strict lock scope).
+    let (rc_base_dan, ln_base_dan) = compute_family_base_comfort_dan(db);
+    struct SigRow {
+        bmid_opt: Option<i64>,
+        rate_pct: i32,
+        played_at: i64,
+        acc_hdr: f64,
+        pause_count: i64,
+        h1_acc: f64,
+        h2_acc: f64,
+        h1_miss: i64,
+        h2_miss: i64,
+        u_pct: f64,
+        ln_sep: bool,
+        hold_cnt: i64,
+        hb: i64,
+        hm: i64,
+        tb: i64,
+        tm: i64,
+        ln_ratio_row: f64,
+        analyzer_version: i32,
+        segments_json: Option<String>,
+        miss_bursts_json: Option<String>,
+        ln_detail_json: Option<String>,
+        stamina_norm_delta: Option<f64>,
+    }
+    let rows_vec: Vec<SigRow> = {
+        let Ok(conn) = db.conn.lock() else {
+            return sig;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT beatmap_id, rate_pct, played_at, acc_hdr, pause_count, first_half_acc, second_half_acc,
+                    first_half_miss, second_half_miss, unmatched_tap_pct,
+                    ln_has_separate, hold_count,
+                    ln_head_bad, ln_head_miss, ln_tail_bad, ln_tail_miss, ln_ratio,
+                    COALESCE(analyzer_version, 1), segments_json, miss_bursts_json,
+                    ln_detail_json, stamina_norm_delta_acc
+             FROM replay_diagnostics
+             WHERE played_at >= ?1",
+        ) else {
+            return sig;
+        };
+        let Ok(iter) = stmt.query_map(rusqlite::params![min_ts], |r| {
+            Ok(SigRow {
+                bmid_opt: r.get(0)?,
+                rate_pct: r.get(1)?,
+                played_at: r.get::<_, i64>(2).unwrap_or(0),
+                acc_hdr: r.get::<_, f64>(3).unwrap_or(0.0),
+                pause_count: r.get::<_, i64>(4).unwrap_or(0),
+                h1_acc: r.get(5)?,
+                h2_acc: r.get(6)?,
+                h1_miss: r.get(7)?,
+                h2_miss: r.get(8)?,
+                u_pct: r.get(9)?,
+                ln_sep: r.get::<_, i32>(10)? != 0,
+                hold_cnt: r.get(11)?,
+                hb: r.get(12)?,
+                hm: r.get(13)?,
+                tb: r.get(14)?,
+                tm: r.get(15)?,
+                ln_ratio_row: r.get(16)?,
+                analyzer_version: r.get::<_, i32>(17).unwrap_or(1),
+                segments_json: r.get(18).ok().flatten(),
+                miss_bursts_json: r.get(19).ok().flatten(),
+                ln_detail_json: r.get(20).ok().flatten(),
+                stamina_norm_delta: r.get(21).ok().flatten(),
+            })
+        }) else {
+            return sig;
+        };
+        iter.flatten().collect()
+    };
+
+    let fatigue_input: Vec<(i64, f64, f64)> = rows_vec
+        .iter()
+        .map(|r| {
+            let lr = r.bmid_opt.and_then(|id| bms_by_id.get(&id)).map(|b| b.ln_ratio).unwrap_or(r.ln_ratio_row);
+            (r.played_at, lr, r.acc_hdr)
+        })
+        .collect();
+    let fatigue_days = compute_fatigue_days(&fatigue_input, min_ts);
+
+    let mut mash_sev_sum: HashMap<String, f64> = HashMap::new();
+    let mut pat_burst_cnt: HashMap<String, usize> = HashMap::new();
+    let mut pat_burst_w: HashMap<String, f64> = HashMap::new();
+    let mut pat_miss_cnt: HashMap<String, i64> = HashMap::new();
+    let mut pat_panic_cnt: HashMap<String, usize> = HashMap::new();
+    let mut pat_panic_w: HashMap<String, f64> = HashMap::new();
+    let mut pat_win_cnt: HashMap<String, usize> = HashMap::new();
+    let mut pat_win_w: HashMap<String, f64> = HashMap::new();
+    let mut mash_plays = 0usize;
+    let mut total_plays = 0usize;
+    let mut ln_eligible = 0usize;
+    let mut ln_issues = 0usize;
+    let mut norm_deltas: Vec<f64> = Vec::new();
+    let mut norm_elig = 0usize;
+    let mut norm_drops = 0usize;
+    let mut legacy_elig = 0usize;
+    let mut legacy_drops = 0usize;
+    let mut legacy_deltas: Vec<f64> = Vec::new();
+
+    for row in rows_vec {
+        total_plays += 1;
+        let Some(bmid) = row.bmid_opt else { continue; };
+        let bm = bms_by_id.get(&bmid);
+        let drain_sec = bm.map(|b| b.drain_sec).unwrap_or(0.0);
+        let ln_ratio = bm.map(|b| b.ln_ratio).unwrap_or(row.ln_ratio_row);
+        let fam = replay_family_key(ln_ratio);
+        let base_dan = if fam == "ln" { ln_base_dan } else { rc_base_dan };
+        let map_dan_exact = dan_map
+            .get(&(bmid, row.rate_pct))
+            .and_then(|d| exact_dan_for_family(d, ln_ratio));
+        let is_fat = fatigue_days.contains(&(replay_utc_day(row.played_at), fam));
+        let diff_w = compute_difficulty_weight(map_dan_exact, base_dan, is_fat).weight;
+
+        // Stamina: v2 uses density-normalized delta only (ignores pure diffspikes).
+        if row.pause_count == 0 && drain_sec >= STAMINA_DROP_MIN_DRAIN_SEC {
+            if row.analyzer_version >= 2 {
+                if let Some(d) = row.stamina_norm_delta.filter(|v| v.is_finite()) {
+                    norm_elig += 1;
+                    norm_deltas.push(d);
+                    if d <= crate::replay_diag::STAMINA_NORM_DROP_ACC_THRESHOLD {
+                        norm_drops += 1;
+                        sig.stamina_drop_by_beatmap.insert((bmid, row.rate_pct));
+                    }
+                }
+            } else {
+                legacy_elig += 1;
+                if row.h1_acc.is_finite() && row.h2_acc.is_finite() {
+                    legacy_deltas.push(row.h2_acc - row.h1_acc);
+                }
+                if is_stamina_drop_replay(row.pause_count, drain_sec, row.h1_acc, row.h2_acc, row.h1_miss, row.h2_miss) {
+                    legacy_drops += 1;
+                    sig.stamina_drop_by_beatmap.insert((bmid, row.rate_pct));
+                }
+            }
+        }
+
+        // Mashing: >= 0.5% soft warning, >= 0.85% OR localized panic segment = hard mash.
+        let mut panic_pats: Vec<String> = Vec::new();
+        let mut seen_win_pats: Vec<String> = Vec::new();
+        let mut has_panic_seg = false;
+        if let Some(ref sj) = row.segments_json {
+            if let Ok(segs) = serde_json::from_str::<Vec<crate::replay_diag::ReplaySegmentBrief>>(sj) {
+                for s in segs {
+                    if s.has_pause_or_break || s.judged_count < 12 { continue; }
+                    let is_panic = is_panic_segment(&s);
+                    if is_panic {
+                        has_panic_seg = true;
+                        sig.panic_windows_total += 1;
+                    }
+                    for p in s.dominant_patterns {
+                        let k = crate::replay_diag::normalize_pattern_key(&p).to_string();
+                        if k == "stamina" { continue; }
+                        *pat_win_cnt.entry(k.clone()).or_insert(0) += 1;
+                        *pat_win_w.entry(k.clone()).or_insert(0.0) += diff_w;
+                        if !seen_win_pats.contains(&k) { seen_win_pats.push(k.clone()); }
+                        if is_panic {
+                            *pat_panic_cnt.entry(k.clone()).or_insert(0) += 1;
+                            *pat_panic_w.entry(k.clone()).or_insert(0.0) += diff_w;
+                            *sig.panic_windows_by_skill.entry(k.clone()).or_insert(0) += 1;
+                            if !panic_pats.contains(&k) { panic_pats.push(k); }
+                        }
+                    }
+                }
+            }
+        }
+        match classify_mashing_level(row.u_pct, has_panic_seg) {
+            2 => {
+                mash_plays += 1;
+                sig.mashing_hard_plays += 1;
+                sig.mash_flag_by_beatmap.insert((bmid, row.rate_pct));
+                let sev = if row.u_pct.is_finite() {
+                    ((row.u_pct - 0.5) / 1.5).clamp(0.30, 1.0)
+                } else {
+                    0.45
+                };
+                if !panic_pats.is_empty() {
+                    let w = 1.0 / panic_pats.len() as f64;
+                    for sk in panic_pats {
+                        if sk != "stamina" {
+                            *mash_sev_sum.entry(sk.clone()).or_insert(0.0) += sev * w;
+                            *sig.mashing_hard_by_skill.entry(sk).or_insert(0) += 1;
+                        }
+                    }
+                } else if !seen_win_pats.is_empty() {
+                    let w = 1.0 / seen_win_pats.len() as f64;
+                    for sk in seen_win_pats {
+                        *mash_sev_sum.entry(sk.clone()).or_insert(0.0) += sev * w;
+                        *sig.mashing_hard_by_skill.entry(sk).or_insert(0) += 1;
+                    }
+                } else if let Some(d) = dan_map.get(&(bmid, row.rate_pct)) {
+                    for (sk, w) in compute_msd_component_weights(&d.msd_json, ln_ratio) {
+                        *mash_sev_sum.entry(sk.clone()).or_insert(0.0) += sev * w;
+                        *sig.mashing_hard_by_skill.entry(sk).or_insert(0) += 1;
+                    }
+                }
+            }
+            1 => { sig.mashing_soft_plays += 1; }
+            _ => {}
+        }
+
+        // Pattern miss bursts (ignore near_pause)
+        if let Some(ref mbj) = row.miss_bursts_json {
+            if let Ok(bursts) = serde_json::from_str::<Vec<crate::replay_diag::ReplayMissBurstBrief>>(mbj) {
+                for b in bursts {
+                    if b.near_pause { continue; }
+                    for p in b.dominant_patterns {
+                        let k = crate::replay_diag::normalize_pattern_key(&p).to_string();
+                        if k == "stamina" { continue; }
+                        *pat_burst_cnt.entry(k.clone()).or_insert(0) += 1;
+                        *pat_burst_w.entry(k.clone()).or_insert(0.0) += diff_w;
+                        *pat_miss_cnt.entry(k).or_insert(0) += b.miss_count;
+                    }
+                }
+            }
+        }
+
+        // Calibrated LN release issue (strictly ln_ratio >= 0.25 + real tail errors / >=12ms median split).
+        if row.ln_sep && row.hold_cnt >= 30 && ln_ratio >= LN_ISSUE_MIN_RATIO {
+            ln_eligible += 1;
+            let detail = row.ln_detail_json.as_deref()
+                .and_then(|s| serde_json::from_str::<crate::replay_diag::ReplayLnDetailBrief>(s).ok());
+            let (h_med, t_med, h_eb, h_lb, t_eb, t_lb) = if let Some(d) = detail {
+                sig.ln_tail_early_bad += d.tail_early_bad;
+                sig.ln_tail_late_bad += d.tail_late_bad;
+                (d.head_median_ms, d.tail_median_ms, d.head_early_bad, d.head_late_bad, d.tail_early_bad, d.tail_late_bad)
+            } else {
+                (None, None, 0, 0, 0, 0)
+            };
+            if is_ln_release_issue_replay(
+                row.ln_sep, row.hold_cnt, ln_ratio,
+                row.hb, row.hm, row.tb, row.tm,
+                h_med, t_med, h_eb, h_lb, t_eb, t_lb,
+            ) {
+                ln_issues += 1;
+            }
+        }
+    }
+
+    if norm_elig > 0 {
+        sig.stamina_uses_normalized = true;
+        sig.stamina_eligible_count = norm_elig;
+        sig.stamina_drop_count = norm_drops;
+        norm_deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let m = norm_deltas.len() / 2;
+        sig.stamina_norm_median_delta_acc = if norm_deltas.len() % 2 == 1 {
+            norm_deltas[m]
+        } else {
+            (norm_deltas[m - 1] + norm_deltas[m]) * 0.5
+        };
+    } else if legacy_elig > 0 {
+        sig.stamina_uses_normalized = false;
+        sig.stamina_eligible_count = legacy_elig;
+        sig.stamina_drop_count = legacy_drops;
+        if !legacy_deltas.is_empty() {
+            legacy_deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let m = legacy_deltas.len() / 2;
+            sig.stamina_norm_median_delta_acc = if legacy_deltas.len() % 2 == 1 {
+                legacy_deltas[m]
+            } else {
+                (legacy_deltas[m - 1] + legacy_deltas[m]) * 0.5
+            };
+        }
+    }
+    if sig.stamina_eligible_count > 0 && sig.stamina_drop_count > 0 {
+        sig.stamina_weakness = (sig.stamina_drop_count as f64 / sig.stamina_eligible_count as f64).clamp(0.0, 1.0);
+    }
+    if total_plays > 0 {
+        sig.mashing_pressure = (mash_plays as f64 / total_plays as f64).clamp(0.0, 1.0);
+    }
+    for (sk, sev) in mash_sev_sum {
+        sig.mash_priority_boost.insert(sk, (sev * 5.0).clamp(0.0, 18.0));
+    }
+
+    let mut all_pat_keys: HashSet<String> = HashSet::new();
+    for k in pat_burst_cnt.keys() { all_pat_keys.insert(k.clone()); }
+    for k in pat_win_cnt.keys() { all_pat_keys.insert(k.clone()); }
+    for k in pat_panic_cnt.keys() { all_pat_keys.insert(k.clone()); }
+
+    let total_windows_all: usize = pat_win_cnt.values().sum();
+    let total_windows_w: f64 = pat_win_w.values().sum();
+    let total_bursts_w: f64 = pat_burst_w.values().sum();
+    let total_panics_w: f64 = pat_panic_w.values().sum();
+    let avg_burst_rate = if total_windows_w > 0.01 {
+        (total_bursts_w / total_windows_w) * 100.0
+    } else {
+        0.0
+    };
+    let avg_panic_rate = if total_windows_w > 0.01 {
+        (total_panics_w / total_windows_w) * 100.0
+    } else {
+        0.0
+    };
+
+    let mut choke_rank: Vec<(String, f64, usize, i64)> = Vec::new();
+    for k in all_pat_keys {
+        let bursts = pat_burst_cnt.get(&k).copied().unwrap_or(0);
+        let bursts_w = pat_burst_w.get(&k).copied().unwrap_or(0.0);
+        let misses = pat_miss_cnt.get(&k).copied().unwrap_or(0);
+        let panics = pat_panic_cnt.get(&k).copied().unwrap_or(0);
+        let panics_w = pat_panic_w.get(&k).copied().unwrap_or(0.0);
+        let windows = pat_win_cnt.get(&k).copied().unwrap_or(0);
+        let windows_w = pat_win_w.get(&k).copied().unwrap_or(0.0);
+
+        let (boost, rate_100) = if total_windows_all > 0 {
+            let norm = compute_normalized_burst_score_weighted(
+                bursts_w,
+                windows_w,
+                panics_w,
+                bursts,
+                windows,
+                avg_burst_rate,
+                avg_panic_rate,
+                0.0,
+            );
+            (norm.priority_boost, norm.bursts_per_100_windows)
+        } else {
+            // Fallback for legacy v1 records without 6s window data.
+            let b = ((bursts as f64) * 0.8 + (misses as f64) * 0.04 + (panics as f64) * 1.5).clamp(0.0, 8.0);
+            (b, 0.0)
+        };
+        if rate_100 > 0.0 {
+            sig.pattern_bursts_per_100.insert(k.clone(), rate_100);
+        }
+        if boost >= 0.5 {
+            sig.pattern_priority_boost.insert(k.clone(), boost);
+            let nudge = -((boost / 12.0) * 0.08).clamp(0.0, 0.08);
+            sig.pattern_dan_nudge.insert(k.clone(), nudge);
+        }
+        if bursts >= 2 && (windows == 0 || rate_100 >= avg_burst_rate.max(0.1) * 1.05) {
+            choke_rank.push((k, rate_100, bursts, misses));
+        }
+    }
+    choke_rank.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+    });
+    sig.top_choke_patterns = choke_rank
+        .into_iter()
+        .take(2)
+        .map(|(k, _, _, _)| k)
+        .collect();
+    if ln_eligible > 0 && ln_issues > 0 {
+        sig.ln_release_issue = (ln_issues as f64 / ln_eligible as f64).clamp(0.0, 1.0);
+        sig.ln_release_priority_boost = (sig.ln_release_issue * 18.0).clamp(0.0, 18.0);
+        sig.ln_release_dan_nudge = -(sig.ln_release_issue * 0.18).clamp(0.0, 0.20);
+    }
+    sig
 }
 
 fn adaptive_step_for_delta(delta_acc: f64, role: &str) -> f64 {
@@ -89,20 +740,20 @@ fn compute_training_block_overload_step(accs: &[f64], target_acc: f64) -> f64 {
     }
 }
 
-fn apply_block_overload_step(
+#[cfg(test)]
+fn apply_block_overload_step_at(
     st: &mut AdaptiveState,
     key: String,
     skill: &str,
     accs: &[f64],
     target_acc: f64,
+    now_ts: i64,
 ) -> bool {
     let step = compute_training_block_overload_step(accs, target_acc);
     let prev = st.applied_map_steps.get(&key).copied().unwrap_or(0.0);
     let diff = step - prev;
     if diff.abs() > 1e-6 {
-        let cur = st.skill_dan_offset.get(skill).copied().unwrap_or(0.0);
-        let next = (cur + diff).clamp(-0.60, 1.50);
-        st.skill_dan_offset.insert(skill.to_string(), next);
+        apply_skill_delta(st, skill, diff, now_ts);
         st.applied_map_steps.insert(key, step);
         true
     } else {
@@ -110,20 +761,90 @@ fn apply_block_overload_step(
     }
 }
 
-fn apply_adaptive_result(
+#[cfg(test)]
+fn apply_block_overload_step(
+    st: &mut AdaptiveState,
+    key: String,
+    skill: &str,
+    accs: &[f64],
+    target_acc: f64,
+) -> bool {
+    apply_block_overload_step_at(st, key, skill, accs, target_acc, chrono::Utc::now().timestamp())
+}
+
+fn apply_weighted_block_overload_step(
+    st: &mut AdaptiveState,
+    key: String,
+    weights: &[(String, f64)],
+    accs: &[f64],
+    target_acc: f64,
+    now_ts: i64,
+) -> bool {
+    if weights.is_empty() || accs.is_empty() {
+        return false;
+    }
+    let step = compute_training_block_overload_step(accs, target_acc);
+    let prev = st.applied_map_steps.get(&key).copied().unwrap_or(0.0);
+    let diff = step - prev;
+    if diff.abs() > 1e-6 {
+        for (sk, w) in weights {
+            apply_skill_delta(st, sk, diff * *w, now_ts);
+        }
+        st.applied_map_steps.insert(key, step);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+fn apply_adaptive_result_at(
     st: &mut AdaptiveState,
     key: String,
     skill: &str,
     delta_acc: f64,
     role: &str,
+    now_ts: i64,
 ) -> bool {
     let step = adaptive_step_for_delta(delta_acc, role);
     let prev = st.applied_map_steps.get(&key).copied().unwrap_or(0.0);
     let diff = step - prev;
     if diff.abs() > 1e-6 {
-        let cur = st.skill_dan_offset.get(skill).copied().unwrap_or(0.0);
-        let next = (cur + diff).clamp(-0.60, 1.50);
-        st.skill_dan_offset.insert(skill.to_string(), next);
+        apply_skill_delta(st, skill, diff, now_ts);
+        st.applied_map_steps.insert(key, step);
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_weighted_adaptive_result(
+    st: &mut AdaptiveState,
+    key: String,
+    weights: &[(String, f64)],
+    delta_acc: f64,
+    role: &str,
+    is_mash: bool,
+    is_stamina_drop: bool,
+    now_ts: i64,
+) -> bool {
+    if weights.is_empty() {
+        return false;
+    }
+    let mut step = adaptive_step_for_delta(delta_acc, role);
+    if is_mash && step > 0.0 {
+        step = -0.025;
+    }
+    let prev = st.applied_map_steps.get(&key).copied().unwrap_or(0.0);
+    let diff = step - prev;
+    if diff.abs() > 1e-6 {
+        for (sk, w) in weights {
+            let mut comp_diff = diff * *w;
+            if is_stamina_drop && sk != "ln" && comp_diff < 0.0 {
+                comp_diff *= 0.35;
+            }
+            apply_skill_delta(st, sk, comp_diff, now_ts);
+        }
         st.applied_map_steps.insert(key, step);
         true
     } else {
@@ -137,14 +858,21 @@ fn record_adaptive_from_plan(data_dir: &Path, db: &Database, plan: &PracticePlan
     }
     let min_ts = plan.created_at.saturating_sub(300);
     let scores = db.list_player_scores().unwrap_or_default();
-    let mut st = load_adaptive(data_dir);
+    let bms_by_id: HashMap<i64, _> = db.list_beatmaps().unwrap_or_default().into_iter().map(|b| (b.beatmap_id, b)).collect();
+    let mut dan_map: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
+    if let Ok(all_d) = db.list_all_dan_estimates() {
+        for r in all_d { dan_map.insert((r.beatmap_id, r.rate_pct), r); }
+    }
+    let now = chrono::Utc::now().timestamp();
+    let replay_signals = load_replay_adaptation_signals(db, &bms_by_id, &dan_map, now.saturating_sub(30 * 86_400));
+    let mut st = load_adaptive_migrated(data_dir, now).0;
     let mut changed = false;
     for sess in &plan.sessions {
         for m in &sess.maps {
             if m.role != "focus" && m.role != "challenge" {
                 continue;
             }
-            let Some(best_acc) = scores
+            let Some(best_score) = scores
                 .iter()
                 .filter(|s| {
                     s.beatmap_id == m.beatmap_id
@@ -154,38 +882,60 @@ fn record_adaptive_from_plan(data_dir: &Path, db: &Database, plan: &PracticePlan
                         && s.played_at >= min_ts
                         && !crate::player_profiler::has_disqualifying_mod(&s.mods_json)
                 })
-                .map(|s| s.acc_305)
-                .reduce(f64::max)
+                .max_by(|a, b| a.acc_305.total_cmp(&b.acc_305))
             else {
                 continue;
             };
-            let key = format!("plan:{}:{}", plan.created_at, m.beatmap_id);
-            if apply_adaptive_result(&mut st, key, &m.skill, best_acc - m.target_acc, &m.role) {
+            // Require exact (beatmap_id, rate_pct) msd_json; skip if missing.
+            let Some(d) = dan_map.get(&(m.beatmap_id, best_score.rate_pct)) else {
+                continue;
+            };
+            let ln_ratio = bms_by_id.get(&m.beatmap_id).map(|b| b.ln_ratio).unwrap_or(m.ln_percent / 100.0);
+            let weights = compute_msd_component_weights(&d.msd_json, ln_ratio);
+            if weights.is_empty() {
+                continue;
+            }
+            let m1k = crate::player_profiler::compute_misses_per_1k(
+                best_score.n320, best_score.n300, best_score.n200,
+                best_score.n100, best_score.n50, best_score.n_miss,
+            );
+            let is_mash = m1k > 30.0 || replay_signals.mash_flag_by_beatmap.contains(&(m.beatmap_id, best_score.rate_pct));
+            let is_stam = replay_signals.stamina_drop_by_beatmap.contains(&(m.beatmap_id, best_score.rate_pct));
+            let key = format!("plan:{}:{}:{}", plan.created_at, m.beatmap_id, best_score.rate_pct);
+            if apply_weighted_adaptive_result(&mut st, key, &weights, best_score.acc_305 - m.target_acc, &m.role, is_mash, is_stam, best_score.played_at.max(now)) {
                 changed = true;
             }
         }
     }
     if changed {
-        st.last_updated_at = chrono::Utc::now().timestamp();
+        st.last_updated_at = now;
         save_adaptive(data_dir, &st);
     }
 }
 
 fn record_adaptive_from_fs(data_dir: &Path, db: &Database, plan: &FullSessionPlan) {
-    let mut st = load_adaptive(data_dir);
+    let now = chrono::Utc::now().timestamp();
+    let mut st = load_adaptive_migrated(data_dir, now).0;
     if st.fs_created_at <= 0 || st.fs_created_date != plan.created_date {
         return;
     }
     let min_ts = st.fs_created_at.saturating_sub(300);
     let scores = db.list_player_scores().unwrap_or_default();
+    let bms_by_id: HashMap<i64, _> = db.list_beatmaps().unwrap_or_default().into_iter().map(|b| (b.beatmap_id, b)).collect();
+    let mut dan_map: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
+    if let Ok(all_d) = db.list_all_dan_estimates() {
+        for r in all_d { dan_map.insert((r.beatmap_id, r.rate_pct), r); }
+    }
+    let replay_signals = load_replay_adaptation_signals(db, &bms_by_id, &dan_map, now.saturating_sub(30 * 86_400));
     let mut changed = false;
     let mut focus_accs: Vec<f64> = Vec::new();
+    let mut focus_weight_acc: HashMap<String, f64> = HashMap::new();
     let mut focus_target_acc: f64 = 96.0;
     for m in &plan.items {
         if m.role != "focus" && m.role != "push" {
             continue;
         }
-        let Some(best_acc) = scores
+        let Some(best_score) = scores
             .iter()
             .filter(|s| {
                 s.beatmap_id == m.beatmap_id
@@ -195,29 +945,52 @@ fn record_adaptive_from_fs(data_dir: &Path, db: &Database, plan: &FullSessionPla
                     && s.played_at >= min_ts
                     && !crate::player_profiler::has_disqualifying_mod(&s.mods_json)
             })
-            .map(|s| s.acc_305)
-            .reduce(f64::max)
+            .max_by(|a, b| a.acc_305.total_cmp(&b.acc_305))
         else {
             continue;
         };
+        let Some(d) = dan_map.get(&(m.beatmap_id, best_score.rate_pct)) else {
+            continue;
+        };
+        let ln_ratio = bms_by_id.get(&m.beatmap_id).map(|b| b.ln_ratio).unwrap_or(m.ln_percent / 100.0);
+        let weights = compute_msd_component_weights(&d.msd_json, ln_ratio);
+        if weights.is_empty() {
+            continue;
+        }
         if m.role == "focus" {
-            focus_accs.push(best_acc);
+            focus_accs.push(best_score.acc_305);
             focus_target_acc = m.target_acc;
+            for (sk, w) in weights {
+                *focus_weight_acc.entry(sk).or_insert(0.0) += w;
+            }
         } else {
-            let key = format!("fs:{}:{}:{}", plan.created_date, m.beatmap_id, m.target_rate_pct);
-            if apply_adaptive_result(&mut st, key, &m.skill, best_acc - m.target_acc, &m.role) {
+            let m1k = crate::player_profiler::compute_misses_per_1k(
+                best_score.n320, best_score.n300, best_score.n200,
+                best_score.n100, best_score.n50, best_score.n_miss,
+            );
+            let is_mash = m1k > 30.0 || replay_signals.mash_flag_by_beatmap.contains(&(m.beatmap_id, best_score.rate_pct));
+            let is_stam = replay_signals.stamina_drop_by_beatmap.contains(&(m.beatmap_id, best_score.rate_pct));
+            let key = format!("fs:{}:{}:{}", plan.created_date, m.beatmap_id, best_score.rate_pct);
+            if apply_weighted_adaptive_result(&mut st, key, &weights, best_score.acc_305 - m.target_acc, &m.role, is_mash, is_stam, best_score.played_at.max(now)) {
                 changed = true;
             }
         }
     }
-    if !focus_accs.is_empty() {
-        let bkey = format!("fsblock:{}:{}", plan.created_date, plan.focus_skill);
-        if apply_block_overload_step(&mut st, bkey, &plan.focus_skill, &focus_accs, focus_target_acc) {
-            changed = true;
+    if !focus_accs.is_empty() && !focus_weight_acc.is_empty() {
+        let wsum: f64 = focus_weight_acc.values().sum();
+        if wsum > 0.0 {
+            let avg_weights: Vec<(String, f64)> = focus_weight_acc
+                .into_iter()
+                .map(|(k, v)| (k, v / wsum))
+                .collect();
+            let bkey = format!("fsblock:{}:{}", plan.created_date, plan.focus_skill);
+            if apply_weighted_block_overload_step(&mut st, bkey, &avg_weights, &focus_accs, focus_target_acc, now) {
+                changed = true;
+            }
         }
     }
     if changed {
-        st.last_updated_at = chrono::Utc::now().timestamp();
+        st.last_updated_at = now;
         save_adaptive(data_dir, &st);
     }
 }
@@ -240,11 +1013,12 @@ fn sync_adaptive_from_all_scores(data_dir: &Path, db: &Database) {
     ) else { return; };
     let rc_ref = real_ov.0.as_ref().map(|x| x.0);
     let ln_ref = real_ov.1.as_ref().map(|x| x.0);
-    let mut st = load_adaptive(data_dir);
+    let replay_signals = load_replay_adaptation_signals(db, &bms_by_id, &dan_map, cutoff_30d);
+    let (mut st, migrated) = load_adaptive_migrated(data_dir, now);
     let existed = adaptive_path(data_dir).exists();
     st.auto_score_ts.retain(|_, &mut ts| ts >= cutoff_prune);
     st.recent_fs_beatmapsets.retain(|_, &mut ts| ts >= now.saturating_sub(14 * 86_400));
-    let mut changed = false;
+    let mut changed = migrated;
     let mut recent: Vec<&PlayerScoreRecord> = scores
         .iter()
         .filter(|s| {
@@ -257,35 +1031,41 @@ fn sync_adaptive_from_all_scores(data_dir: &Path, db: &Database) {
         let key = format!("auto:{}", s.score_id);
         if st.auto_score_ts.contains_key(&key) { continue; }
         let Some(bm) = bms_by_id.get(&s.beatmap_id) else { continue; };
-        let Some(d) = dan_map.get(&(s.beatmap_id, s.rate_pct)).or_else(|| dan_map.get(&(s.beatmap_id, 100))) else { continue; };
-        let (mut dv, is_ln, _) = resolve_dan_entry(d, bm.ln_ratio * 100.0);
-        if d.rate_pct != s.rate_pct && s.rate_pct > 0 && d.rate_pct > 0 {
-            dv = (dv + ((s.rate_pct - d.rate_pct) as f64) * 0.055).clamp(1.0, 20.0);
-        }
-        let Some(ref_dan) = (if is_ln { ln_ref } else { rc_ref }) else { continue; };
-        if dv < ref_dan - 0.80 || dv > ref_dan + 1.50 { continue; }
-        let sk = if is_ln {
-            "ln".to_string()
+        // Strictly require EXACT (beatmap_id, rate_pct) msd_json; skip maps missing exact rate.
+        let Some(d) = dan_map.get(&(s.beatmap_id, s.rate_pct)) else { continue; };
+        let weights = compute_msd_component_weights(&d.msd_json, bm.ln_ratio);
+        if weights.is_empty() { continue; }
+        let tot = s.n320 + s.n300 + s.n200 + s.n100 + s.n50 + s.n_miss;
+        let classic_acc = if tot > 0 {
+            crate::player_profiler::compute_classic_acc_from_counts(s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss)
         } else {
-            let base = map_style_token(&bm.dominant_style, bm.ln_ratio * 100.0).unwrap_or("hybrid");
-            crate::dan_engine::resolve_practice_style_override(base, bm.ln_ratio * 100.0, Some(d)).unwrap_or(base).to_string()
-        };
-        if !TRAINABLE_SKILLS.contains(&sk.as_str()) { continue; }
-        let acc_for_dan = if is_ln {
             s.acc_305
-        } else {
-            let tot = s.n320 + s.n300 + s.n200 + s.n100 + s.n50 + s.n_miss;
-            if tot > 0 {
-                crate::player_profiler::compute_classic_acc_from_counts(s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss)
-            } else { s.acc_305 }
         };
-        let Some(credited) = crate::pp_push::credit_dan_pass_for_tile(dv, acc_for_dan, is_ln, if is_ln { None } else { Some(sk.as_str()) }) else { continue; };
         let m1k = crate::player_profiler::compute_misses_per_1k(s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss);
-        let raw_nudge = ((credited - ref_dan) * 0.08).clamp(-0.06, 0.12);
-        let nudge = if raw_nudge > 0.0 && m1k > 30.0 { 0.0 } else { raw_nudge };
-        if nudge.abs() >= 0.005 {
-            let cur = st.skill_dan_offset.get(&sk).copied().unwrap_or(0.0);
-            st.skill_dan_offset.insert(sk, (cur + nudge).clamp(-0.60, 1.20));
+        let is_mash = m1k > 30.0 || replay_signals.mash_flag_by_beatmap.contains(&(s.beatmap_id, s.rate_pct));
+        let is_stamina_drop = replay_signals.stamina_drop_by_beatmap.contains(&(s.beatmap_id, s.rate_pct));
+        for (sk, w) in weights {
+            let is_ln_sk = sk == "ln";
+            let Some(ref_dan) = (if is_ln_sk { ln_ref } else { rc_ref }) else { continue; };
+            let dv = if is_ln_sk {
+                d.ln_raw_dan.unwrap_or(d.raw_dan)
+            } else {
+                d.rice_raw_dan.unwrap_or(d.raw_dan)
+            };
+            if !dv.is_finite() || dv < ref_dan - 0.80 || dv > ref_dan + 1.50 { continue; }
+            let acc_for_skill = if is_ln_sk { s.acc_305 } else { classic_acc };
+            let Some(raw_nudge) = compute_adaptive_nudge_for_component(
+                dv, ref_dan, acc_for_skill, is_ln_sk, if is_ln_sk { None } else { Some(sk.as_str()) },
+            ) else { continue; };
+            let mut nudge = apply_mashing_guard(raw_nudge, is_mash);
+            if is_stamina_drop && !is_ln_sk && nudge < 0.0 {
+                // Keep stamina exhaustion separate instead of unfairly pulling down JS/Tech.
+                nudge *= 0.35;
+            }
+            let weighted_delta = nudge * w;
+            if weighted_delta.abs() >= 0.002 {
+                apply_skill_delta(&mut st, &sk, weighted_delta, s.played_at);
+            }
         }
         st.auto_score_ts.insert(key, s.played_at);
         changed = true;
@@ -434,6 +1214,7 @@ pub fn build_practice_plan_from_data(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_practice_plan_with_adaptive(
     scores: &[PlayerScoreRecord], metrics_map: &HashMap<(i64, i32), BeatmapRateMetricsRecord>,
@@ -446,6 +1227,7 @@ fn build_practice_plan_with_adaptive(
     build_practice_plan_with_maps(
         scores, metrics_map, dan_map, all_meta, style_by_id, lazer_ids,
         vibro_or_gimmick_ids, focus_override, now_utc, adaptive_opt, real_dan_override,
+        None, None,
     ).0
 }
 
@@ -457,6 +1239,8 @@ fn build_practice_plan_with_maps(
     vibro_or_gimmick_ids: &HashSet<i64>, focus_override: Option<String>, now_utc: i64,
     adaptive_opt: Option<&AdaptiveState>,
     real_dan_override: Option<(Option<(f64, String)>, Option<(f64, String)>)>,
+    replay_signals_opt: Option<&ReplayAdaptationSignals>,
+    stamina_trap_ids_opt: Option<&HashSet<i64>>,
 ) -> (PracticePlan, HashMap<String, f64>, HashMap<String, f64>) {
     let mut meta_by_id: HashMap<i64, &CachedMapAnalysis> = HashMap::with_capacity(all_meta.len());
     let mut sr100_by_id: HashMap<i64, f64> = HashMap::with_capacity(all_meta.len());
@@ -491,6 +1275,7 @@ fn build_practice_plan_with_maps(
     let (mut sk_recent30, mut sk_recent_30d, mut sk_top100): (HashMap<String, usize>, HashMap<String, usize>, HashMap<String, usize>) = (HashMap::new(), HashMap::new(), HashMap::new());
     let played_ids: HashSet<i64> = scores.iter().map(|s| s.beatmap_id).collect();
 
+    let mut score_mash_sev: HashMap<String, f64> = HashMap::new();
     for (idx, s) in passed_sorted.iter().enumerate() {
         let Some(c) = meta_by_id.get(&s.beatmap_id) else { continue };
         let sr = metrics_map.get(&(s.beatmap_id, s.rate_pct)).or_else(|| metrics_map.get(&(s.beatmap_id, 100))).map(|m| m.rosu_sr).filter(|v| *v > 0.0).unwrap_or(c.star_rating);
@@ -510,6 +1295,14 @@ fn build_practice_plan_with_maps(
                 *sk_recent_30d.entry(sk.clone()).or_insert(0) += 1;
                 let er = sk_recent_acc.entry(sk.clone()).or_insert((0.0, 0));
                 er.0 += s.acc_305; er.1 += 1;
+                let m1k = crate::player_profiler::compute_misses_per_1k(s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss);
+                if m1k > 30.0 {
+                    if let Some(d_exact) = dan_map.get(&(s.beatmap_id, s.rate_pct)) {
+                        for (msk, mw) in compute_msd_component_weights(&d_exact.msd_json, c.ln_percent / 100.0) {
+                            *score_mash_sev.entry(msk).or_insert(0.0) += 0.5 * mw;
+                        }
+                    }
+                }
             }
         }
         if idx < 30 { *sk_recent30.entry(sk.clone()).or_insert(0) += 1; }
@@ -600,6 +1393,10 @@ fn build_practice_plan_with_maps(
         cands.push(Cand { meta: c, sr, dan_raw, dan_label, is_ln_dan, skill, played, in_lazer, quality });
     }
 
+    let stamina_weakness = replay_signals_opt.map(|s| s.stamina_weakness).unwrap_or(0.0);
+    let stamina_norm_delta = replay_signals_opt.map(|s| s.stamina_norm_median_delta_acc).unwrap_or(0.0);
+    let stamina_show_tag = replay_signals_opt
+        .is_some_and(|s| s.stamina_eligible_count >= 5 && s.stamina_weakness >= 0.25 && s.stamina_norm_median_delta_acc <= -0.6);
     let mut diagnoses: Vec<SkillDiagnosis> = Vec::new();
     for sk in TRAINABLE_SKILLS {
         let is_ln = sk == "ln";
@@ -608,10 +1405,17 @@ fn build_practice_plan_with_maps(
         let mut dans: Vec<f64> = sk_dans.get(sk).map(|m| m.values().copied().collect()).unwrap_or_default();
         let (total_plays, recent_30_plays, recent_30d_plays, top100_plays) = (srs.len(), sk_recent30.get(sk).copied().unwrap_or(0), sk_recent_30d.get(sk).copied().unwrap_or(0), sk_top100.get(sk).copied().unwrap_or(0));
         let fam_avg_acc = if is_ln { ln_avg_acc } else { rc_avg_acc };
-        let adapt_off = adaptive_opt.and_then(|st| st.skill_dan_offset.get(sk).copied()).unwrap_or(0.0).clamp(-0.60, 1.50);
-        let rec_ref_acc = if is_ln { fam_avg_acc.clamp(94.5, 97.5) } else { fam_avg_acc.clamp(95.0, 98.0) };
+        let adapt_off = adaptive_opt.map(|st| decayed_skill_offset(st, sk, now_utc)).unwrap_or(0.0);
+        // LN uses a separate neutral band (~95%) so normal LN acc isn't punished like weak RC.
+        let rec_ref_acc = if is_ln { fam_avg_acc.clamp(94.2, 96.5) } else { fam_avg_acc.clamp(95.0, 98.0) };
         let rec_acc_nudge = sk_recent_acc.get(sk).filter(|(_, n)| *n >= 3).map(|(s, n)| ((s / *n as f64 - rec_ref_acc) * 0.08).clamp(-0.18, 0.22)).unwrap_or(0.0);
-        let total_adapt = (adapt_off + rec_acc_nudge).clamp(-0.65, 1.55);
+        let ln_rel_nudge = if is_ln { replay_signals_opt.map(|s| s.ln_release_dan_nudge).unwrap_or(0.0) } else { 0.0 };
+        let ln_rel_issue = if is_ln { replay_signals_opt.map(|s| s.ln_release_issue).unwrap_or(0.0) } else { 0.0 };
+        let pat_nudge = replay_signals_opt.and_then(|s| s.pattern_dan_nudge.get(sk).copied()).unwrap_or(0.0);
+        let mut total_adapt = clamp_adapt(adapt_off + rec_acc_nudge + ln_rel_nudge + pat_nudge);
+        if is_ln && ln_rel_issue >= 0.4 {
+            total_adapt = total_adapt.min(0.0);
+        }
         let base_comfort_sr = if total_plays >= 3 { percentile(&mut srs, 0.72) } else if total_plays > 0 { 0.5 * percentile(&mut srs, 0.72) + 0.5 * (global_comfort_sr - 0.25) } else { (global_comfort_sr - 0.25).max(1.5) };
         let comfort_sr = (base_comfort_sr + total_adapt * 0.42).max(1.2);
         let raw_dan_est = if !dans.is_empty() {
@@ -624,13 +1428,29 @@ fn build_practice_plan_with_maps(
         let comfort_dan = (base_comfort_dan + total_adapt).clamp(1.0, 20.0);
         let avg_acc = sk_acc.get(sk).filter(|(_, n)| *n > 0).map(|(s, n)| s / *n as f64).unwrap_or(fam_avg_acc);
         let effective_exposure = top100_plays.max(recent_30_plays).max(recent_30d_plays);
-        let dan_gap = if total_plays == 0 { 0.0 } else { (ref_dan - comfort_dan).clamp(-1.0, 2.0) };
+        // Priority uses honest base_comfort_dan so artificial offsets never hide real skill gaps.
+        let dan_gap = if total_plays == 0 { 0.0 } else { (ref_dan - base_comfort_dan).clamp(-1.0, 2.0) };
         let acc_gap = if total_plays == 0 { 0.0 } else { (fam_avg_acc - avg_acc).clamp(-3.0, 6.0) };
         let neglect = if total_plays == 0 { 4.5 } else if effective_exposure <= 2 { 6.0 } else if recent_30_plays == 0 && recent_30d_plays == 0 && top100_plays < 8 { 3.5 } else { 0.0 };
-        let priority_score = dan_gap * 24.0 + acc_gap * 7.0 + neglect;
+        let mash_boost = (replay_signals_opt.and_then(|s| s.mash_priority_boost.get(sk).copied()).unwrap_or(0.0)
+            + score_mash_sev.get(sk).copied().unwrap_or(0.0) * 4.0)
+            .clamp(0.0, 18.0);
+        let pat_boost = replay_signals_opt.and_then(|s| s.pattern_priority_boost.get(sk).copied()).unwrap_or(0.0);
+        let ln_rel_boost = if is_ln { replay_signals_opt.map(|s| s.ln_release_priority_boost).unwrap_or(0.0) } else { 0.0 };
+        let priority_score = dan_gap * 24.0 + acc_gap * 7.0 + neglect + mash_boost + pat_boost + ln_rel_boost;
         let (dan_lbl, ref_lbl) = (dan_label_from_num(comfort_dan, is_ln), dan_label_from_num(ref_dan, is_ln));
         let reason = if total_plays == 0 {
             format!("Brak ocenionych gier w tym stylu \u{2013} warto czasem sprawdzi\u{0107} (ok. {dan_lbl}), ale priorytet maj\u{0105} zmierzone luki.")
+        } else if is_ln && ln_rel_issue >= 0.35 {
+            format!("S\u{0142}absze puszczanie LN ({dan_lbl}, {avg_acc:.1}% acc) \u{2013} priorytet na kontrol\u{0119} release.")
+        } else if mash_boost >= 6.0 {
+            let hard_g = replay_signals_opt.and_then(|s| s.mashing_hard_by_skill.get(sk).copied()).unwrap_or(0);
+            let pan_w = replay_signals_opt.and_then(|s| s.panic_windows_by_skill.get(sk).copied()).unwrap_or(0);
+            if hard_g > 0 || pan_w > 0 {
+                format!("Kontrola: {hard_g} gier \u{2265}0.85%, {pan_w} okien paniki ({dan_lbl}, {avg_acc:.1}% acc) \u{2013} l\u{017c}ejszy cel i czysto\u{015b}\u{0107}.")
+            } else {
+                format!("Kontrola / stabilno\u{015b}\u{0107} ({dan_lbl}, {avg_acc:.1}% acc) \u{2013} l\u{017c}ejszy cel i czysto\u{015b}\u{0107}.")
+            }
         } else if dan_gap >= 0.30 {
             format!("Luka Dan: tu masz ok. {dan_lbl} vs Tw\u{00f3}j poziom {ref_lbl}.")
         } else if acc_gap >= 0.45 && total_plays >= 2 {
@@ -638,21 +1458,41 @@ fn build_practice_plan_with_maps(
             format!("Ni\u{017c}sza celno\u{015b}\u{0107} ({avg_acc:.1}% vs \u{015b}r. {fam_tag} {fam_avg_acc:.1}%) \u{2013} warto doszlifowa\u{0107}.")
         } else if effective_exposure <= 3 {
             format!("Ma\u{0142}o ograne ({top100_plays} Top 100, {recent_30_plays} ost. 30 gier, {recent_30d_plays} ost. 30 dni) \u{2013} dobra okazja podbi\u{0107} poziom.")
-        } else if adapt_off <= -0.25 {
+        } else if adapt_off <= -0.15 {
             format!("Mocny styl ({dan_lbl}, {avg_acc:.1}% acc) \u{2013} stabilizacja poziomu.")
         } else {
             format!("Mocny styl ({dan_lbl}, {avg_acc:.1}% acc) \u{2013} dalsze podnoszenie sufitu.")
         };
         let mut tags: Vec<String> = Vec::new();
-        if adapt_off >= 0.05 {
+        if adapt_off >= 0.03 {
             tags.push(format!("Adaptacja: +{adapt_off:.2} Dan"));
-        } else if adapt_off <= -0.05 {
+        } else if adapt_off <= -0.03 {
             tags.push(format!("Adaptacja: {adapt_off:.2} Dan"));
         }
-        if rec_acc_nudge >= 0.05 {
+        if rec_acc_nudge >= 0.03 {
             tags.push(format!("Forma 30d: +{rec_acc_nudge:.2} Dan"));
-        } else if rec_acc_nudge <= -0.05 {
+        } else if rec_acc_nudge <= -0.03 {
             tags.push(format!("Forma 30d: {rec_acc_nudge:.2} Dan"));
+        }
+        if mash_boost >= 2.0 {
+            tags.push(format!("Kontrola: +{mash_boost:.0} prio"));
+        }
+        if pat_boost >= 1.5 {
+            if let Some(rate) = replay_signals_opt.and_then(|s| s.pattern_bursts_per_100.get(sk).copied()) {
+                tags.push(format!("Bursty: {rate:.1}/100 ok. (+{pat_boost:.0} prio)"));
+            } else {
+                tags.push(format!("Bursty miss\u{00f3}w: +{pat_boost:.0} prio"));
+            }
+        }
+        if is_ln && ln_rel_boost >= 2.0 {
+            tags.push(format!("LN release: +{ln_rel_boost:.0} prio"));
+        }
+        if !is_ln && stamina_show_tag && matches!(sk, "stream" | "js" | "hs") {
+            tags.push(format!(
+                "Spadek staminy w {:.0}% r\u{00f3}wnych map ({:.1}% acc)",
+                stamina_weakness * 100.0,
+                stamina_norm_delta
+            ));
         }
         let reason = if tags.is_empty() { reason } else { format!("{reason} [{}]", tags.join(", ")) };
         diagnoses.push(SkillDiagnosis { skill: sk.to_string(), label: skill_pretty_label(sk).to_string(), comfort_sr: comfort_sr.max(1.2), comfort_dan, dan_label: dan_lbl, avg_acc, total_plays, recent_30_plays, priority_score, reason });
@@ -753,7 +1593,18 @@ fn build_practice_plan_with_maps(
                     if cand.sr < fallback_sr - 0.7 - widen || cand.sr > fallback_sr + 0.7 + widen { continue; }
                     (cand.sr - fallback_sr).abs() * 20.0 + 8.0
                 };
-                let score = cand.quality - dist_pen - variety_pen;
+                let mut stam_bonus = 0.0_f64;
+                if stamina_weakness >= 0.25 && role != "warmup" {
+                    if let Some(d) = dan_map.get(&(cand.meta.beatmap_id, 100)) {
+                        let sh = map_stamina_share(&d.msd_json);
+                        if sh >= 0.98 { stam_bonus += 8.0 * stamina_weakness; }
+                        else if sh >= 0.90 { stam_bonus += 4.5 * stamina_weakness; }
+                    }
+                    if stamina_trap_ids_opt.is_some_and(|s| s.contains(&cand.meta.beatmap_id)) {
+                        stam_bonus += 7.0 * stamina_weakness;
+                    }
+                }
+                let score = cand.quality + stam_bonus - dist_pen - variety_pen;
                 if best.is_none_or(|(bs, _)| score > bs) { best = Some((score, cand)); }
             }
             if let Some((_, chosen)) = best {
@@ -779,9 +1630,8 @@ fn build_practice_plan_with_maps(
         let sk_dan = diag_map.get(focus_sk).map(|d| d.comfort_dan).unwrap_or(rc_dan);
         let sk_sr = diag_map.get(focus_sk).map(|d| d.comfort_sr).unwrap_or(global_comfort_sr);
         let focus_adapt = adaptive_opt
-            .and_then(|st| st.skill_dan_offset.get(focus_sk.as_str()).copied())
-            .unwrap_or(0.0)
-            .clamp(-0.60, 1.20);
+            .map(|st| decayed_skill_offset(st, focus_sk.as_str(), now_utc))
+            .unwrap_or(0.0);
         let focus_dan = if want_ln { sk_dan } else { sk_dan.max(warmup_target + 0.45) };
         let challenge_dan = focus_dan + (0.70 + focus_adapt * 0.25).clamp(0.45, 1.10);
         let focus_tacc = ((96.0 + focus_adapt * 0.8).clamp(95.2, 97.2) * 2.0).round() / 2.0;
@@ -843,6 +1693,7 @@ pub fn get_or_build_practice_plan(state: &AppState, focus_override: Option<Strin
     if let Some(saved_prev) = load_saved_plan(&path) {
         record_adaptive_from_plan(&state.data_dir, &state.db, &saved_prev);
     }
+    sync_adaptive_from_all_scores(&state.data_dir, &state.db);
     if !force_new {
         if let Some(mut saved) = load_saved_plan(&path) {
             if saved.plan_version >= CURRENT_PLAN_VERSION && saved.focus_override == clean_ov && !saved.sessions.is_empty() {
@@ -857,12 +1708,14 @@ pub fn get_or_build_practice_plan(state: &AppState, focus_override: Option<Strin
     let mut dan_map = HashMap::new();
     if let Ok(all_d) = state.db.list_all_dan_estimates() { for r in all_d { dan_map.insert((r.beatmap_id, r.rate_pct), r); } }
     let all_meta = state.db.list_all_cached_meta().map_err(|e| format!("Blad katalogu: {e}"))?;
-    let (mut style_by_id, mut lazer_ids, mut vibro_or_gimmick_ids, mut beatmaps_by_id) = (HashMap::new(), HashSet::new(), HashSet::new(), HashMap::new());
+    let (mut style_by_id, mut lazer_ids, mut vibro_or_gimmick_ids, mut stamina_trap_ids, mut beatmaps_by_id) =
+        (HashMap::new(), HashSet::new(), HashSet::new(), HashSet::new(), HashMap::new());
     if let Ok(bms) = state.db.list_beatmaps() {
         for bm in bms {
             style_by_id.insert(bm.beatmap_id, bm.dominant_style.clone());
             if bm.in_lazer_library { lazer_ids.insert(bm.beatmap_id); }
             if bm.is_vibro_base || bm.has_bpm_gimmick || bm.dominant_style.eq_ignore_ascii_case("sv") { vibro_or_gimmick_ids.insert(bm.beatmap_id); }
+            if bm.is_stamina_trap { stamina_trap_ids.insert(bm.beatmap_id); }
             beatmaps_by_id.insert(bm.beatmap_id, bm);
         }
     }
@@ -870,8 +1723,13 @@ pub fn get_or_build_practice_plan(state: &AppState, focus_override: Option<Strin
     let osu_cache_dir = state.data_dir.join("osu_cache");
     let real_dan_ov = crate::pp_push::compute_cached_dan_summary_with_cache(&state.db, &scores, &beatmaps_by_id, Some(&osu_cache_dir), &mut dan_map_cache);
     let dan_map = dan_map_cache;
-    let adaptive = load_adaptive(&state.data_dir);
-    let mut plan = build_practice_plan_with_adaptive(&scores, &metrics_map, &dan_map, &all_meta, &style_by_id, &lazer_ids, &vibro_or_gimmick_ids, clean_ov, now_utc, Some(&adaptive), real_dan_ov);
+    let adaptive = load_adaptive_migrated(&state.data_dir, now_utc).0;
+    let replay_signals = load_replay_adaptation_signals(&state.db, &beatmaps_by_id, &dan_map, now_utc.saturating_sub(30 * 86_400));
+    let mut plan = build_practice_plan_with_maps(
+        &scores, &metrics_map, &dan_map, &all_meta, &style_by_id, &lazer_ids,
+        &vibro_or_gimmick_ids, clean_ov, now_utc, Some(&adaptive), real_dan_ov,
+        Some(&replay_signals), Some(&stamina_trap_ids),
+    ).0;
     refresh_plan_progress(&state.db, &mut plan);
     save_plan(&path, &plan);
     Ok(plan)
@@ -1142,6 +2000,32 @@ pub struct ReplayAnalyzerCue {
     pub stamina_nudge_active: bool,
     pub ln_release_nudge_active: bool,
     pub mashing_nudge_active: bool,
+    #[serde(default)]
+    pub stamina_weakness: f64,
+    #[serde(default)]
+    pub ln_release_issue: f64,
+    #[serde(default)]
+    pub mashing_pressure: f64,
+    #[serde(default)]
+    pub stamina_norm_eligible: usize,
+    #[serde(default)]
+    pub stamina_norm_drop_pct: f64,
+    #[serde(default)]
+    pub top_choke_patterns: Vec<String>,
+    #[serde(default)]
+    pub ln_tail_early_bad: i64,
+    #[serde(default)]
+    pub ln_tail_late_bad: i64,
+    #[serde(default)]
+    pub mashing_hard_plays_count: usize,
+    #[serde(default)]
+    pub mashing_soft_plays: usize,
+    #[serde(default)]
+    pub mashing_soft_plays_count: usize,
+    #[serde(default)]
+    pub panic_windows_total: usize,
+    #[serde(default)]
+    pub stamina_uses_normalized: bool,
 }
 
 fn load_replay_analyzer_cue(db: &Database) -> Option<ReplayAnalyzerCue> {
@@ -1150,28 +2034,30 @@ fn load_replay_analyzer_cue(db: &Database) -> Option<ReplayAnalyzerCue> {
         h1: f64, h2: f64, mash: f64, ln_sep: bool, holds: i64,
         lnh: Option<f64>, lnt: Option<f64>, acc: f64, pause_count: i64,
     }
-    let conn = db.conn.lock().ok()?;
     let min_ts = chrono::Utc::now().timestamp() - 30 * 86_400;
-    let mut stmt = conn
-        .prepare(
-            "SELECT avg_offset_ms, std_offset_ms, has_rd, col_acc_json, col_miss_json,
-                    first_half_acc, second_half_acc, unmatched_tap_pct,
-                    ln_has_separate, hold_count, ln_head_avg_ms, ln_tail_avg_ms, acc_hdr, COALESCE(pause_count, 0)
-             FROM replay_diagnostics
-             WHERE played_at >= ?1",
-        )
-        .ok()?;
-    let rows = stmt
-        .query_map(rusqlite::params![min_ts], |r| {
-            Ok(CueRow {
-                off: r.get(0)?, sd: r.get(1)?, has_rd: r.get::<_, i32>(2)? != 0,
-                ca_j: r.get(3)?, cm_j: r.get(4)?, h1: r.get(5)?, h2: r.get(6)?,
-                mash: r.get(7)?, ln_sep: r.get::<_, i32>(8)? != 0, holds: r.get(9)?,
-                lnh: r.get(10)?, lnt: r.get(11)?, acc: r.get(12)?, pause_count: r.get::<_, i64>(13).unwrap_or(0),
+    let all_rows: Vec<CueRow> = {
+        let conn = db.conn.lock().ok()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT avg_offset_ms, std_offset_ms, has_rd, col_acc_json, col_miss_json,
+                        first_half_acc, second_half_acc, unmatched_tap_pct,
+                        ln_has_separate, hold_count, ln_head_avg_ms, ln_tail_avg_ms, acc_hdr, COALESCE(pause_count, 0)
+                 FROM replay_diagnostics
+                 WHERE played_at >= ?1",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(rusqlite::params![min_ts], |r| {
+                Ok(CueRow {
+                    off: r.get(0)?, sd: r.get(1)?, has_rd: r.get::<_, i32>(2)? != 0,
+                    ca_j: r.get(3)?, cm_j: r.get(4)?, h1: r.get(5)?, h2: r.get(6)?,
+                    mash: r.get(7)?, ln_sep: r.get::<_, i32>(8)? != 0, holds: r.get(9)?,
+                    lnh: r.get(10)?, lnt: r.get(11)?, acc: r.get(12)?, pause_count: r.get::<_, i64>(13).unwrap_or(0),
+                })
             })
-        })
-        .ok()?;
-    let all_rows: Vec<CueRow> = rows.flatten().collect();
+            .ok()?;
+        rows.flatten().collect()
+    };
     if all_rows.len() < 10 { return None; }
     let clean_unpaused: Vec<&CueRow> = all_rows.iter().filter(|r| r.acc >= 90.0 && r.pause_count == 0).collect();
     let clean_acc: Vec<&CueRow> = all_rows.iter().filter(|r| r.acc >= 90.0).collect();
@@ -1237,17 +2123,46 @@ fn load_replay_analyzer_cue(db: &Database) -> Option<ReplayAnalyzerCue> {
     let ln_h = if ln_cnt > 0 { ln_h_sum / ln_cnt as f64 } else { 0.0 };
     let ln_t = if ln_cnt > 0 { ln_t_sum / ln_cnt as f64 } else { 0.0 };
 
+    let bms_by_id: HashMap<i64, _> = db.list_beatmaps().unwrap_or_default().into_iter().map(|b| (b.beatmap_id, b)).collect();
+    let mut dan_map_cue: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
+    if let Ok(ad) = db.list_all_dan_estimates() { for r in ad { dan_map_cue.insert((r.beatmap_id, r.rate_pct), r); } }
+    let sig = load_replay_adaptation_signals(db, &bms_by_id, &dan_map_cue, min_ts);
+    let effective_stam_delta = if sig.stamina_uses_normalized && sig.stamina_eligible_count >= 5 {
+        sig.stamina_norm_median_delta_acc
+    } else {
+        stam_delta
+    };
+    let stam_nudge_active = if sig.stamina_uses_normalized {
+        sig.stamina_eligible_count >= 5 && sig.stamina_weakness >= 0.25 && sig.stamina_norm_median_delta_acc <= -0.6
+    } else {
+        (!stam_deltas.is_empty() && stam_delta <= -0.9) || sig.stamina_weakness >= 0.25
+    };
+    let ln_nudge_active = sig.ln_release_issue >= 0.28;
+
     Some(ReplayAnalyzerCue {
         sample_plays: n,
-        stamina_delta_acc: stam_delta,
+        stamina_delta_acc: effective_stam_delta,
         avg_offset_ms: off_sum / nf,
         avg_std_ms: std_sum / nf,
         weakest_col, weakest_col_acc, most_miss_col, most_miss_count,
         ln_sample_plays: ln_cnt, ln_head_avg_ms: ln_h, ln_tail_avg_ms: ln_t,
         avg_unmatched_pct: mash_sum / nf,
-        stamina_nudge_active: !stam_deltas.is_empty() && stam_delta <= -0.9,
-        ln_release_nudge_active: ln_cnt >= 10 && ln_t <= -5.0 && (ln_t - ln_h) <= -4.0,
-        mashing_nudge_active: (mash_sum / nf) >= 1.5,
+        stamina_nudge_active: stam_nudge_active,
+        ln_release_nudge_active: ln_nudge_active,
+        mashing_nudge_active: (mash_sum / nf) >= MASH_UNMATCHED_PCT_THRESHOLD || sig.mashing_pressure >= 0.08,
+        stamina_weakness: sig.stamina_weakness,
+        ln_release_issue: sig.ln_release_issue,
+        mashing_pressure: sig.mashing_pressure,
+        stamina_norm_eligible: sig.stamina_eligible_count,
+        stamina_norm_drop_pct: sig.stamina_weakness * 100.0,
+        top_choke_patterns: sig.top_choke_patterns.iter().map(|s| skill_pretty_label(s).to_string()).collect(),
+        ln_tail_early_bad: sig.ln_tail_early_bad,
+        ln_tail_late_bad: sig.ln_tail_late_bad,
+        mashing_hard_plays_count: sig.mashing_hard_plays,
+        mashing_soft_plays: sig.mashing_soft_plays,
+        mashing_soft_plays_count: sig.mashing_soft_plays,
+        panic_windows_total: sig.panic_windows_total,
+        stamina_uses_normalized: sig.stamina_uses_normalized,
     })
 }
 fn load_saved_fs(p: &Path) -> Option<FullSessionPlan> { serde_json::from_str(&fs::read_to_string(p).ok()?).ok() }
@@ -1296,11 +2211,12 @@ fn pick_weakness_with_related_ids(
     rows: &[(i64, i32, f64)], sd: usize, min_len: i64, max_len: i64,
     max_e: Option<f64>, ideal: Option<f64>, statuses: &HashMap<i64, String>,
     stamina_nudge: bool, skill_dans: &HashMap<String, f64>, skill_srs: &HashMap<String, f64>,
+    stamina_trap_ids: &HashSet<i64>,
 ) -> Option<(FullSessionItem, bool)> {
     // 1. Exact focus skill (respecting 14d history, then relaxing length, then relaxing 14d history)
-    if let Some(it) = pick_fs_budget_with_ids("weakness", "focus", w_tacc, 100, Some(fsk), wln, wt, sk_sr, None, used_hist, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, min_len, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs)
-        .or_else(|| if min_len > 65 { pick_fs_budget_with_ids("weakness", "focus", w_tacc, 100, Some(fsk), wln, wt, sk_sr, None, used_hist, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs) } else { None })
-        .or_else(|| pick_fs_budget_with_ids("weakness", "focus", w_tacc, 100, Some(fsk), wln, (wt - 0.35).max(1.0), (sk_sr - 0.20).max(1.2), None, used_cur, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs))
+    if let Some(it) = pick_fs_budget_with_stamina("weakness", "focus", w_tacc, 100, Some(fsk), wln, wt, sk_sr, None, used_hist, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, min_len, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids)
+        .or_else(|| if min_len > 65 { pick_fs_budget_with_stamina("weakness", "focus", w_tacc, 100, Some(fsk), wln, wt, sk_sr, None, used_hist, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids) } else { None })
+        .or_else(|| pick_fs_budget_with_stamina("weakness", "focus", w_tacc, 100, Some(fsk), wln, (wt - 0.35).max(1.0), (sk_sr - 0.20).max(1.2), None, used_cur, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids))
     {
         return Some((it, false));
     }
@@ -1310,8 +2226,8 @@ fn pick_weakness_with_related_ids(
         let rel_d = skill_dans.get(rel).copied().unwrap_or(wt).min(wt + 0.10);
         let rel_sr = skill_srs.get(rel).copied().unwrap_or(sk_sr);
         let rsd = sd.wrapping_add(53 * (ri + 1));
-        if let Some(it) = pick_fs_budget_with_ids("weakness", "focus", w_tacc, 100, Some(rel), rel_ln, rel_d, rel_sr, None, used_hist, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs)
-            .or_else(|| pick_fs_budget_with_ids("weakness", "focus", w_tacc, 100, Some(rel), rel_ln, rel_d, rel_sr, None, used_cur, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs))
+        if let Some(it) = pick_fs_budget_with_stamina("weakness", "focus", w_tacc, 100, Some(rel), rel_ln, rel_d, rel_sr, None, used_hist, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids)
+            .or_else(|| pick_fs_budget_with_stamina("weakness", "focus", w_tacc, 100, Some(rel), rel_ln, rel_d, rel_sr, None, used_cur, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd, 65, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids))
         {
             return Some((it, true));
         }
@@ -1332,10 +2248,11 @@ fn pick_weakness_with_related(
     stamina_nudge: bool, skill_dans: &HashMap<String, f64>, skill_srs: &HashMap<String, f64>,
 ) -> Option<(FullSessionItem, bool)> {
     let empty_ids = HashSet::new();
+    let empty_traps = HashSet::new();
     pick_weakness_with_related_ids(
         fsk, wln, w_tacc, wt, sk_sr, used_hist, used_cur, &empty_ids,
         dism, blocked, meta, styles, sr100, dans, lazer, rows, sd, min_len, max_len,
-        max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs,
+        max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs, &empty_traps,
     )
 }
 
@@ -1458,6 +2375,24 @@ fn pick_fs_budget_with_ids(
     statuses: &HashMap<i64, String>, stamina_nudge: bool, skill_dans: &HashMap<String, f64>,
     skill_srs: &HashMap<String, f64>,
 ) -> Option<FullSessionItem> {
+    let empty_traps = HashSet::new();
+    pick_fs_budget_with_stamina(
+        blk, role, tacc, rp, req_sk, want_ln, tdan, fb_sr, excl, used, used_ids, dism, blocked,
+        meta, styles, sr100, dans, lazer, rows, seed, min_len, max_len, max_est_secs, ideal_est_secs,
+        statuses, stamina_nudge, skill_dans, skill_srs, &empty_traps,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_fs_budget_with_stamina(
+    blk: &str, role: &str, tacc: f64, rp: i32, req_sk: Option<&str>, want_ln: bool, tdan: f64, fb_sr: f64,
+    excl: Option<i64>, used: &HashSet<i64>, used_ids: &HashSet<i64>, dism: &HashSet<i64>, blocked: &HashSet<i64>,
+    meta: &[CachedMapAnalysis], styles: &HashMap<i64, String>, sr100: &HashMap<i64, f64>,
+    dans: &HashMap<(i64, i32), DanEstimateRecord>, lazer: &HashSet<i64>, rows: &[(i64, i32, f64)], seed: usize,
+    min_len: i64, max_len: i64, max_est_secs: Option<f64>, ideal_est_secs: Option<f64>,
+    statuses: &HashMap<i64, String>, stamina_nudge: bool, skill_dans: &HashMap<String, f64>,
+    skill_srs: &HashMap<String, f64>, stamina_trap_ids: &HashSet<i64>,
+) -> Option<FullSessionItem> {
     let mut pool: Vec<(f64, FullSessionItem)> = Vec::new();
     for w in [0.0_f64, 0.50, 1.05, 1.75] {
         for c in meta {
@@ -1540,6 +2475,8 @@ fn pick_fs_budget_with_ids(
                         };
                         if dv > sk_c + extra_cap { continue; }
                         if dv > tdan + 0.55 { continue; }
+                        // Keep fallback PUSH near the global Push target so weak styles never drop below Fokus dnia.
+                        if req_sk.is_none() && dv < tdan - 0.55 { continue; }
                         // Keep PUSH strictly above TRENING upper bound (sk_c + 0.30).
                         if dv < sk_c + 0.35 { continue; }
                     } else if blk == "weakness" {
@@ -1564,11 +2501,24 @@ fn pick_fs_budget_with_ids(
             };
             let ok = rows.iter().any(|&(id, r, _)| id == c.beatmap_id && r >= rp);
             let in_l = lazer.contains(&c.beatmap_id);
-            let stam_bonus = if stamina_nudge && (blk == "push" || blk == "finisher") {
-                if c.total_length >= 180 { 8.5 }
-                else if c.total_length >= 140 { 6.0 }
-                else if c.total_length < 110 { -4.0 }
-                else { 0.0 }
+            let stam_bonus = if stamina_nudge && (blk == "push" || blk == "finisher" || blk == "weakness") {
+                let mut sb = if blk == "push" || blk == "finisher" {
+                    if c.total_length >= 180 { 8.5 }
+                    else if c.total_length >= 140 { 6.0 }
+                    else if c.total_length < 110 { -4.0 }
+                    else { 0.0 }
+                } else {
+                    0.0
+                };
+                if let Some(d_rec) = dans.get(&(c.beatmap_id, rp)).or_else(|| dans.get(&(c.beatmap_id, 100))) {
+                    let sh = map_stamina_share(&d_rec.msd_json);
+                    if sh >= 0.98 { sb += 7.5; }
+                    else if sh >= 0.90 { sb += 4.0; }
+                }
+                if stamina_trap_ids.contains(&c.beatmap_id) {
+                    sb += 6.5;
+                }
+                sb
             } else {
                 0.0
             };
@@ -1662,7 +2612,9 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
     sync_adaptive_from_all_scores(data_dir, db);
     if !force {
         if let Some(mut s) = prev_saved.clone() {
-            if s.created_date == today && s.length_mode == mode && s.focus_override == ov && !s.items.is_empty() && !s.priorities.is_empty() {
+            let len_ok = len.is_none() || s.length_mode == mode;
+            let ov_ok = ov_in.is_none() || s.focus_override == ov;
+            if s.created_date == today && len_ok && ov_ok && !s.items.is_empty() && !s.priorities.is_empty() {
                 refresh_fs(db, &mut s);
                 // Keep displayed RC/LN Dan synced with the live SQLite Dan cache (no disk I/O).
                 let scores_live = db.list_player_scores().unwrap_or_default();
@@ -1679,25 +2631,31 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
         }
     }
     let now = chrono::Utc::now().timestamp();
-    let mut adaptive = load_adaptive(data_dir);
+    let mut adaptive = load_adaptive_migrated(data_dir, now).0;
     adaptive.recent_fs_beatmapsets.retain(|_, &mut ts| ts >= now.saturating_sub(14 * 86_400));
     let replay_cue = load_replay_analyzer_cue(db);
-    let stamina_nudge = replay_cue.as_ref().is_some_and(|c| c.stamina_nudge_active);
+    let stamina_nudge = replay_cue.as_ref().is_some_and(|c| c.stamina_nudge_active || c.stamina_weakness >= 0.25);
     let scores = db.list_player_scores().unwrap_or_default();
     let mut mmap = HashMap::new();
     for m in db.list_all_beatmap_rate_metrics().unwrap_or_default() { mmap.insert((m.beatmap_id, m.rate_pct), m); }
     let (meta, dism, rows, sr100, mut dans, styles, lazer, blocked) = load_fs_ctx_db(db)?;
     let mut beatmaps_by_id = HashMap::new();
     let mut statuses: HashMap<i64, String> = HashMap::new();
+    let mut stamina_trap_ids: HashSet<i64> = HashSet::new();
     if let Ok(bms) = db.list_beatmaps() {
         for bm in bms {
             if !bm.ranked_status.is_empty() { statuses.insert(bm.beatmap_id, bm.ranked_status.clone()); }
+            if bm.is_stamina_trap { stamina_trap_ids.insert(bm.beatmap_id); }
             beatmaps_by_id.insert(bm.beatmap_id, bm);
         }
     }
     let osu_cache_dir = data_dir.join("osu_cache");
     let real_dan_ov = crate::pp_push::compute_cached_dan_summary_with_cache(db, &scores, &beatmaps_by_id, Some(&osu_cache_dir), &mut dans);
-    let (dp, skill_dans, skill_srs) = build_practice_plan_with_maps(&scores, &mmap, &dans, &meta, &styles, &lazer, &blocked, ov.clone(), now, Some(&adaptive), real_dan_ov);
+    let replay_signals = load_replay_adaptation_signals(db, &beatmaps_by_id, &dans, now.saturating_sub(30 * 86_400));
+    let (dp, skill_dans, skill_srs) = build_practice_plan_with_maps(
+        &scores, &mmap, &dans, &meta, &styles, &lazer, &blocked, ov.clone(), now,
+        Some(&adaptive), real_dan_ov, Some(&replay_signals), Some(&stamina_trap_ids),
+    );
     let prev_focus = prev_saved.as_ref().map(|s| s.focus_skill.clone());
     let mut rotated_reason: Option<String> = None;
     let fsk = if let Some(ref forced) = ov {
@@ -1721,7 +2679,7 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
     };
     let wln = fsk == "ln";
     let bdan = if wln { dp.ln_dan } else { dp.rc_dan };
-    let fs_adapt = adaptive.skill_dan_offset.get(&fsk).copied().unwrap_or(0.0).clamp(-0.60, 1.20);
+    let fs_adapt = decayed_skill_offset(&adaptive, &fsk, now);
     let sk_d = dp.priorities.iter().find(|p| p.skill == fsk).map(|p| p.comfort_dan).unwrap_or(bdan + fs_adapt);
     let sk_sr = dp.priorities.iter().find(|p| p.skill == fsk).map(|p| p.comfort_sr).unwrap_or((dp.global_comfort_sr + fs_adapt * 0.42).max(1.2));
     let w_tacc = ((96.0 + fs_adapt * 0.8).clamp(95.2, 97.5) * 2.0).round() / 2.0;
@@ -1752,7 +2710,7 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
         let picked = pick_weakness_with_related_ids(
             &fsk, wln, w_tacc, wt, sk_sr, &used_hist, &used_cur, &used_ids, &dism, &blocked,
             &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, base_max_len,
-            max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs,
+            max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids,
         );
         if let Some((it, is_rel)) = picked {
             if is_rel { related_w_cnt += 1; }
@@ -1773,10 +2731,10 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
         let max_e = if must { None } else { Some((rem + 150.0).max(90.0)) };
         let ideal = if must { Some((rem / ((min_p - cnt_p) as f64)).clamp(115.0, 270.0)) } else if rem <= 300.0 { Some(rem.max(115.0)) } else { None };
         let (sd1, sd2) = (seed.wrapping_add(100 + cnt_p * 17), seed.wrapping_add(200 + cnt_p * 19));
-        let picked = pick_fs_budget_with_ids("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
-            .or_else(|| pick_fs_budget_with_ids("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, 90, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs))
-            .or_else(|| pick_fs_budget_with_ids("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs))
-            .or_else(|| pick_fs_budget_with_ids("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_cur, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs));
+        let picked = pick_fs_budget_with_stamina("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids)
+            .or_else(|| pick_fs_budget_with_stamina("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, 90, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids))
+            .or_else(|| pick_fs_budget_with_stamina("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids))
+            .or_else(|| pick_fs_budget_with_stamina("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_cur, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids));
         if let Some(it) = picked { if it.target_rate_pct > 100 { has_rate_push = true; } sec_p += fs_est_secs(it.total_length, it.target_rate_pct); used_ids.insert(it.beatmap_id); if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); } items.push(it); cnt_p += 1; } else { break; }
     }
     let fin_tdan = ((if wln { dp.ln_dan } else { dp.rc_dan }) - 0.35).min(sk_d - 0.25).max(1.5);
@@ -1790,9 +2748,9 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
         let ideal = if must { Some((rem / ((min_f - cnt_f) as f64)).clamp(90.0, 200.0)) } else if rem <= 260.0 { Some(rem.max(90.0)) } else { None };
         let min_len = if mode == "short" || !must { 65 } else { 90 };
         let sd = seed.wrapping_add(fin_seed_salt).wrapping_add(300 + cnt_f * 23);
-        let picked = pick_fs_budget_with_ids("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
-            .or_else(|| if min_len > 65 { pick_fs_budget_with_ids("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs) } else { None })
-            .or_else(|| pick_fs_budget_with_ids("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_cur, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs));
+        let picked = pick_fs_budget_with_stamina("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, min_len, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids)
+            .or_else(|| if min_len > 65 { pick_fs_budget_with_stamina("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids) } else { None })
+            .or_else(|| pick_fs_budget_with_stamina("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_cur, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids));
         if let Some(it) = picked { sec_f += fs_est_secs(it.total_length, it.target_rate_pct); used_ids.insert(it.beatmap_id); if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); } items.push(it); cnt_f += 1; } else { break; }
     }
     // Hard caps so backfill never inflates Finisher past 3 or Push past 4 cards.
@@ -1810,13 +2768,13 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
             pick_weakness_with_related_ids(
                 &fsk, wln, w_tacc, wt, sk_sr, &used_hist, &used_cur, &used_ids, &dism, &blocked,
                 &meta, &styles, &sr100, &dans, &lazer, &rows, sd, 65, base_max_len,
-                max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs,
+                max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids,
             )
         } else if cur_p < hard_max_p {
-            pick_fs_budget_with_ids("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(5), 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
+            pick_fs_budget_with_stamina("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(5), 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids)
                 .map(|it| (it, false))
         } else if cur_f < hard_max_f {
-            pick_fs_budget_with_ids("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_cur, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(7), 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs)
+            pick_fs_budget_with_stamina("finisher", "finisher", 97.0, 100, None, wln, fin_tdan, (dp.global_comfort_sr.min(sk_sr) - 0.25).max(1.2), None, &used_cur, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd.wrapping_add(7), 65, fin_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids)
                 .map(|it| (it, false))
         } else {
             None
@@ -1867,18 +2825,24 @@ pub fn reroll_full_session_map(state: &AppState, beatmap_id: i64) -> Result<Full
     let rsk = if old.block == "weakness" { Some(pl.focus_skill.as_str()) } else { None };
     let (meta, dism, rows, sr100, dans, styles, lazer, blocked) = load_fs_ctx(state)?;
     let mut statuses: HashMap<i64, String> = HashMap::new();
-    if let Ok(bms) = state.db.list_beatmaps() { for bm in bms { if !bm.ranked_status.is_empty() { statuses.insert(bm.beatmap_id, bm.ranked_status); } } }
+    let mut stamina_trap_ids: HashSet<i64> = HashSet::new();
+    if let Ok(bms) = state.db.list_beatmaps() {
+        for bm in bms {
+            if !bm.ranked_status.is_empty() { statuses.insert(bm.beatmap_id, bm.ranked_status); }
+            if bm.is_stamina_trap { stamina_trap_ids.insert(bm.beatmap_id); }
+        }
+    }
     let bdan = if wln { pl.ln_dan } else { pl.rc_dan };
     let td = dans.get(&(old.beatmap_id, 100)).map(|d| resolve_dan_entry(d, old.ln_percent).0 + if old.target_rate_pct > 100 { ((old.target_rate_pct - 100) as f64) * 0.055 } else { 0.0 }).unwrap_or_else(|| if old.block == "push" { bdan + 0.75 } else if old.block == "finisher" { ((if old.ln_percent >= 25.0 { pl.ln_dan } else { bdan }) - 0.35).max(1.5) } else { bdan });
     let fb_sr = old.rosu_sr * ((old.target_rate_pct as f64) / 100.0).powf(0.85);
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as usize).unwrap_or(0);
     let max_len = if old.block == "finisher" { 210 } else if pl.length_mode == "long" { 360 } else if pl.length_mode == "short" { 240 } else { 290 };
     let min_len = if old.block == "push" { if pl.length_mode == "short" { 90 } else if pl.length_mode == "long" { 135 } else { 115 } } else { 65 };
-    let reroll_stamina = load_replay_analyzer_cue(&state.db).is_some_and(|c| c.stamina_nudge_active);
+    let reroll_stamina = load_replay_analyzer_cue(&state.db).is_some_and(|c| c.stamina_nudge_active || c.stamina_weakness >= 0.25);
     let skill_dans: HashMap<String, f64> = pl.priorities.iter().map(|p| (p.skill.clone(), p.comfort_dan)).collect();
     let skill_srs: HashMap<String, f64> = pl.priorities.iter().map(|p| (p.skill.clone(), p.comfort_sr)).collect();
-    let rep = pick_fs_budget_with_ids(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, min_len, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs)
-        .or_else(|| pick_fs_budget_with_ids(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, 65, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs))
+    let rep = pick_fs_budget_with_stamina(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, min_len, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs, &stamina_trap_ids)
+        .or_else(|| pick_fs_budget_with_stamina(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, 65, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs, &stamina_trap_ids))
         .ok_or_else(|| "Brak innej pasuj\u{0105}cej mapy.".to_string())?;
     pl.manual_done_ids.retain(|&id| id != beatmap_id);
     pl.items[idx] = rep;
@@ -1999,16 +2963,16 @@ mod tests {
         assert!((v1 - 0.14).abs() < 1e-6);
         assert!(!apply_block_overload_step(&mut st, "fsblock:2026-12-26:js".into(), "js", &[96.4, 96.1, 95.2], 96.0));
 
-        // Single-map sample >= target -> capped +0.12 step
+        // Single-map sample >= target -> +0.12 step, clamped to ADAPT_MAX_ABS (0.25)
         assert!(apply_block_overload_step(&mut st, "fsblock:2026-12-27:js".into(), "js", &[96.8], 96.0));
-        assert!((st.skill_dan_offset["js"] - 0.26).abs() < 1e-6);
+        assert!((st.skill_dan_offset["js"] - ADAPT_MAX_ABS).abs() < 1e-6);
 
         // Borderline 94.5%..95.9% -> hold (0.0)
         assert_eq!(compute_training_block_overload_step(&[94.8, 95.4, 95.8], 96.0), 0.0);
 
-        // Below 94.5% -> gentle -0.08 step back
+        // Below 94.5% -> gentle -0.08 step back from clamped 0.25 -> 0.17
         assert!(apply_block_overload_step(&mut st, "fsblock:2026-12-28:js".into(), "js", &[93.8, 94.1, 94.3], 96.0));
-        assert!((st.skill_dan_offset["js"] - 0.18).abs() < 1e-6);
+        assert!((st.skill_dan_offset["js"] - 0.17).abs() < 1e-6);
     }
 
     #[test]
@@ -2456,5 +3420,527 @@ mod tests {
             65, 290, None, None, &HashMap::new(), false, &skill_dans, &HashMap::new(),
         );
         assert!(picked.is_none(), "RC Gamma- (12.82) must be blocked from +0.75 Dan Push block");
+    }
+
+    fn mk_bm_rec(id: i64, style: &str, drain_sec: f64, ln_ratio: f64, is_stamina_trap: bool) -> crate::db::BeatmapRecord {
+        crate::db::BeatmapRecord {
+            beatmap_id: id, beatmapset_id: 3000 + id, key_count: 4, ranked_status: "ranked".to_string(),
+            total_notes: 1200, ln_count: (1200.0 * ln_ratio) as i64, ln_ratio,
+            drain_sec, bpm_mode: 180.0, bpm_max: 180.0,
+            sv_change_count: 0, sv_multiplier_std: 0.0, has_bpm_gimmick: false,
+            p50_nps: 12.0, p90_nps: 16.0, max_nps: 20.0,
+            active_drain_sec: drain_sec, active_drain_ratio: 0.95, max_cont_sec: 30.0,
+            half_split_ratio: 1.0, is_stamina_trap,
+            dominant_style: style.to_string(), style_tags_json: "[]".to_string(),
+            is_vibro_base: false, in_lazer_library: true,
+            sha256_hash: format!("sha_{id}"), md5_hash: format!("md5_{id}"),
+            osu_file_path: String::new(), indexed_at: 1_798_000_000,
+        }
+    }
+
+    #[test]
+    fn adaptive_clamp_is_unified_across_all_paths() {
+        let mut st = AdaptiveState { schema_version: ADAPT_SCHEMA_VERSION, ..Default::default() };
+        let now = 1_798_000_000;
+        // Single hard push with huge +delta clamps to +0.25 (not +0.30).
+        apply_adaptive_result_at(&mut st, "plan:1:1".into(), "js", 3.0, "push", now);
+        assert!((st.skill_dan_offset["js"] - ADAPT_MAX_ABS).abs() < 1e-6);
+
+        // Multiple negative drops clamp to -0.25 (not -0.60).
+        apply_adaptive_result_at(&mut st, "plan:2:1".into(), "cj", -3.0, "focus", now);
+        apply_adaptive_result_at(&mut st, "plan:2:2".into(), "cj", -3.0, "focus", now);
+        assert!((st.skill_dan_offset["cj"] + ADAPT_MAX_ABS).abs() < 1e-6);
+
+        // Block overload clamps symmetrically.
+        apply_block_overload_step_at(&mut st, "b1".into(), "hs", &[98.0, 98.0], 96.0, now);
+        apply_block_overload_step_at(&mut st, "b2".into(), "hs", &[98.0, 98.0], 96.0, now);
+        assert!((st.skill_dan_offset["hs"] - ADAPT_MAX_ABS).abs() < 1e-6);
+
+        // total_adapt = adapt_off + rec_acc_nudge cannot exceed [-0.25, +0.25].
+        let mut total_check = AdaptiveState { schema_version: ADAPT_SCHEMA_VERSION, ..Default::default() };
+        total_check.skill_dan_offset.insert("js".to_string(), 0.24);
+        total_check.skill_dan_updated_at.insert("js".to_string(), now);
+        let mut meta = Vec::new();
+        let mut styles = HashMap::new();
+        let mut dans = HashMap::new();
+        let mut scores = Vec::new();
+        for i in 0..5 {
+            let id = 700 + i;
+            meta.push(mk_meta(id, &format!("JS {i}"), "4K", "ranked", 5.5, 185.0, 120, "js"));
+            styles.insert(id, "js".to_string());
+            dans.insert((id, 100), mk_dan_rec(id, 10.5, "10+"));
+            scores.push(PlayerScoreRecord {
+                score_id: 7000 + i, beatmap_id: id, is_lazer: true, passed: true,
+                mods_json: "[]".to_string(), rate_pct: 100,
+                n320: 900, n300: 100, n200: 0, n100: 0, n50: 0, n_miss: 0,
+                acc_305: 99.0, acc_320: 99.0, pp_official: Some(300.0),
+                played_at: now - 1000, is_top100: true,
+            });
+        }
+        let (plan_hi, _, _) = build_practice_plan_with_maps(
+            &scores, &HashMap::new(), &dans, &meta, &styles, &HashSet::new(), &HashSet::new(),
+            None, now, Some(&total_check), Some((Some((10.5, "RC 10+".into())), None)), None, None,
+        );
+        let (plan_base, _, _) = build_practice_plan_with_maps(
+            &scores, &HashMap::new(), &dans, &meta, &styles, &HashSet::new(), &HashSet::new(),
+            None, now, None, Some((Some((10.5, "RC 10+".into())), None)), None, None,
+        );
+        let js_hi = plan_hi.priorities.iter().find(|p| p.skill == "js").unwrap();
+        let js_base = plan_base.priorities.iter().find(|p| p.skill == "js").unwrap();
+        assert!(
+            js_hi.comfort_dan - js_base.comfort_dan <= ADAPT_MAX_ABS + 1e-6,
+            "total_adapt exceeded ADAPT_MAX_ABS: {} vs {}",
+            js_hi.comfort_dan, js_base.comfort_dan
+        );
+        assert!(decayed_skill_offset(&total_check, "js", now) <= ADAPT_MAX_ABS);
+    }
+
+    #[test]
+    fn adaptive_exponential_decay_0_14_60_days() {
+        let now = 1_798_000_000;
+        let mut st = AdaptiveState { schema_version: ADAPT_SCHEMA_VERSION, ..Default::default() };
+        st.skill_dan_offset.insert("js".to_string(), 0.20);
+        st.skill_dan_updated_at.insert("js".to_string(), now);
+
+        assert!((decayed_skill_offset(&st, "js", now) - 0.20).abs() < 1e-6);
+        assert!((decayed_skill_offset(&st, "js", now + 14 * 86_400) - 0.10).abs() < 1e-4);
+        let d60 = decayed_skill_offset(&st, "js", now + 60 * 86_400);
+        let expected_60 = 0.20 * 0.5_f64.powf(60.0 / 14.0);
+        assert!((d60 - expected_60).abs() < 1e-4);
+        assert!(d60 < 0.015);
+    }
+
+    #[test]
+    fn adaptive_migration_v1_to_v2_resets_offsets_keeps_rotation_and_writes_backup() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "taktix_adapt_mig_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let v1_json = r#"{"skill_dan_offset":{"js":0.98,"ln":-0.60},"applied_map_steps":{"fs:2026-12-27:1:100":0.14},"auto_score_ts":{"auto:123":1798000000},"last_fs_skills":["ln","cj"],"recent_fs_beatmapsets":{"999":1798000000},"fs_created_at":1798000000,"fs_created_date":"2026-12-29","last_updated_at":1798000000}"#;
+        fs::write(tmp_dir.join("adaptive_training.json"), v1_json).unwrap();
+
+        let (st, migrated) = load_adaptive_migrated(&tmp_dir, 1_798_500_000);
+        assert!(migrated);
+        assert_eq!(st.schema_version, ADAPT_SCHEMA_VERSION);
+        assert!(st.skill_dan_offset.is_empty());
+        assert!(st.auto_score_ts.is_empty());
+        assert_eq!(st.last_fs_skills, vec!["ln".to_string(), "cj".to_string()]);
+        assert_eq!(st.recent_fs_beatmapsets.get(&999), Some(&1_798_000_000));
+        assert_eq!(st.applied_map_steps.get("fs:2026-12-27:1:100"), Some(&0.14));
+
+        let bak_path = tmp_dir.join("adaptive_training.v1.bak");
+        assert!(bak_path.is_file());
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), v1_json);
+
+        // Second load must NOT re-migrate.
+        let (_, migrated_again) = load_adaptive_migrated(&tmp_dir, 1_798_500_100);
+        assert!(!migrated_again);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn msd_weighting_threshold_ln_gating_and_exact_rate_only() {
+        // RC map (ln_ratio=0.05) with LN value present must still drop LN completely.
+        let msd = r#"[["Stream",13.38],["Jumpstream",14.15],["Handstream",8.10],["Stamina",14.64],["JackSpeed",8.50],["Chordjack",9.94],["Technical",15.59],["Overall",15.59],["LN",16.0]]"#;
+        let w_rc = compute_msd_component_weights(msd, 0.05);
+        assert!(w_rc.iter().all(|(k, _)| k != "ln"));
+        assert!(w_rc.iter().all(|(k, _)| k != "cj" && k != "speedjack" && k != "hs"));
+        let sum_rc: f64 = w_rc.iter().map(|(_, w)| *w).sum();
+        assert!((sum_rc - 1.0).abs() < 1e-6);
+        assert_eq!(w_rc[0].0, "tech");
+        assert_eq!(w_rc[1].0, "js");
+        assert_eq!(w_rc[2].0, "stream");
+
+        // LN map (ln_ratio=0.45) keeps LN weight.
+        let w_ln = compute_msd_component_weights(msd, 0.45);
+        assert!(w_ln.iter().any(|(k, _)| k == "ln"));
+        let sum_ln: f64 = w_ln.iter().map(|(_, w)| *w).sum();
+        assert!((sum_ln - 1.0).abs() < 1e-6);
+
+        // Missing exact rate_pct (score at 150%, dan only at 100%) must be skipped in sync_adaptive_from_all_scores.
+        let db = Database::open_in_memory().unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "taktix_exact_rate_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let now = chrono::Utc::now().timestamp();
+        db.upsert_beatmap(&mk_bm_rec(5001, "js", 120.0, 0.05, false)).unwrap();
+        let mut d100 = mk_dan_rec(5001, 10.5, "10+");
+        d100.rate_pct = 100;
+        d100.msd_json = r#"[["Jumpstream",20.0],["Technical",20.0],["Overall",20.0]]"#.to_string();
+        db.upsert_dan_estimate(&d100).unwrap();
+        // Also seed a second map WITH exact 100% rate so real_dan_override computes cleanly.
+        db.upsert_beatmap(&mk_bm_rec(5002, "stream", 120.0, 0.02, false)).unwrap();
+        let mut d100_b = mk_dan_rec(5002, 10.0, "10");
+        d100_b.msd_json = r#"[["Stream",20.0],["Overall",20.0]]"#.to_string();
+        db.upsert_dan_estimate(&d100_b).unwrap();
+
+        db.upsert_recent_scores(&[
+            PlayerScoreRecord {
+                score_id: 8001, beatmap_id: 5001, is_lazer: true, passed: true,
+                mods_json: r#"["DT"]"#.to_string(), rate_pct: 150,
+                n320: 900, n300: 100, n200: 0, n100: 0, n50: 0, n_miss: 0,
+                acc_305: 99.0, acc_320: 99.0, pp_official: Some(300.0),
+                played_at: now - 300, is_top100: true,
+            },
+            PlayerScoreRecord {
+                score_id: 8002, beatmap_id: 5002, is_lazer: true, passed: true,
+                mods_json: "[]".to_string(), rate_pct: 100,
+                n320: 800, n300: 200, n200: 0, n100: 0, n50: 0, n_miss: 0,
+                acc_305: 96.0, acc_320: 96.0, pp_official: Some(250.0),
+                played_at: now - 200, is_top100: true,
+            },
+        ]).unwrap();
+
+        sync_adaptive_from_all_scores(&tmp_dir, &db);
+        let st = load_adaptive(&tmp_dir);
+        assert!(st.skill_dan_offset.get("js").is_none(), "score at 150% without exact 150% MSD must be skipped");
+        assert!(st.skill_dan_offset.get("tech").is_none(), "score at 150% without exact 150% MSD must be skipped");
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mashing_blocks_positive_dan_bump_and_boosts_priority() {
+        assert!((apply_mashing_guard(0.10, true) - (-0.025)).abs() < 1e-6);
+        assert!((apply_mashing_guard(-0.04, true) - (-0.04)).abs() < 1e-6);
+        assert!((apply_mashing_guard(0.08, false) - 0.08).abs() < 1e-6);
+
+        let db = Database::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        db.upsert_beatmap(&mk_bm_rec(6001, "cj", 120.0, 0.02, false)).unwrap();
+        let mut d = mk_dan_rec(6001, 10.5, "10+");
+        d.msd_json = r#"[["Chordjack",22.0],["JackSpeed",18.0],["Overall",22.0]]"#.to_string();
+        db.upsert_dan_estimate(&d).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO replay_diagnostics (
+                    sha256, beatmap_md5, beatmap_id, played_at, rate_pct, unmatched_tap_pct,
+                    ln_ratio, pause_count, first_half_acc, second_half_acc, first_half_miss, second_half_miss,
+                    ln_has_separate, hold_count, ln_head_bad, ln_head_miss, ln_tail_bad, ln_tail_miss, analyzed_at
+                ) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','m1',6001,?1,100,4.5,0.02,0,96.0,95.5,2,2,0,0,0,0,0,0,?1)",
+                rusqlite::params![now - 100],
+            ).unwrap();
+        }
+        let bms: HashMap<i64, _> = db.list_beatmaps().unwrap().into_iter().map(|b| (b.beatmap_id, b)).collect();
+        let mut dan_map = HashMap::new();
+        dan_map.insert((6001, 100), d);
+        let sig = load_replay_adaptation_signals(&db, &bms, &dan_map, now - 86_400);
+        assert!(sig.mash_flag_by_beatmap.contains(&(6001, 100)));
+        assert!(sig.mash_priority_boost.get("cj").copied().unwrap_or(0.0) > 0.0);
+        assert!(sig.mash_priority_boost.get("speedjack").copied().unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    fn stamina_drop_tracks_separately_and_favors_stamina_maps() {
+        assert!(is_stamina_drop_replay(0, 120.0, 97.2, 95.1, 3, 4));
+        assert!(is_stamina_drop_replay(0, 120.0, 96.0, 95.5, 5, 10));
+        assert!(!is_stamina_drop_replay(1, 120.0, 97.2, 94.0, 2, 12)); // paused -> ignored
+        assert!(!is_stamina_drop_replay(0, 70.0, 97.2, 94.0, 2, 12));  // < 90s -> ignored
+        assert!(!is_stamina_drop_replay(0, 120.0, 96.0, 95.8, 0, 1));  // tiny miss count -> ignored
+
+        // Check pick_fs_budget_with_stamina favors stamina map inside same Dan window when stamina_nudge=true.
+        let meta = vec![
+            mk_meta(6101, "Burst JS", "4K", "ranked", 5.4, 180.0, 140, "js"),
+            mk_meta(6102, "Endurance JS", "4K", "ranked", 5.4, 180.0, 140, "js"),
+        ];
+        let mut styles = HashMap::new();
+        styles.insert(6101, "js".to_string());
+        styles.insert(6102, "js".to_string());
+        let mut dans = HashMap::new();
+        let mut d1 = mk_dan_rec(6101, 10.5, "10+");
+        d1.msd_json = r#"[["Jumpstream",22.0],["Stamina",14.0],["Overall",22.0]]"#.to_string();
+        let mut d2 = mk_dan_rec(6102, 10.5, "10+");
+        d2.msd_json = r#"[["Jumpstream",22.0],["Stamina",22.5],["Overall",22.5]]"#.to_string();
+        dans.insert((6101, 100), d1);
+        dans.insert((6102, 100), d2);
+        let mut traps = HashSet::new();
+        traps.insert(6102);
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("js".to_string(), 10.5);
+
+        let picked = pick_fs_budget_with_stamina(
+            "weakness", "focus", 96.0, 100, Some("js"), false, 10.5, 5.4,
+            None, &HashSet::new(), &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &meta, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
+            65, 290, None, None, &HashMap::new(), true, &skill_dans, &HashMap::new(), &traps,
+        ).expect("should pick endurance map");
+        assert_eq!(picked.beatmap_id, 6102);
+
+        // Stamina drop dampens negative penalty to JS/Tech in apply_weighted_adaptive_result.
+        let mut st_norm = AdaptiveState { schema_version: ADAPT_SCHEMA_VERSION, ..Default::default() };
+        let mut st_stam = AdaptiveState { schema_version: ADAPT_SCHEMA_VERSION, ..Default::default() };
+        let w = vec![("js".to_string(), 0.6), ("tech".to_string(), 0.4)];
+        apply_weighted_adaptive_result(&mut st_norm, "k".into(), &w, -2.5, "focus", false, false, 1000);
+        apply_weighted_adaptive_result(&mut st_stam, "k".into(), &w, -2.5, "focus", false, true, 1000);
+        assert!(st_stam.skill_dan_offset["js"].abs() < st_norm.skill_dan_offset["js"].abs() * 0.5);
+        assert!(st_stam.skill_dan_offset["tech"].abs() < st_norm.skill_dan_offset["tech"].abs() * 0.5);
+    }
+
+    #[test]
+    fn ln_95_acc_is_not_penalized_like_rc() {
+        let ln_nudge = compute_adaptive_nudge_for_component(10.0, 10.0, 95.0, true, None).unwrap();
+        let rc_nudge = compute_adaptive_nudge_for_component(10.0, 10.0, 95.0, false, Some("js")).unwrap();
+        assert!(ln_nudge.abs() < 1e-6, "95% LN should be neutral, got {ln_nudge}");
+        assert!(rc_nudge < -0.02, "95% RC below 96% bar should be negative, got {rc_nudge}");
+    }
+
+    #[test]
+    fn priority_score_ranks_weaker_skill_higher_and_ignores_artificial_offset() {
+        let now = 1_798_000_000;
+        let mut meta = Vec::new();
+        let mut styles = HashMap::new();
+        let mut dans = HashMap::new();
+        let mut scores = Vec::new();
+        // Strong style: js @ 10.8 Dan; Weak style: cj @ 9.6 Dan.
+        for i in 0..4 {
+            let js_id = 9100 + i;
+            meta.push(mk_meta(js_id, &format!("JS {i}"), "4K", "ranked", 5.6, 185.0, 120, "js"));
+            styles.insert(js_id, "js".to_string());
+            dans.insert((js_id, 100), mk_dan_rec(js_id, 10.8, "alpha"));
+            scores.push(PlayerScoreRecord {
+                score_id: 91000 + i, beatmap_id: js_id, is_lazer: true, passed: true,
+                mods_json: "[]".to_string(), rate_pct: 100,
+                n320: 700, n300: 300, n200: 0, n100: 0, n50: 0, n_miss: 0,
+                acc_305: 96.5, acc_320: 96.5, pp_official: Some(300.0),
+                played_at: now - 500, is_top100: true,
+            });
+            let cj_id = 9200 + i;
+            meta.push(mk_meta(cj_id, &format!("CJ {i}"), "4K", "ranked", 5.1, 145.0, 120, "cj"));
+            styles.insert(cj_id, "cj".to_string());
+            dans.insert((cj_id, 100), mk_dan_rec(cj_id, 9.6, "9+"));
+            scores.push(PlayerScoreRecord {
+                score_id: 92000 + i, beatmap_id: cj_id, is_lazer: true, passed: true,
+                mods_json: "[]".to_string(), rate_pct: 100,
+                n320: 680, n300: 300, n200: 20, n100: 0, n50: 0, n_miss: 5,
+                acc_305: 95.8, acc_320: 95.8, pp_official: Some(250.0),
+                played_at: now - 500, is_top100: true,
+            });
+        }
+        let mut adapt = AdaptiveState { schema_version: ADAPT_SCHEMA_VERSION, ..Default::default() };
+        adapt.skill_dan_offset.insert("cj".to_string(), 0.25); // artificial boost must NOT hide real CJ gap
+        adapt.skill_dan_updated_at.insert("cj".to_string(), now);
+
+        let (plan_plain, _, _) = build_practice_plan_with_maps(
+            &scores, &HashMap::new(), &dans, &meta, &styles, &HashSet::new(), &HashSet::new(),
+            None, now, None, Some((Some((10.5, "RC 10+".into())), Some((9.5, "LN 9+".into())))), None, None,
+        );
+        let (plan_adapt, _, _) = build_practice_plan_with_maps(
+            &scores, &HashMap::new(), &dans, &meta, &styles, &HashSet::new(), &HashSet::new(),
+            None, now, Some(&adapt), Some((Some((10.5, "RC 10+".into())), Some((9.5, "LN 9+".into())))), None, None,
+        );
+        let cj_plain = plan_plain.priorities.iter().find(|p| p.skill == "cj").unwrap();
+        let cj_adapt = plan_adapt.priorities.iter().find(|p| p.skill == "cj").unwrap();
+        let js_adapt = plan_adapt.priorities.iter().find(|p| p.skill == "js").unwrap();
+        assert!(cj_adapt.priority_score > js_adapt.priority_score, "weaker CJ must rank above JS");
+        assert!((cj_adapt.priority_score - cj_plain.priority_score).abs() < 1e-6, "offset must not alter priority_score");
+
+        // LN release issue triggers double reaction: higher priority + lower target Dan.
+        let mut sig = ReplayAdaptationSignals::default();
+        sig.ln_release_issue = 0.8;
+        sig.ln_release_priority_boost = 14.4;
+        sig.ln_release_dan_nudge = -0.144;
+        let (plan_ln_bad, _, _) = build_practice_plan_with_maps(
+            &scores, &HashMap::new(), &dans, &meta, &styles, &HashSet::new(), &HashSet::new(),
+            None, now, None, Some((Some((10.5, "RC 10+".into())), Some((9.5, "LN 9+".into())))), Some(&sig), None,
+        );
+        let ln_plain = plan_plain.priorities.iter().find(|p| p.skill == "ln").unwrap();
+        let ln_bad = plan_ln_bad.priorities.iter().find(|p| p.skill == "ln").unwrap();
+        assert!(ln_bad.priority_score > ln_plain.priority_score + 10.0);
+        assert!(ln_bad.comfort_dan < ln_plain.comfort_dan);
+    }
+
+    #[test]
+    fn load_replay_analyzer_cue_does_not_deadlock_with_rows() {
+        let db = Database::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        db.upsert_beatmap(&mk_bm_rec(7701, "js", 120.0, 0.02, false)).unwrap();
+        let mut d = mk_dan_rec(7701, 10.5, "10+");
+        d.msd_json = r#"[["Jumpstream",21.0],["Stamina",21.5],["Overall",21.5]]"#.to_string();
+        db.upsert_dan_estimate(&d).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for i in 0..12 {
+                let sha = format!("{i:064x}");
+                conn.execute(
+                    "INSERT INTO replay_diagnostics (
+                        sha256, beatmap_md5, beatmap_id, played_at, rate_pct, unmatched_tap_pct,
+                        ln_ratio, pause_count, acc_hdr, first_half_acc, second_half_acc,
+                        first_half_miss, second_half_miss, ln_has_separate, hold_count,
+                        ln_head_bad, ln_head_miss, ln_tail_bad, ln_tail_miss, analyzed_at
+                    ) VALUES (?1,'m',7701,?2,100,0.5,0.02,0,96.0,97.5,95.2,2,8,0,0,0,0,0,0,?2)",
+                    rusqlite::params![sha, now - 100 - i],
+                ).unwrap();
+            }
+        }
+        let cue = load_replay_analyzer_cue(&db).expect("should return cue without deadlock");
+        assert_eq!(cue.sample_plays, 12);
+        assert!(cue.stamina_nudge_active);
+        assert!(cue.stamina_weakness > 0.5);
+    }
+
+    #[test]
+    fn calibrated_ln_release_thresholds() {
+        // Low ln_ratio (0.10) with 9ms split -> FALSE
+        assert!(!is_ln_release_issue_replay(true, 40, 0.10, 1, 0, 5, 0, Some(0.0), Some(-9.0), 0, 0, 4, 0));
+        // Clean 98.3% run with 7ms split and no tail errors -> FALSE
+        assert!(!is_ln_release_issue_replay(true, 100, 0.40, 0, 0, 1, 0, Some(0.0), Some(-7.0), 0, 0, 1, 0));
+        // High ln_ratio (0.40) with 2x tail bad -> TRUE
+        assert!(is_ln_release_issue_replay(true, 120, 0.40, 5, 1, 14, 2, Some(0.0), Some(-3.0), 2, 1, 8, 2));
+        // Median split >= 12ms WITH real tail errors -> TRUE
+        assert!(is_ln_release_issue_replay(true, 120, 0.40, 1, 0, 5, 0, Some(0.0), Some(-13.0), 0, 0, 2, 0));
+    }
+
+    #[test]
+    fn calibrated_mashing_levels_and_panic_segment() {
+        assert_eq!(classify_mashing_level(0.4, false), 0);
+        assert_eq!(classify_mashing_level(0.6, false), 1);
+        assert_eq!(classify_mashing_level(0.95, false), 2);
+        assert_eq!(classify_mashing_level(0.2, true), 2);
+    }
+
+    #[test]
+    fn v2_stamina_norm_and_pattern_bursts_drive_signals() {
+        let db = Database::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        db.upsert_beatmap(&mk_bm_rec(8801, "cj", 120.0, 0.02, false)).unwrap();
+        let mut d = mk_dan_rec(8801, 10.0, "10");
+        d.msd_json = r#"[["Chordjack",20.0],["Stream",16.0],["Overall",20.0]]"#.to_string();
+        db.upsert_dan_estimate(&d).unwrap();
+        let mut dan_map = HashMap::new();
+        dan_map.insert((8801, 100), d);
+        let bms: HashMap<i64, _> = db.list_beatmaps().unwrap().into_iter().map(|b| (b.beatmap_id, b)).collect();
+
+        let bursts = r#"[{"start_sec":12,"len_sec":1.0,"miss_count":5,"seg_idx":2,"dominant_patterns":["chordjack"],"nps":18,"near_pause":false,"ln_miss_count":0},{"start_sec":40,"len_sec":1.0,"miss_count":6,"seg_idx":6,"dominant_patterns":["tech"],"nps":18,"near_pause":true,"ln_miss_count":0}]"#;
+        let segs_panic = r#"[
+            {"seg_idx":0,"start_sec":0,"end_sec":6,"real_sec":6,"notes":100,"nps":16.7,"ln_ratio":0,"has_pause_or_break":false,"acc":94,"miss_count":4,"bad_count":2,"judged_count":100,"unmatched_taps":4,"dominant_patterns":["chordjack"],"pattern_weights":{}},
+            {"seg_idx":1,"start_sec":6,"end_sec":12,"real_sec":6,"notes":100,"nps":16.7,"ln_ratio":0,"has_pause_or_break":false,"acc":98,"miss_count":0,"bad_count":0,"judged_count":100,"unmatched_taps":0,"dominant_patterns":["js"],"pattern_weights":{}},
+            {"seg_idx":2,"start_sec":12,"end_sec":18,"real_sec":6,"notes":100,"nps":16.7,"ln_ratio":0,"has_pause_or_break":false,"acc":98,"miss_count":0,"bad_count":0,"judged_count":100,"unmatched_taps":0,"dominant_patterns":["js"],"pattern_weights":{}},
+            {"seg_idx":3,"start_sec":18,"end_sec":24,"real_sec":6,"notes":100,"nps":16.7,"ln_ratio":0,"has_pause_or_break":false,"acc":98,"miss_count":0,"bad_count":0,"judged_count":100,"unmatched_taps":0,"dominant_patterns":["js"],"pattern_weights":{}},
+            {"seg_idx":4,"start_sec":24,"end_sec":30,"real_sec":6,"notes":100,"nps":16.7,"ln_ratio":0,"has_pause_or_break":false,"acc":98,"miss_count":0,"bad_count":0,"judged_count":100,"unmatched_taps":0,"dominant_patterns":["js"],"pattern_weights":{}}
+        ]"#;
+        {
+            let conn = db.conn.lock().unwrap();
+            // v2 replay with diffspike (stamina_norm_delta_acc = NULL) should NOT count as stamina drop!
+            conn.execute(
+                "INSERT INTO replay_diagnostics (
+                    sha256, beatmap_md5, beatmap_id, played_at, rate_pct, unmatched_tap_pct,
+                    ln_ratio, pause_count, acc_hdr, first_half_acc, second_half_acc,
+                    first_half_miss, second_half_miss, ln_has_separate, hold_count,
+                    ln_head_bad, ln_head_miss, ln_tail_bad, ln_tail_miss, analyzed_at,
+                    analyzer_version, segments_json, miss_bursts_json, stamina_norm_delta_acc
+                ) VALUES (?1,'m',8801,?2,100,0.3,0.02,0,93.0,98.0,92.0,1,12,0,0,0,0,0,0,?2,2,?3,?4,NULL)",
+                rusqlite::params![format!("{:064x}", 10), now - 50, segs_panic, bursts],
+            ).unwrap();
+        }
+        let sig = load_replay_adaptation_signals(&db, &bms, &dan_map, now - 86_400);
+        assert_eq!(sig.stamina_drop_count, 0, "diffspike must not trigger stamina drop");
+        assert!(sig.mash_flag_by_beatmap.contains(&(8801, 100)), "panic segment must flag mash");
+        assert!(sig.pattern_priority_boost.get("cj").copied().unwrap_or(0.0) > 0.0);
+        assert!(sig.pattern_priority_boost.get("tech").is_none(), "near_pause burst must be ignored");
+    }
+
+    #[test]
+    fn normalized_bursts_and_mashing_stats_stay_consistent() {
+        let db = Database::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        db.upsert_beatmap(&mk_bm_rec(8901, "js", 120.0, 0.02, false)).unwrap();
+        db.upsert_beatmap(&mk_bm_rec(8902, "speedjack", 120.0, 0.02, false)).unwrap();
+        let mut d_js = mk_dan_rec(8901, 10.5, "10+");
+        d_js.msd_json = r#"[["Jumpstream",21.0],["Overall",21.0]]"#.to_string();
+        let mut d_sj = mk_dan_rec(8902, 9.5, "9+");
+        d_sj.msd_json = r#"[["Jack",19.0],["Overall",19.0]]"#.to_string();
+        db.upsert_dan_estimate(&d_js).unwrap();
+        db.upsert_dan_estimate(&d_sj).unwrap();
+        let mut dan_map = HashMap::new();
+        dan_map.insert((8901, 100), d_js);
+        dan_map.insert((8902, 100), d_sj);
+        let bms: HashMap<i64, _> = db.list_beatmaps().unwrap().into_iter().map(|b| (b.beatmap_id, b)).collect();
+
+        let mk_segs = |pat: &str, count: usize, panic_idx: Option<usize>| -> String {
+            let v: Vec<serde_json::Value> = (0..count).map(|i| {
+                let unm = if panic_idx == Some(i) { 4 } else { 0 };
+                serde_json::json!({
+                    "seg_idx": i, "start_sec": i as f64 * 6.0, "end_sec": (i + 1) as f64 * 6.0,
+                    "real_sec": 6.0, "notes": 100, "nps": 16.7, "ln_ratio": 0.0,
+                    "has_pause_or_break": false, "acc": 97.8, "miss_count": 0, "bad_count": 0,
+                    "judged_count": 100, "unmatched_taps": unm, "dominant_patterns": [pat],
+                    "pattern_weights": {}
+                })
+            }).collect();
+            serde_json::to_string(&v).unwrap()
+        };
+        let mk_bursts = |pat: &str, count: usize| -> String {
+            let v: Vec<serde_json::Value> = (0..count).map(|i| {
+                serde_json::json!({
+                    "start_sec": i as f64 * 3.0, "len_sec": 0.8, "miss_count": 4,
+                    "seg_idx": 0, "dominant_patterns": [pat], "nps": 16.7,
+                    "near_pause": false, "ln_miss_count": 0
+                })
+            }).collect();
+            serde_json::to_string(&v).unwrap()
+        };
+
+        {
+            let conn = db.conn.lock().unwrap();
+            // 10 clean high-volume JS replays: 100 windows total, only 1 burst total -> 1.0/100
+            for i in 0..10 {
+                let bursts = if i == 0 { mk_bursts("js", 1) } else { "[]".to_string() };
+                conn.execute(
+                    "INSERT INTO replay_diagnostics (
+                        sha256, beatmap_md5, beatmap_id, played_at, rate_pct, unmatched_tap_pct,
+                        ln_ratio, pause_count, acc_hdr, first_half_acc, second_half_acc,
+                        first_half_miss, second_half_miss, ln_has_separate, hold_count,
+                        ln_head_bad, ln_head_miss, ln_tail_bad, ln_tail_miss, analyzed_at,
+                        analyzer_version, segments_json, miss_bursts_json
+                    ) VALUES (?1,'m',8901,?2,100,0.10,0.02,0,97.8,97.8,97.8,0,0,0,0,0,0,0,0,?2,2,?3,?4)",
+                    rusqlite::params![format!("{:064x}", 100 + i), now - 50 - i, mk_segs("js", 10, None), bursts],
+                ).unwrap();
+            }
+            // 1 soft-warn JS replay (0.6%)
+            conn.execute(
+                "INSERT INTO replay_diagnostics (
+                    sha256, beatmap_md5, beatmap_id, played_at, rate_pct, unmatched_tap_pct,
+                    ln_ratio, pause_count, acc_hdr, first_half_acc, second_half_acc,
+                    first_half_miss, second_half_miss, ln_has_separate, hold_count,
+                    ln_head_bad, ln_head_miss, ln_tail_bad, ln_tail_miss, analyzed_at,
+                    analyzer_version, segments_json, miss_bursts_json
+                ) VALUES (?1,'m',8901,?2,100,0.60,0.02,0,96.5,96.5,96.5,1,1,0,0,0,0,0,0,?2,2,?3,'[]')",
+                rusqlite::params![format!("{:064x}", 200), now - 40, mk_segs("js", 10, None)],
+            ).unwrap();
+            // 1 rare Speedjack replay: 10 windows, 4 bursts (40/100!) + 1 panic window -> hard mash
+            conn.execute(
+                "INSERT INTO replay_diagnostics (
+                    sha256, beatmap_md5, beatmap_id, played_at, rate_pct, unmatched_tap_pct,
+                    ln_ratio, pause_count, acc_hdr, first_half_acc, second_half_acc,
+                    first_half_miss, second_half_miss, ln_has_separate, hold_count,
+                    ln_head_bad, ln_head_miss, ln_tail_bad, ln_tail_miss, analyzed_at,
+                    analyzer_version, segments_json, miss_bursts_json
+                ) VALUES (?1,'m',8902,?2,100,0.20,0.02,0,95.0,95.0,95.0,2,2,0,0,0,0,0,0,?2,2,?3,?4)",
+                rusqlite::params![format!("{:064x}", 201), now - 30, mk_segs("speedjack", 10, Some(2)), mk_bursts("speedjack", 4)],
+            ).unwrap();
+        }
+
+        let sig = load_replay_adaptation_signals(&db, &bms, &dan_map, now - 86_400);
+        let js_boost = sig.pattern_priority_boost.get("js").copied().unwrap_or(0.0);
+        let sj_boost = sig.pattern_priority_boost.get("speedjack").copied().unwrap_or(0.0);
+        assert!(js_boost < 0.01, "clean frequent JS should not get burst boost, got {js_boost}");
+        assert!(sj_boost >= 8.0, "rare choke speedjack should get strong boost, got {sj_boost}");
+        assert_eq!(sig.top_choke_patterns.first().map(String::as_str), Some("speedjack"));
+        assert_eq!(sig.mashing_hard_plays, 1);
+        assert_eq!(sig.mashing_soft_plays, 1);
+        assert_eq!(sig.panic_windows_total, 1);
+        assert_eq!(sig.mashing_hard_by_skill.get("speedjack").copied().unwrap_or(0), 1);
+        assert_eq!(sig.panic_windows_by_skill.get("speedjack").copied().unwrap_or(0), 1);
+
+        let cue = load_replay_analyzer_cue(&db).expect("cue should load");
+        assert_eq!(cue.mashing_hard_plays_count, sig.mashing_hard_plays);
+        assert_eq!(cue.mashing_soft_plays_count, sig.mashing_soft_plays);
+        assert_eq!(cue.panic_windows_total, sig.panic_windows_total);
     }
 }

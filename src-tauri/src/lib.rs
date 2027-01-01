@@ -21,7 +21,7 @@ use lucky_map::{check_lucky_run_live, get_lucky_state, LuckyStatePayload};
 use osu_api::OsuClient;
 use player_profiler::{recompute_skill_profiles, sync_player_scores, sync_recent_scores_only};
 use pp_push::{
-    query_dan_browser, query_discover_cached_advanced, recommend_pp_farm_with_mode,
+    query_dan_browser, query_discover_cached_advanced, recommend_pp_farm_with_rank_mode,
     recommend_push_with_mode_and_cache, recover_meta_from_osu_file, DanBrowserResult,
     PpFarmResult, PushResult, DEFAULT_MAX_DURATION_SEC,
 };
@@ -640,6 +640,7 @@ async fn get_pp_farm_recommendations(
     max_duration_sec: Option<i32>,
     limit: Option<usize>,
     form_mode: Option<String>,
+    rank_mode: Option<String>,
     mood: Option<String>,
 ) -> Result<PpFarmResult, String> {
     let _ = mood;
@@ -651,7 +652,11 @@ async fn get_pp_farm_recommendations(
     let mood_sr_offset = Some(0.0);
     let osu_cache_dir = state.data_dir.join("osu_cache");
     let req_limit = limit.unwrap_or(24);
-    let mut res = recommend_pp_farm_with_mode(
+    let eff_rank_mode = match rank_mode.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("max_pp") | Some("raw") | Some("legacy") => "max_pp",
+        _ => "personal",
+    };
+    let mut res = recommend_pp_farm_with_rank_mode(
         &state.db,
         only_new_unplayed.unwrap_or(false),
         include_stamina_traps.unwrap_or(false),
@@ -667,6 +672,7 @@ async fn get_pp_farm_recommendations(
             _ => Some("recent"),
         },
         mood_sr_offset,
+        Some(eff_rank_mode),
     )?;
     let mut seen_pp_sets = std::collections::HashSet::new();
     res.items.retain(|it| it.beatmapset_id <= 0 || seen_pp_sets.insert(it.beatmapset_id));
@@ -2432,6 +2438,7 @@ pub fn run() {
             replay_diag::mark_replay_checked,
             replay_diag::save_replay_diagnostic,
             replay_diag::get_replay_diagnostics_summary,
+            replay_diag::get_replay_detail,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

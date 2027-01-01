@@ -317,8 +317,31 @@ pub fn build_progress_report_from_data(
     ProgressReport { total_scores: scores.len(), total_passed, total_weeks: weeks.len(), acc_delta, sr_delta, dan_delta, ma_delta, total_maps_with_retries, improved_maps_count, weeks, retry_summaries }
 }
 
+fn load_exact_replay_rates(db: &Database) -> HashMap<i64, i32> {
+    let mut map = HashMap::new();
+    let Ok(conn) = db.conn.lock() else { return map; };
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT online_id, rate_pct FROM replay_diagnostics
+         WHERE online_id IS NOT NULL AND online_id > 0 AND rate_pct > 0",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?))) {
+            for (oid, rp) in rows.flatten() {
+                map.insert(oid, rp);
+            }
+        }
+    }
+    map
+}
+
 pub fn get_progress_report(db: &Database) -> Result<ProgressReport, String> {
-    let scores = db.list_player_scores().map_err(|e| format!("Blad odczytu wynikow: {e}"))?;
+    let replay_rates = load_exact_replay_rates(db);
+    let mut scores = db.list_player_scores().map_err(|e| format!("Blad odczytu wynikow: {e}"))?;
+    // Display-only rate override from matched .osr replay (raw player_scores table stays untouched).
+    for s in &mut scores {
+        if let Some(&rp) = replay_rates.get(&s.score_id) {
+            s.rate_pct = rp;
+        }
+    }
     let mut metrics_map = HashMap::new();
     for m in db.list_all_beatmap_rate_metrics().unwrap_or_default() { metrics_map.insert((m.beatmap_id, m.rate_pct), m); }
     let mut dan_map = HashMap::new();
@@ -336,6 +359,7 @@ pub fn get_progress_report(db: &Database) -> Result<ProgressReport, String> {
     Ok(build_progress_report_from_data(&scores, &metrics_map, &dan_map, &style_map, &ln_map, &meta_map))
 }
 pub fn get_map_attempt_history(db: &Database, beatmap_id: i64) -> Result<MapAttemptHistory, String> {
+    let replay_rates = load_exact_replay_rates(db);
     let scores = db
         .list_player_scores()
         .map_err(|e| format!("Blad odczytu wynikow: {e}"))?;
@@ -344,12 +368,13 @@ pub fn get_map_attempt_history(db: &Database, beatmap_id: i64) -> Result<MapAtte
         .filter(|s| s.beatmap_id == beatmap_id)
         .map(|s| {
             let ma_ratio = score_ma_ratio(&s);
+            let display_rate = replay_rates.get(&s.score_id).copied().unwrap_or(s.rate_pct);
             AttemptRow {
                 score_id: s.score_id,
                 played_at: s.played_at,
                 passed: s.passed,
                 mods_json: s.mods_json,
-                rate_pct: s.rate_pct,
+                rate_pct: display_rate,
                 n320: s.n320,
                 n300: s.n300,
                 n200: s.n200,

@@ -11,6 +11,9 @@ import {
   simulateManiaReplayJudgements,
 } from "../vendor/replay-judge/mania-replay-judgement";
 import { decodeStableManiaReplayFrames } from "../vendor/replay-judge/stable-frames";
+import { buildSegmentAndDetailMetrics, type UnmatchedTapEvent } from "./replaySegmentMetrics";
+
+const CURRENT_ANALYZER_VERSION = 3;
 
 interface WorkerRequest {
   sha256: string;
@@ -78,6 +81,11 @@ interface WorkerOk {
     ln_tail_bad: number;
     ln_tail_miss: number;
     pause_count: number;
+    analyzer_version: number;
+    segments_json: string;
+    miss_bursts_json: string;
+    col_stats_json: string;
+    ln_detail_json: string | null;
   };
 }
 
@@ -299,6 +307,7 @@ function analyze(req: WorkerRequest): WorkerOk | WorkerSkip {
   const rate = ruleset.speedMultiplier > 0 ? ruleset.speedMultiplier : 1;
 
   const offsetsReal: number[] = [];
+  const colOffsetsReal: number[][] = [[], [], [], []];
   const headOff: number[] = [];
   const tailOff: number[] = [];
   let headBad = 0, headMiss = 0, tailBad = 0, tailMiss = 0;
@@ -317,6 +326,7 @@ function analyze(req: WorkerRequest): WorkerOk | WorkerSkip {
     const offR = ev.offsetMs / rate;
     if (ev.judgment <= 5 && Number.isFinite(offR)) {
       offsetsReal.push(offR);
+      if (ev.column >= 0 && ev.column < 4) colOffsetsReal[ev.column].push(offR);
       if (ev.part === "hold-head") headOff.push(offR);
       if (ev.part === "hold-tail") tailOff.push(offR);
     }
@@ -356,6 +366,8 @@ function analyze(req: WorkerRequest): WorkerOk | WorkerSkip {
   };
 
   let unmatchedTaps = 0;
+  const unmatchedByCol: number[] = [0, 0, 0, 0];
+  const unmatchedEvents: UnmatchedTapEvent[] = [];
   for (let col = 0; col < 4; col++) {
     const colNotes = notes
       .filter((n: any) => n.column === col)
@@ -386,6 +398,8 @@ function analyze(req: WorkerRequest): WorkerOk | WorkerSkip {
       if (segStart < firstNoteTime - windows.miss || segStart > lastNoteEnd + windows.miss) continue;
       if (!isNearAnyNote(segStart)) continue;
       unmatchedTaps++;
+      unmatchedByCol[col]++;
+      unmatchedEvents.push({ col, time: segStart });
     }
   }
   const unmatchedTapPct = notes.length > 0 ? (unmatchedTaps / notes.length) * 100 : 0;
@@ -397,6 +411,25 @@ function analyze(req: WorkerRequest): WorkerOk | WorkerSkip {
   const colMissArr = hasRd ? [] : [0, 1, 2, 3].map((c) => colCounts[c][6]);
 
   const lnHasSeparate = holdsCount >= 30 && headEvents > 0 && tailEvents > 0 && combinedEvents === 0;
+  const detail = buildSegmentAndDetailMetrics({
+    notes,
+    timingPoints: chart.timingPoints,
+    scrollVelocities: chart.scrollVelocities,
+    breakPeriods: chart.breakPeriods,
+    pauses: Array.isArray(meta.pauses) ? meta.pauses : [],
+    simEvents: sim.events,
+    unmatchedEvents,
+    unmatchedByCol,
+    colCounts,
+    colOffsetsReal,
+    headOffsetsReal: headOff,
+    tailOffsetsReal: tailOff,
+    rate,
+    hasRd,
+    lnHasSeparate,
+    accuracyMode: ruleset.accuracyMode,
+    calculateAccuracy: calculateReplayAccuracy,
+  });
   const oidClean = onlineId && onlineId !== "-1" ? onlineId : (meta.online_id != null ? String(meta.online_id) : null);
 
   return {
@@ -448,6 +481,11 @@ function analyze(req: WorkerRequest): WorkerOk | WorkerSkip {
       ln_tail_bad: lnHasSeparate ? tailBad : 0,
       ln_tail_miss: lnHasSeparate ? tailMiss : 0,
       pause_count: Array.isArray(meta.pauses) ? meta.pauses.length : 0,
+      analyzer_version: CURRENT_ANALYZER_VERSION,
+      segments_json: JSON.stringify(detail.segments),
+      miss_bursts_json: JSON.stringify(detail.missBursts),
+      col_stats_json: JSON.stringify(detail.colStats),
+      ln_detail_json: detail.lnDetail ? JSON.stringify(detail.lnDetail) : null,
     },
   };
 }

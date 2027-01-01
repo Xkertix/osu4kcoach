@@ -3974,7 +3974,7 @@ dependencies = [
 
 [[package]]
 name = "taktix-4k-mania"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "base64 0.22.1",
  "chrono",

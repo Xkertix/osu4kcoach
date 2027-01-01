@@ -201,6 +201,9 @@ export interface PpFarmItem {
   in_lazer_library: boolean;
   is_new_unplayed: boolean;
   peer_count?: number;
+  replay_fit_mult?: number;
+  smoothness_mult?: number;
+  personal_badge?: string | null;
   meta: BeatmapCacheMeta | null;
 }
 
