@@ -39,7 +39,7 @@
     </td>
     <td width="50%" align="center">
       <img width="100%" alt="Push & PP — PP Farm" src="docs/screenshots/pp-farm.jpg" />
-      <br /><sub><b>PP Farm</b> — Personal Fit / Max PP, Current Form / Top 100 &amp; ΔPP</sub>
+      <br /><sub><b>PP Farm</b> — For me / Max PP, Current Form / Top 100 &amp; ΔPP</sub>
     </td>
   </tr>
   <tr>
@@ -72,15 +72,15 @@
 
 | Area | What it does |
 | --- | --- |
-| **Warm-up** | 3-stage ramp-up matched to your comfort SR (clean Stage 1 without LN) with live progress gates and per-skill badges (`JS`, `HS`, `STREAM`, `TECH`, `CJ`, `LN`). |
+| **Warm-up** | 3-stage ramp-up matched to your comfort SR (low-LN Stage 1: `<25%` LN, no CJ or stamina traps) with live progress gates and per-skill badges (`JS`, `HS`, `STREAM`, `TECH`, `CJ`, `LN`). |
 | **Training** | Daily full session (`FOCUS` → `PUSH` → `FINISHER`) with focus rotation, 14-day beatmapset deduplication, strict session timestamp tracking (`created_at`), unified **`±0.25 Dan`** adaptive form cap with **14-day exponential decay**, exact-rate MSD component weighting, dedicated LN baseline (`>=25%` LN), mashing/panic upward-bump brake, and improved style resolution (no false `CJ` tag when non-jack skills dominate). |
 | **Map Details Modal** | Click anywhere on a map card to inspect cover art, 2-column sibling 4K difficulty switcher, `DAN EST.`, `OVERALL` + all 7 MSD values, `PP` (`95/97/98/99%`), live rate switching (`0.75×` / `1.00×` / `1.50×`), honest **`(from 1.00×)`** fallback note when exact-rate MSD isn't cached yet, note density chart, and your local score history. |
 | **Style Mix Bars** | Multi-color 3px proportion bar with percentage breakdown (e.g. `JS 44% · Stam 38% · Tech 11%`) powered by real `msd_json` ratings with smart fallback when unavailable. |
-| **PP Farm & Records** | *Current Form* and *Top 100 Records* with **`Personal Fit`** (default — powered by difficulty-weighted v3 replay diagnostics plus density-spike and missing-MSD smoothness guards) alongside classic **`Max PP`**, `ΔPP` replacement estimates, resolved-style filtering, and `Only new (unplayed)` filtering. |
+| **PP Farm & Records** | *Current Form* and *Top 100* with **`For me`** *(personal fit, default — powered by 30d difficulty-weighted v3 replay diagnostics plus density-spike and missing-MSD smoothness guards)* alongside classic **`Max PP`**, `ΔPP` replacement estimates, resolved-style filtering, and `Unplayed only` filtering. |
 | **Dans Browser** | Built-in `mania-tracker` / `dan-calc` & `MinaCalc` ratings with a consistent `45%` Rice/LN split and filterable difficulty tiers. |
-| **Replay Diagnostics (`.osr`) v3** | 6-second real-time window slicing, per-window pattern classification (`Stream / JS / HS / CJ / Speedjack / Tech / LN`), multi-row miss-burst detection (`>=2` rows), equal-density stamina normalization (diffspike-proof), LN `early` vs `late` & short vs long hold analysis, full `K1–K4` metrics (`acc / miss / offset / std / unmatched`), difficulty & fatigue-day weighting (`push` / `easy` / `fatigue`), background auto-reanalysis, and the clickable **Replay Inspector** SVG timeline. |
+| **Replay Diagnostics (`.osr`) v3** | `30d / 90d / All` filtering, 6-second real-time window slicing, per-window pattern classification (`Stream / JS / HS / CJ / Speedjack / Tech / LN`), multi-row miss-burst detection (`>=2` rows), equal-density stamina normalization (diffspike-proof), LN `early` vs `late` & short vs long hold analysis, full `K1–K4` metrics (`acc / miss / offset / std / unmatched`), difficulty & fatigue-day weighting (`push` / `easy` / `fatigue`), background auto-reanalysis, and the clickable **Replay Inspector** SVG timeline. |
 | **Progress / Before → Now** | Weekly trends and attempt comparisons with read-only exact `.osr` rate override when the API omits `speed_change` (without mutating `player_scores`). |
-| **Discovery & Tools** | *Discover*, *Weekly New* (`7d` / `14d`), *Push* (`1.00×`), *Rate Adjust*, *Lucky Map*, *Similar Maps*, *Queue & Search* with audio previews and live `NEW → Downloaded → Cleared` badges. |
+| **Discovery & Tools** | *Discover* (`Only new (unplayed)`), *New* (`7d` / `14d`), *Push (new)* (`1.00×`), *Rate Adjust*, *Lucky Map*, *Similar Maps*, and *Search & Queue* with audio previews and live `NEW → Downloaded → Cleared` badges. |
 
 ---
 
@@ -104,7 +104,7 @@
 
 ## First Launch
 
-1. Click **Connect with osu!** for 1-click OAuth via your browser *(manual **Client ID / Client Secret** entry is still available as an optional fallback)*.
+1. Click **Connect with osu! (1 click)** for OAuth via your browser *(manual **Client ID / Client Secret** entry is still available as an optional fallback)*.
 2. Let the app scan your local **`osu!lazer`** library and sync your recent/best 4K scores.
 3. All keys, OAuth tokens, and SQLite data stay **locally on your PC**.
 
