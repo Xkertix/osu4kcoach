@@ -95,7 +95,8 @@ export const PracticePlanTab: React.FC<{
     }
   });
   const [fullSession, setFullSession] = useState<FullSessionPlan | null>(null);
-  const [loadingSession, setLoadingSession] = useState<boolean>(true);
+  const [readingSession, setReadingSession] = useState<boolean>(true);
+  const [buildingSession, setBuildingSession] = useState<boolean>(false);
   const [sessionGen, setSessionGen] = useState<number>(0);
   const [rerollingKey, setRerollingKey] = useState<string | null>(null);
   const [todayStats, setTodayStats] = useState<TodayMiniStats | null>(null);
@@ -104,6 +105,8 @@ export const PracticePlanTab: React.FC<{
   const onNotifyRef = useRef(onNotify);
   const onSyncRef = useRef(onSyncBeforeNewSession);
   const loadReqIdRef = useRef(0);
+  const userChangedFocusRef = useRef(false);
+  const skipNextFocusEffectRef = useRef(false);
   useEffect(() => { langRef.current = lang; }, [lang]);
   useEffect(() => { onNotifyRef.current = onNotify; }, [onNotify]);
   useEffect(() => { onSyncRef.current = onSyncBeforeNewSession; }, [onSyncBeforeNewSession]);
@@ -128,23 +131,36 @@ export const PracticePlanTab: React.FC<{
 
   const loadSess = useCallback(async (lk: "short" | "normal" | "long", fk: string, force: boolean) => {
     const reqId = ++loadReqIdRef.current;
-    setLoadingSession(true);
+    if (force) {
+      setReadingSession(false);
+      setBuildingSession(true);
+    } else {
+      setReadingSession(true);
+    }
     try {
       const ov = fk === "auto" ? null : fk;
       if (!force) {
         const existing = await invoke<FullSessionPlan | null>("read_full_session_plan").catch(() => null);
         if (loadReqIdRef.current !== reqId) return;
-        if (
-          existing &&
-          existing.created_date === localTodayIso() &&
-          existing.length_mode === lk &&
-          (existing.focus_override ?? null) === ov &&
-          existing.items.length > 0 &&
-          (existing.priorities?.length ?? 0) > 0
-        ) {
+        const hasTodayData =
+          Boolean(existing) &&
+          existing!.created_date === localTodayIso() &&
+          existing!.length_mode === lk &&
+          existing!.items.length > 0 &&
+          (existing!.priorities?.length ?? 0) > 0;
+        const exactFocusMatch = hasTodayData && (existing!.focus_override ?? null) === ov;
+        const startupAdoptFocus =
+          hasTodayData && !userChangedFocusRef.current && existing!.focus_override != null;
+        if (exactFocusMatch || startupAdoptFocus) {
+          if (startupAdoptFocus && existing!.focus_override && existing!.focus_override !== fk) {
+            skipNextFocusEffectRef.current = true;
+            setFocus(existing!.focus_override);
+          }
           setFullSession(existing);
           return;
         }
+        setReadingSession(false);
+        setBuildingSession(true);
       }
       const syncSucceeded = onSyncRef.current ? await onSyncRef.current() : true;
       if (loadReqIdRef.current !== reqId) return;
@@ -167,12 +183,19 @@ export const PracticePlanTab: React.FC<{
       }
     } finally {
       if (loadReqIdRef.current === reqId) {
-        setLoadingSession(false);
+        setReadingSession(false);
+        setBuildingSession(false);
       }
     }
   }, []);
 
-  useEffect(() => { void loadSess(lengthMode, focus, false); }, [lengthMode, focus, loadSess]);
+  useEffect(() => {
+    if (skipNextFocusEffectRef.current) {
+      skipNextFocusEffectRef.current = false;
+      return;
+    }
+    void loadSess(lengthMode, focus, false);
+  }, [lengthMode, focus, loadSess]);
   useEffect(() => {
     void invoke<TodayMiniStats>("get_session_and_streak_stats").then(setTodayStats).catch(() => {});
     void invoke<WarmupStateMini>("get_warmup_state").then(setWarmupState).catch(() => {});
@@ -217,11 +240,11 @@ export const PracticePlanTab: React.FC<{
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <div className="pill-group">{([["short", "~20m"], ["normal", "~40m"], ["long", "~60m"]] as const).map(([id, lbl]) => (<button key={id} type="button" className={`pill-btn ${lengthMode === id ? "active" : ""}`} onClick={() => { try { window.localStorage.setItem("taktix_fs_length_mode", id); } catch {} setLengthMode(id); }}>{lbl}</button>))}</div>
-          <select value={focus} onChange={(e) => setFocus(e.target.value)} style={{ padding: "6px 10px", borderRadius: 8, background: "#231e33", color: "#fff", border: "1px solid rgba(255,255,255,0.14)", fontSize: 12.5 }}>
+          <select value={focus} onChange={(e) => { userChangedFocusRef.current = true; setFocus(e.target.value); }} style={{ padding: "6px 10px", borderRadius: 8, background: "#231e33", color: "#fff", border: "1px solid rgba(255,255,255,0.14)", fontSize: 12.5 }}>
             <option value="auto">{lang === "en" ? "Auto (rotate weak skills)" : "Auto (rotacja s\u0142abszych)"}</option>
             <option value="stream">Stream / Speed</option><option value="js">Jumpstream (JS)</option><option value="hs">Handstream (HS)</option><option value="cj">Chordjack (CJ)</option><option value="speedjack">Speedjack</option><option value="tech">Tech</option><option value="ln">{lang === "en" ? "LN (Holds)" : "LN (Holdy)"}</option>
           </select>
-          <button type="button" className="btn-primary" disabled={loadingSession} onClick={() => void loadSess(lengthMode, focus, true)}>{loadingSession ? <Loader2 size={14} style={{ animation: "spin 1s linear infinite" }} /> : <RefreshCw size={14} />}{lang === "en" ? "New session" : "Nowa sesja"}</button>
+          <button type="button" className="btn-primary" disabled={buildingSession} onClick={() => void loadSess(lengthMode, focus, true)}>{buildingSession ? <Loader2 size={14} style={{ animation: "spin 1s linear infinite" }} /> : <RefreshCw size={14} />}{lang === "en" ? "New session" : "Nowa sesja"}</button>
         </div>
       </div>
 
@@ -232,8 +255,15 @@ export const PracticePlanTab: React.FC<{
         </div>
       )}
 
-      {loadingSession && !fullSession ? (
-        <div className="warmup-bar" style={{ justifyContent: "center", padding: 36, gap: 10 }}><Loader2 size={18} style={{ animation: "spin 1s linear infinite" }} /><span>{lang === "en" ? "Building today's full session..." : "Uk\u0142adam pe\u0142n\u0105 sesj\u0119 na dzi\u015b..."}</span></div>
+      {(readingSession || buildingSession) && !fullSession ? (
+        <div className="warmup-bar" style={{ justifyContent: "center", padding: 36, gap: 10 }}>
+          <Loader2 size={18} style={{ animation: "spin 1s linear infinite" }} />
+          <span>
+            {buildingSession
+              ? (lang === "en" ? "Building today's full session..." : "Uk\u0142adam pe\u0142n\u0105 sesj\u0119 na dzi\u015b...")
+              : (lang === "en" ? "Loading today's session..." : "Wczytuj\u0119 dzisiejsz\u0105 sesj\u0119...")}
+          </span>
+        </div>
       ) : fullSession && (
         <>
           <div className="warmup-bar" style={{ flexDirection: "column", flexWrap: "nowrap", justifyContent: "flex-start", alignItems: "stretch", height: "auto", minHeight: 0, gap: 10, padding: 14 }}>

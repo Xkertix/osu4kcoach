@@ -2651,25 +2651,33 @@ fn resolve_dan_at_rate(
     ln_percent: f64,
 ) -> Option<(f64, bool, String)> {
     if rate_pct != 100 {
-        if let Some(d_exact) = dans.get(&(beatmap_id, rate_pct)) {
-            let (v, l, _) = resolve_dan_entry(d_exact, ln_percent);
-            if v > 0.0 {
-                return Some((v, l, dan_label_from_num(v, l)));
-            }
-        }
+        // Strict: for rate_pct != 100 NEVER fall back to 100% + 0.055 approximation.
+        let d_exact = dans.get(&(beatmap_id, rate_pct))?;
+        let (v, l, _) = resolve_dan_entry(d_exact, ln_percent);
+        return if v > 0.0 {
+            Some((v, l, dan_label_from_num(v, l)))
+        } else {
+            None
+        };
     }
     let d100 = dans.get(&(beatmap_id, 100))?;
     let (v, l, n) = resolve_dan_entry(d100, ln_percent);
-    if v <= 0.0 {
-        return None;
-    }
-    if rate_pct > 0 && rate_pct != 100 {
-        let shifted = (v + ((rate_pct - 100) as f64) * 0.055).clamp(1.0, 20.0);
-        Some((shifted, l, dan_label_from_num(shifted, l)))
-    } else {
+    if v > 0.0 {
         Some((v, l, n))
+    } else {
+        None
     }
 }
+
+struct LazyDanCtx<'a> {
+    db: &'a Database,
+    osu_cache_dir: Option<&'a Path>,
+    osu_paths: &'a HashMap<i64, String>,
+    dans: &'a mut HashMap<(i64, i32), DanEstimateRecord>,
+    budget: usize,
+}
+
+const PUSH_LAZY_DAN_BUDGET_PER_SLOT: usize = 10;
 
 fn resolve_item_rate_sr(
     db: &Database,
@@ -2840,175 +2848,341 @@ fn pick_fs_budget_core(
     skill_srs: &HashMap<String, f64>, stamina_trap_ids: &HashSet<i64>,
     widen_steps: &[f64], recent_set_ts: Option<&HashMap<i64, i64>>,
 ) -> Option<FullSessionItem> {
+    pick_fs_budget_core_inner(
+        blk, role, tacc, rp, req_sk, want_ln, tdan, fb_sr,
+        excl, used, used_ids, dism, blocked,
+        meta, styles, sr100, dans, lazer, rows, seed,
+        min_len, max_len, max_est_secs, ideal_est_secs,
+        statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids,
+        widen_steps, recent_set_ts, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_fs_budget_core_with_lazy(
+    blk: &str, role: &str, tacc: f64, rp: i32, req_sk: Option<&str>, want_ln: bool, tdan: f64, fb_sr: f64,
+    excl: Option<i64>, used: &HashSet<i64>, used_ids: &HashSet<i64>, dism: &HashSet<i64>, blocked: &HashSet<i64>,
+    meta: &[CachedMapAnalysis], styles: &HashMap<i64, String>, sr100: &HashMap<i64, f64>,
+    lazer: &HashSet<i64>, rows: &[(i64, i32, f64)], seed: usize,
+    min_len: i64, max_len: i64, max_est_secs: Option<f64>, ideal_est_secs: Option<f64>,
+    statuses: &HashMap<i64, String>, stamina_nudge: bool, skill_dans: &HashMap<String, f64>,
+    skill_srs: &HashMap<String, f64>, stamina_trap_ids: &HashSet<i64>,
+    widen_steps: &[f64], recent_set_ts: Option<&HashMap<i64, i64>>,
+    lazy_dan: &mut LazyDanCtx<'_>,
+) -> Option<FullSessionItem> {
+    let empty_dans: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
+    pick_fs_budget_core_inner(
+        blk, role, tacc, rp, req_sk, want_ln, tdan, fb_sr,
+        excl, used, used_ids, dism, blocked,
+        meta, styles, sr100, &empty_dans, lazer, rows, seed,
+        min_len, max_len, max_est_secs, ideal_est_secs,
+        statuses, stamina_nudge, skill_dans, skill_srs, stamina_trap_ids,
+        widen_steps, recent_set_ts, Some(lazy_dan),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_fs_budget_core_inner(
+    blk: &str, role: &str, tacc: f64, rp: i32, req_sk: Option<&str>, want_ln: bool, tdan: f64, fb_sr: f64,
+    excl: Option<i64>, used: &HashSet<i64>, used_ids: &HashSet<i64>, dism: &HashSet<i64>, blocked: &HashSet<i64>,
+    meta: &[CachedMapAnalysis], styles: &HashMap<i64, String>, sr100: &HashMap<i64, f64>,
+    dans_ro: &HashMap<(i64, i32), DanEstimateRecord>, lazer: &HashSet<i64>, rows: &[(i64, i32, f64)], seed: usize,
+    min_len: i64, max_len: i64, max_est_secs: Option<f64>, ideal_est_secs: Option<f64>,
+    statuses: &HashMap<i64, String>, stamina_nudge: bool, skill_dans: &HashMap<String, f64>,
+    skill_srs: &HashMap<String, f64>, stamina_trap_ids: &HashSet<i64>,
+    widen_steps: &[f64], recent_set_ts: Option<&HashMap<i64, i64>>,
+    mut lazy_dan: Option<&mut LazyDanCtx<'_>>,
+) -> Option<FullSessionItem> {
     let mut pool: Vec<(i64, f64, FullSessionItem)> = Vec::new();
-    for &w in widen_steps {
-        for c in meta {
-            if Some(c.beatmap_id) == excl || used_ids.contains(&c.beatmap_id) || c.title.trim().is_empty() { continue; }
-            if c.beatmapset_id > 0 && used.contains(&c.beatmapset_id) { continue; }
-            if dism.contains(&c.beatmap_id) || blocked.contains(&c.beatmap_id) { continue; }
-            if c.title.to_ascii_lowercase().contains("vibro") || c.version.to_ascii_lowercase().contains("vibro") { continue; }
-            let eff_st = statuses.get(&c.beatmap_id).filter(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or(c.status.as_str());
-            let eff_st_low = eff_st.to_ascii_lowercase();
-            let is_ranked = matches!(eff_st_low.as_str(), "ranked" | "approved" | "1" | "2");
-            let is_loved = matches!(eff_st_low.as_str(), "loved" | "4");
-            if !is_ranked && !is_loved { continue; }
-            if c.total_length < min_len || c.total_length > max_len { continue; }
-            // Hard brake on uprated Push charts: no marathons, no stacking rate, no high-BPM boost.
-            if rp > 100 {
-                if c.total_length > 195 { continue; }
-                if c.bpm > 230.0 || c.bpm * ((rp as f64) / 100.0) > 245.0 { continue; }
-                if is_already_rated_or_marathon(&c.version, &c.title) { continue; }
+    let eval_candidate = |c: &CachedMapAnalysis,
+                          w: f64,
+                          dans: &HashMap<(i64, i32), DanEstimateRecord>|
+     -> Option<(i64, f64, FullSessionItem)> {
+        if Some(c.beatmap_id) == excl || used_ids.contains(&c.beatmap_id) || c.title.trim().is_empty() { return None; }
+        if c.beatmapset_id > 0 && used.contains(&c.beatmapset_id) { return None; }
+        if dism.contains(&c.beatmap_id) || blocked.contains(&c.beatmap_id) { return None; }
+        if c.title.to_ascii_lowercase().contains("vibro") || c.version.to_ascii_lowercase().contains("vibro") { return None; }
+        let eff_st = statuses.get(&c.beatmap_id).filter(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or(c.status.as_str());
+        let eff_st_low = eff_st.to_ascii_lowercase();
+        let is_ranked = matches!(eff_st_low.as_str(), "ranked" | "approved" | "1" | "2");
+        let is_loved = matches!(eff_st_low.as_str(), "loved" | "4");
+        if !is_ranked && !is_loved { return None; }
+        if c.total_length < min_len || c.total_length > max_len { return None; }
+        // Hard brake on uprated Push charts: no marathons, no stacking rate, no high-BPM boost.
+        if rp > 100 {
+            if c.total_length > 195 { return None; }
+            if c.bpm > 230.0 || c.bpm * ((rp as f64) / 100.0) > 245.0 { return None; }
+            if is_already_rated_or_marathon(&c.version, &c.title) { return None; }
+        }
+        let est = fs_est_secs(c.total_length, rp);
+        if let Some(max_e) = max_est_secs {
+            if est > max_e { return None; }
+        }
+        if c.bpm * ((rp as f64) / 100.0) > 275.0 { return None; }
+        let sk = classify_skill_with_dan(c, styles.get(&c.beatmap_id).map(|x| x.as_str()), dans.get(&(c.beatmap_id, rp)).or_else(|| dans.get(&(c.beatmap_id, 100))));
+        if sk == "sv" { return None; }
+        if let Some(req) = req_sk {
+            if sk != req || (!want_ln && c.ln_percent > (if w < 0.8 { 28.0 } else { 36.0 })) { return None; }
+        } else if !want_ln && c.ln_percent > 28.0 { return None; }
+        let sr = sr100.get(&c.beatmap_id).copied().unwrap_or(c.star_rating);
+        if sr <= 0.5 { return None; }
+        let style_sr_opt = skill_srs.get(&sk).copied();
+        let already_rated = is_already_rated_or_marathon(&c.version, &c.title);
+        // Very loose SR safety fuse ONLY to catch extreme dan-calc underestimates (never drives sorting/selection).
+        if blk == "finisher" || blk == "weakness" {
+            let base_sr = style_sr_opt.unwrap_or(fb_sr);
+            if sr > base_sr + 0.95 { return None; }
+        } else if blk == "push" {
+            let base_sr = style_sr_opt.unwrap_or(fb_sr - 0.50);
+            if sr > base_sr + 1.00 { return None; }
+        }
+        let di = resolve_dan_at_rate(dans, c.beatmap_id, rp, c.ln_percent);
+        // For rp > 100, NEVER admit candidates without an exact real Dan estimate for rp.
+        if rp > 100 && di.is_none() {
+            return None;
+        }
+        let (dv_o, is_ln, dlbl) = match di {
+            Some((v, l, lbl)) => (Some(v), l, Some(lbl)),
+            None => (None, sk == "ln", None),
+        };
+        let sk_c_opt = skill_dans.get(&sk).copied();
+        let eff_tdan = if blk == "push" {
+            sk_c_opt
+                .map(|sk_c| {
+                    let global_ref = if req_sk == Some(sk.as_str()) {
+                        tdan.max(sk_c + 0.35)
+                    } else {
+                        tdan
+                    };
+                    (sk_c + 0.65).min(global_ref)
+                })
+                .unwrap_or(tdan)
+        } else if blk == "weakness" {
+            sk_c_opt
+                .map(|sk_c| sk_c.min(tdan))
+                .unwrap_or(tdan)
+        } else if blk == "finisher" {
+            sk_c_opt
+                .map(|sk_c| (sk_c - 0.35).min(tdan))
+                .unwrap_or(tdan)
+        } else {
+            tdan
+        };
+        let pen = if let Some(dv) = dv_o {
+            if let Some(sk_c) = sk_c_opt {
+                if blk == "push" {
+                    // Ceiling is bounded by BOTH the map's own style skill_dan and the global Push target (tdan).
+                    let extra_cap = if sk == "cj" && req_sk != Some("cj") {
+                        0.45
+                    } else if req_sk.is_none() {
+                        0.70
+                    } else {
+                        0.85
+                    };
+                    if dv > sk_c + extra_cap { return None; }
+                    let global_ceil = if req_sk == Some(sk.as_str()) {
+                        tdan.max(sk_c + 0.35) + 0.55
+                    } else {
+                        tdan + 0.55
+                    };
+                    if dv > global_ceil { return None; }
+                    // Keep fallback PUSH near the global Push target so weak styles never drop below Fokus dnia.
+                    if req_sk.is_none() && dv < tdan - 0.55 { return None; }
+                    // Keep PUSH strictly above TRENING upper bound (sk_c + 0.30).
+                    if dv < sk_c + 0.35 { return None; }
+                } else if blk == "weakness" {
+                    // Purely Dan-based ceiling so Training (96%) never enters Push territory (+0.30..+0.85 Dan).
+                    if dv > sk_c + 0.30 { return None; }
+                    if already_rated && dv > sk_c + 0.15 { return None; }
+                } else if blk == "finisher" {
+                    if dv > sk_c - 0.10 { return None; }
+                    if dv > eff_tdan + 0.15 { return None; }
+                }
             }
-            let est = fs_est_secs(c.total_length, rp);
-            if let Some(max_e) = max_est_secs {
-                if est > max_e { continue; }
-            }
-            if c.bpm * ((rp as f64) / 100.0) > 275.0 { continue; }
-            let sk = classify_skill_with_dan(c, styles.get(&c.beatmap_id).map(|x| x.as_str()), dans.get(&(c.beatmap_id, rp)).or_else(|| dans.get(&(c.beatmap_id, 100))));
-            if sk == "sv" { continue; }
-            if let Some(req) = req_sk {
-                if sk != req || (!want_ln && c.ln_percent > (if w < 0.8 { 28.0 } else { 36.0 })) { continue; }
-            } else if !want_ln && c.ln_percent > 28.0 { continue; }
-            let sr = sr100.get(&c.beatmap_id).copied().unwrap_or(c.star_rating);
-            if sr <= 0.5 { continue; }
-            let style_sr_opt = skill_srs.get(&sk).copied();
-            let already_rated = is_already_rated_or_marathon(&c.version, &c.title);
-            // Very loose SR safety fuse ONLY to catch extreme dan-calc underestimates (never drives sorting/selection).
-            if blk == "finisher" {
-                let base_sr = style_sr_opt.unwrap_or(fb_sr);
-                if sr > base_sr + 0.95 { continue; }
-            } else if blk == "weakness" {
-                let base_sr = style_sr_opt.unwrap_or(fb_sr);
-                if sr > base_sr + 0.95 { continue; }
-            } else if blk == "push" {
-                let base_sr = style_sr_opt.unwrap_or(fb_sr - 0.50);
-                if sr > base_sr + 1.00 { continue; }
-            }
-            let di = resolve_dan_at_rate(dans, c.beatmap_id, rp, c.ln_percent);
-            let (dv_o, is_ln, dlbl) = match di {
-                Some((v, l, lbl)) => (Some(v), l, Some(lbl)),
-                None => (None, sk == "ln", None),
+            if (want_ln && !is_ln && c.ln_percent < 45.0) || (!want_ln && is_ln && c.ln_percent >= 45.0) || (dv - eff_tdan).abs() > 0.45 + w { return None; }
+            (dv - eff_tdan).abs() * 22.0
+        } else {
+            let adj = sr * ((rp as f64) / 100.0).powf(0.85);
+            if (adj - fb_sr).abs() > 0.65 + w { return None; }
+            (adj - fb_sr).abs() * 20.0 + 8.0
+        };
+        let len_pen = match ideal_est_secs {
+            Some(ideal) => ((est - ideal).abs() / 60.0) * 3.5,
+            None => 0.0,
+        };
+        let ok = rows.iter().any(|&(id, r, _)| id == c.beatmap_id && r >= rp);
+        let in_l = lazer.contains(&c.beatmap_id);
+        let stam_bonus = if stamina_nudge && (blk == "push" || blk == "finisher" || blk == "weakness") {
+            let mut sb = if blk == "push" || blk == "finisher" {
+                if c.total_length >= 180 { 8.5 }
+                else if c.total_length >= 140 { 6.0 }
+                else if c.total_length < 110 { -4.0 }
+                else { 0.0 }
+            } else {
+                0.0
             };
-            let sk_c_opt = skill_dans.get(&sk).copied();
-            let eff_tdan = if blk == "push" {
-                sk_c_opt
-                    .map(|sk_c| {
-                        let global_ref = if req_sk == Some(sk.as_str()) {
-                            tdan.max(sk_c + 0.35)
+            if let Some(d_rec) = dans.get(&(c.beatmap_id, rp)).or_else(|| dans.get(&(c.beatmap_id, 100))) {
+                let sh = map_stamina_share(&d_rec.msd_json);
+                if sh >= 0.98 { sb += 7.5; }
+                else if sh >= 0.90 { sb += 4.0; }
+            }
+            if stamina_trap_ids.contains(&c.beatmap_id) {
+                sb += 6.5;
+            }
+            sb
+        } else {
+            0.0
+        };
+        let status_bonus = if is_ranked {
+            if blk == "finisher" || blk == "push" { 7.0 } else { 6.0 }
+        } else if has_non_standard_od_or_rate_tag(&c.version, &c.title) {
+            if blk == "weakness" { -14.0 } else { -10.0 }
+        } else if blk == "weakness" {
+            -8.0
+        } else {
+            -2.0
+        };
+        let rated_pen = if blk == "weakness" && already_rated && is_ranked { 8.0 } else { 0.0 };
+        let style_flow_pen = if blk == "finisher" && sk == "cj" && req_sk != Some("cj") {
+            25.0
+        } else {
+            0.0
+        };
+        let q = ((c.play_count.max(1) as f64).log10() * 2.2).min(14.0) + if ok { -28.0 } else { 14.0 } + if in_l { 6.0 } else { 0.0 } + if dv_o.is_some() { 8.0 } else { 0.0 } + stam_bonus + status_bonus - rated_pen - style_flow_pen;
+        let last_ts = recent_set_ts
+            .and_then(|m| if c.beatmapset_id > 0 { m.get(&c.beatmapset_id).copied() } else { None })
+            .unwrap_or(0);
+        Some((last_ts, q - pen - len_pen, FullSessionItem {
+            block: blk.to_string(), beatmap_id: c.beatmap_id, beatmapset_id: c.beatmapset_id,
+            role: role.to_string(), target_acc: tacc, target_rate_pct: rp, skill: sk, dan_label: dlbl,
+            status: eff_st.to_string(), rosu_sr: sr, bpm: c.bpm, ln_percent: c.ln_percent,
+            total_length: c.total_length, in_lazer_library: in_l, played: false, manual_done: false,
+            meta: cache_to_meta(c),
+            display_style: Some(crate::dan_engine::resolve_display_style(
+                styles.get(&c.beatmap_id).map(|s| s.as_str()).unwrap_or(&c.style_label),
+                c.ln_percent / 100.0,
+                dans.get(&(c.beatmap_id, rp)).or_else(|| if rp != 100 { dans.get(&(c.beatmap_id, 100)) } else { None }),
+                false,
+            )),
+        }))
+    };
+
+    for &w in widen_steps {
+        {
+            let dans_cur = match lazy_dan.as_deref() {
+                Some(ctx) => &*ctx.dans,
+                None => dans_ro,
+            };
+            for c in meta {
+                if let Some(entry) = eval_candidate(c, w, dans_cur) {
+                    pool.push(entry);
+                }
+            }
+        }
+        // For rp > 100, lazily compute real Dan on up to `budget` best local-.osu candidates
+        // when we don't yet have enough cached exact-rate matches.
+        if rp > 100 && pool.len() < 4 {
+            if let Some(ctx) = lazy_dan.as_deref_mut() {
+                if ctx.budget > 0 {
+                    let mut deferred: Vec<(i64, f64, &CachedMapAnalysis)> = Vec::new();
+                    for c in meta {
+                        if ctx.dans.contains_key(&(c.beatmap_id, rp)) { continue; }
+                        if Some(c.beatmap_id) == excl || used_ids.contains(&c.beatmap_id) || c.title.trim().is_empty() { continue; }
+                        if c.beatmapset_id > 0 && used.contains(&c.beatmapset_id) { continue; }
+                        if dism.contains(&c.beatmap_id) || blocked.contains(&c.beatmap_id) { continue; }
+                        if c.title.to_ascii_lowercase().contains("vibro") || c.version.to_ascii_lowercase().contains("vibro") { continue; }
+                        let eff_st = statuses.get(&c.beatmap_id).filter(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or(c.status.as_str());
+                        let eff_st_low = eff_st.to_ascii_lowercase();
+                        let is_ranked = matches!(eff_st_low.as_str(), "ranked" | "approved" | "1" | "2");
+                        let is_loved = matches!(eff_st_low.as_str(), "loved" | "4");
+                        if !is_ranked && !is_loved { continue; }
+                        if c.total_length < min_len || c.total_length > max_len || c.total_length > 195 { continue; }
+                        if c.bpm > 230.0 || c.bpm * ((rp as f64) / 100.0) > 245.0 { continue; }
+                        if is_already_rated_or_marathon(&c.version, &c.title) { continue; }
+                        let est = fs_est_secs(c.total_length, rp);
+                        if let Some(max_e) = max_est_secs {
+                            if est > max_e { continue; }
+                        }
+                        let sk = classify_skill_with_dan(c, styles.get(&c.beatmap_id).map(|x| x.as_str()), ctx.dans.get(&(c.beatmap_id, 100)));
+                        if sk == "sv" { continue; }
+                        if let Some(req) = req_sk {
+                            if sk != req || (!want_ln && c.ln_percent > (if w < 0.8 { 28.0 } else { 36.0 })) { continue; }
+                        } else if !want_ln && c.ln_percent > 28.0 { continue; }
+                        let sr = sr100.get(&c.beatmap_id).copied().unwrap_or(c.star_rating);
+                        if sr <= 0.5 { continue; }
+                        let style_sr_opt = skill_srs.get(&sk).copied();
+                        let base_sr = style_sr_opt.unwrap_or(fb_sr - 0.50);
+                        if sr > base_sr + 1.00 { continue; }
+                        let Some(d100) = ctx.dans.get(&(c.beatmap_id, 100)) else { continue; };
+                        let (d100_v, is_ln100, _) = resolve_dan_entry(d100, c.ln_percent);
+                        if d100_v <= 0.0 { continue; }
+                        if (want_ln && !is_ln100 && c.ln_percent < 45.0) || (!want_ln && is_ln100 && c.ln_percent >= 45.0) { continue; }
+                        let sk_c_opt = skill_dans.get(&sk).copied();
+                        let eff_tdan = if blk == "push" {
+                            sk_c_opt
+                                .map(|sk_c| {
+                                    let global_ref = if req_sk == Some(sk.as_str()) {
+                                        tdan.max(sk_c + 0.35)
+                                    } else {
+                                        tdan
+                                    };
+                                    (sk_c + 0.65).min(global_ref)
+                                })
+                                .unwrap_or(tdan)
                         } else {
                             tdan
                         };
-                        (sk_c + 0.65).min(global_ref)
-                    })
-                    .unwrap_or(tdan)
-            } else if blk == "weakness" {
-                sk_c_opt
-                    .map(|sk_c| sk_c.min(tdan))
-                    .unwrap_or(tdan)
-            } else if blk == "finisher" {
-                sk_c_opt
-                    .map(|sk_c| (sk_c - 0.35).min(tdan))
-                    .unwrap_or(tdan)
-            } else {
-                tdan
-            };
-            let pen = if let Some(dv) = dv_o {
-                if let Some(sk_c) = sk_c_opt {
-                    if blk == "push" {
-                        // Ceiling is bounded by BOTH the map's own style skill_dan and the global Push target (tdan).
-                        let extra_cap = if sk == "cj" && req_sk != Some("cj") {
-                            0.45
-                        } else if req_sk.is_none() {
-                            0.70
-                        } else {
-                            0.85
-                        };
-                        if dv > sk_c + extra_cap { continue; }
-                        let global_ceil = if req_sk == Some(sk.as_str()) {
-                            tdan.max(sk_c + 0.35) + 0.55
-                        } else {
-                            tdan + 0.55
-                        };
-                        if dv > global_ceil { continue; }
-                        // Keep fallback PUSH near the global Push target so weak styles never drop below Fokus dnia.
-                        if req_sk.is_none() && dv < tdan - 0.55 { continue; }
-                        // Keep PUSH strictly above TRENING upper bound (sk_c + 0.30).
-                        if dv < sk_c + 0.35 { continue; }
-                    } else if blk == "weakness" {
-                        // Purely Dan-based ceiling so Training (96%) never enters Push territory (+0.30..+0.85 Dan).
-                        if dv > sk_c + 0.30 { continue; }
-                        if already_rated && dv > sk_c + 0.15 { continue; }
-                    } else if blk == "finisher" {
-                        if dv > sk_c - 0.10 { continue; }
-                        if dv > eff_tdan + 0.15 { continue; }
+                        if let Some(sk_c) = sk_c_opt {
+                            let extra_cap = if sk == "cj" && req_sk != Some("cj") {
+                                0.45
+                            } else if req_sk.is_none() {
+                                0.70
+                            } else {
+                                0.85
+                            };
+                            if d100_v > sk_c + extra_cap { continue; }
+                            if d100_v < sk_c - 0.85 { continue; }
+                        }
+                        let raw_path = ctx.osu_paths.get(&c.beatmap_id).map(|s| s.as_str()).unwrap_or("");
+                        if crate::osu_parser::resolve_osu_file_path(c.beatmap_id, raw_path, ctx.osu_cache_dir).is_none() {
+                            continue;
+                        }
+                        let expected_est = d100_v + ((rp - 100) as f64) * 0.14;
+                        let prox_pen = (expected_est - eff_tdan).abs() * 20.0;
+                        let ok = rows.iter().any(|&(id, r, _)| id == c.beatmap_id && r >= rp);
+                        let pop = ((c.play_count.max(1) as f64).log10() * 2.2).min(14.0);
+                        let score = pop + if ok { -28.0 } else { 14.0 } + if is_ranked { 7.0 } else { -2.0 } - prox_pen;
+                        let last_ts = recent_set_ts
+                            .and_then(|m| if c.beatmapset_id > 0 { m.get(&c.beatmapset_id).copied() } else { None })
+                            .unwrap_or(0);
+                        deferred.push((last_ts, score, c));
+                    }
+                    deferred.sort_by(|a, b| {
+                        a.0.cmp(&b.0)
+                            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+                    });
+                    for (_, _, c) in deferred {
+                        if ctx.budget == 0 { break; }
+                        let raw_path = ctx.osu_paths.get(&c.beatmap_id).map(|s| s.as_str()).unwrap_or("");
+                        if crate::dan_engine::get_or_compute_dan(
+                            ctx.db,
+                            c.beatmap_id,
+                            raw_path,
+                            ctx.osu_cache_dir,
+                            rp,
+                            None,
+                            ctx.dans,
+                            &mut ctx.budget,
+                        )
+                        .is_some()
+                        {
+                            if let Some(entry) = eval_candidate(c, w, ctx.dans) {
+                                pool.push(entry);
+                            }
+                        }
                     }
                 }
-                if (want_ln && !is_ln && c.ln_percent < 45.0) || (!want_ln && is_ln && c.ln_percent >= 45.0) || (dv - eff_tdan).abs() > 0.45 + w { continue; }
-                (dv - eff_tdan).abs() * 22.0
-            } else {
-                let adj = sr * ((rp as f64) / 100.0).powf(0.85);
-                if (adj - fb_sr).abs() > 0.65 + w { continue; }
-                (adj - fb_sr).abs() * 20.0 + 8.0
-            };
-            let len_pen = match ideal_est_secs {
-                Some(ideal) => ((est - ideal).abs() / 60.0) * 3.5,
-                None => 0.0,
-            };
-            let ok = rows.iter().any(|&(id, r, _)| id == c.beatmap_id && r >= rp);
-            let in_l = lazer.contains(&c.beatmap_id);
-            let stam_bonus = if stamina_nudge && (blk == "push" || blk == "finisher" || blk == "weakness") {
-                let mut sb = if blk == "push" || blk == "finisher" {
-                    if c.total_length >= 180 { 8.5 }
-                    else if c.total_length >= 140 { 6.0 }
-                    else if c.total_length < 110 { -4.0 }
-                    else { 0.0 }
-                } else {
-                    0.0
-                };
-                if let Some(d_rec) = dans.get(&(c.beatmap_id, rp)).or_else(|| dans.get(&(c.beatmap_id, 100))) {
-                    let sh = map_stamina_share(&d_rec.msd_json);
-                    if sh >= 0.98 { sb += 7.5; }
-                    else if sh >= 0.90 { sb += 4.0; }
-                }
-                if stamina_trap_ids.contains(&c.beatmap_id) {
-                    sb += 6.5;
-                }
-                sb
-            } else {
-                0.0
-            };
-            let status_bonus = if is_ranked {
-                if blk == "finisher" || blk == "push" { 7.0 } else { 6.0 }
-            } else if has_non_standard_od_or_rate_tag(&c.version, &c.title) {
-                if blk == "weakness" { -14.0 } else { -10.0 }
-            } else if blk == "weakness" {
-                -8.0
-            } else {
-                -2.0
-            };
-            let rated_pen = if blk == "weakness" && already_rated && is_ranked { 8.0 } else { 0.0 };
-            let style_flow_pen = if blk == "finisher" && sk == "cj" && req_sk != Some("cj") {
-                25.0
-            } else {
-                0.0
-            };
-            let q = ((c.play_count.max(1) as f64).log10() * 2.2).min(14.0) + if ok { -28.0 } else { 14.0 } + if in_l { 6.0 } else { 0.0 } + if dv_o.is_some() { 8.0 } else { 0.0 } + stam_bonus + status_bonus - rated_pen - style_flow_pen;
-            let last_ts = recent_set_ts
-                .and_then(|m| if c.beatmapset_id > 0 { m.get(&c.beatmapset_id).copied() } else { None })
-                .unwrap_or(0);
-            pool.push((last_ts, q - pen - len_pen, FullSessionItem {
-                block: blk.to_string(), beatmap_id: c.beatmap_id, beatmapset_id: c.beatmapset_id,
-                role: role.to_string(), target_acc: tacc, target_rate_pct: rp, skill: sk, dan_label: dlbl,
-                status: eff_st.to_string(), rosu_sr: sr, bpm: c.bpm, ln_percent: c.ln_percent,
-                total_length: c.total_length, in_lazer_library: in_l, played: false, manual_done: false,
-                meta: cache_to_meta(c),
-                display_style: Some(crate::dan_engine::resolve_display_style(
-                    styles.get(&c.beatmap_id).map(|s| s.as_str()).unwrap_or(&c.style_label),
-                    c.ln_percent / 100.0,
-                    dans.get(&(c.beatmap_id, rp)).or_else(|| if rp != 100 { dans.get(&(c.beatmap_id, 100)) } else { None }),
-                    false,
-                )),
-            }));
+            }
         }
         if !pool.is_empty() {
             let max_pick = if blk == "finisher" { 24 } else if ideal_est_secs.is_some() { 4 } else { 8 };
@@ -3298,6 +3472,11 @@ fn get_or_build_full_session_inner(
             cnt_w += 1;
         } else { break; }
     }
+    let osu_paths: HashMap<i64, String> = beatmaps_by_id
+        .iter()
+        .filter(|(_, bm)| !bm.osu_file_path.is_empty())
+        .map(|(&id, bm)| (id, bm.osu_file_path.clone()))
+        .collect();
     let (mut sec_p, mut cnt_p, mut has_rate_push) = (0.0_f64, 0usize, false);
     while cnt_p < max_p && (cnt_p < min_p || sec_p + 75.0 < target_p) {
         let rem = target_p - sec_p;
@@ -3308,8 +3487,20 @@ fn get_or_build_full_session_inner(
         let max_e = if must { None } else { Some((rem + 150.0).max(90.0)) };
         let ideal = if must { Some((rem / ((min_p - cnt_p) as f64)).clamp(115.0, 270.0)) } else if rem <= 300.0 { Some(rem.max(115.0)) } else { None };
         let (sd1, sd2) = (seed.wrapping_add(100 + cnt_p * 17), seed.wrapping_add(200 + cnt_p * 19));
-        let picked = pick_fs_budget_with_stamina("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids)
-            .or_else(|| pick_fs_budget_with_stamina("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd1, 90, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids))
+        let picked = if rp > 100 {
+            let mut lazy_ctx = LazyDanCtx {
+                db,
+                osu_cache_dir: Some(&osu_cache_dir),
+                osu_paths: &osu_paths,
+                dans: &mut dans,
+                budget: PUSH_LAZY_DAN_BUDGET_PER_SLOT,
+            };
+            pick_fs_budget_core_with_lazy("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &lazer, &rows, sd1, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids, &[0.0, 0.35, 0.70, 1.05, 1.40, 1.75], None, &mut lazy_ctx)
+                .or_else(|| pick_fs_budget_core_with_lazy("push", "push", p_tacc, rp, ps, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &lazer, &rows, sd1, 90, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids, &[0.0, 0.35, 0.70, 1.05, 1.40, 1.75], None, &mut lazy_ctx))
+        } else {
+            None
+        }
+            .or_else(|| pick_fs_budget_with_stamina("push", "push", p_tacc, 100, ps, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids))
             .or_else(|| pick_fs_budget_with_stamina("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_hist, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, push_min_len, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids))
             .or_else(|| pick_fs_budget_with_stamina("push", "push", p_tacc, 100, None, wln, p_dan, p_sr, None, &used_cur, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, sd2, 65, base_max_len, max_e, ideal, &statuses, stamina_nudge, &skill_dans, &skill_srs, &stamina_trap_ids));
         if let Some(it) = picked { if it.target_rate_pct > 100 { has_rate_push = true; } sec_p += fs_est_secs(it.total_length, it.target_rate_pct); used_ids.insert(it.beatmap_id); if it.beatmapset_id > 0 { used_cur.insert(it.beatmapset_id); used_hist.insert(it.beatmapset_id); } items.push(it); cnt_p += 1; } else { break; }
@@ -3410,15 +3601,18 @@ pub fn reroll_full_session_map(state: &AppState, beatmap_id: i64) -> Result<Full
     let old = pl.items[idx].clone();
     let wln = pl.focus_skill == "ln";
     let rsk = if old.block == "weakness" { Some(pl.focus_skill.as_str()) } else { None };
-    let (meta, dism, rows, sr100, dans, styles, lazer, blocked) = load_fs_ctx(state)?;
+    let (meta, dism, rows, sr100, mut dans, styles, lazer, blocked) = load_fs_ctx(state)?;
     let mut statuses: HashMap<i64, String> = HashMap::new();
     let mut stamina_trap_ids: HashSet<i64> = HashSet::new();
+    let mut osu_paths: HashMap<i64, String> = HashMap::new();
     if let Ok(bms) = state.db.list_beatmaps() {
         for bm in bms {
             if !bm.ranked_status.is_empty() { statuses.insert(bm.beatmap_id, bm.ranked_status); }
             if bm.is_stamina_trap { stamina_trap_ids.insert(bm.beatmap_id); }
+            if !bm.osu_file_path.is_empty() { osu_paths.insert(bm.beatmap_id, bm.osu_file_path); }
         }
     }
+    let osu_cache_dir = state.data_dir.join("osu_cache");
     let bdan = if wln { pl.ln_dan } else { pl.rc_dan };
     let td = resolve_dan_at_rate(&dans, old.beatmap_id, old.target_rate_pct, old.ln_percent)
         .map(|(v, _, _)| v)
@@ -3430,8 +3624,27 @@ pub fn reroll_full_session_map(state: &AppState, beatmap_id: i64) -> Result<Full
     let reroll_stamina = load_replay_analyzer_cue(&state.db).is_some_and(|c| c.stamina_nudge_active || c.stamina_weakness >= 0.25);
     let skill_dans: HashMap<String, f64> = pl.priorities.iter().map(|p| (p.skill.clone(), p.comfort_dan)).collect();
     let skill_srs: HashMap<String, f64> = pl.priorities.iter().map(|p| (p.skill.clone(), p.comfort_sr)).collect();
-    let mut rep = pick_fs_budget_with_stamina(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, min_len, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs, &stamina_trap_ids)
-        .or_else(|| pick_fs_budget_with_stamina(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, 65, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs, &stamina_trap_ids))
+    let mut rep = if old.target_rate_pct > 100 {
+        let mut lazy_ctx = LazyDanCtx {
+            db: &state.db,
+            osu_cache_dir: Some(&osu_cache_dir),
+            osu_paths: &osu_paths,
+            dans: &mut dans,
+            budget: PUSH_LAZY_DAN_BUDGET_PER_SLOT,
+        };
+        pick_fs_budget_core_with_lazy(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &lazer, &rows, seed, min_len, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs, &stamina_trap_ids, &[0.0, 0.35, 0.70, 1.05, 1.40, 1.75], None, &mut lazy_ctx)
+            .or_else(|| pick_fs_budget_core_with_lazy(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &lazer, &rows, seed, 65, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs, &stamina_trap_ids, &[0.0, 0.35, 0.70, 1.05, 1.40, 1.75], None, &mut lazy_ctx))
+    } else {
+        pick_fs_budget_with_stamina(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, min_len, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs, &stamina_trap_ids)
+            .or_else(|| pick_fs_budget_with_stamina(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, 65, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs, &stamina_trap_ids))
+    }
+        .or_else(|| {
+            if old.target_rate_pct > 100 {
+                pick_fs_budget_with_stamina(&old.block, &old.role, old.target_acc, 100, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, 65, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs, &stamina_trap_ids)
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| "Brak innej pasuj\u{0105}cej mapy.".to_string())?;
     if rep.target_rate_pct != 100 {
         rep.rosu_sr = resolve_item_rate_sr(&state.db, rep.beatmap_id, rep.target_rate_pct, rep.rosu_sr);
@@ -3504,7 +3717,13 @@ mod tests {
         styles.insert(2, "js".to_string());
         let mut dans = HashMap::new();
         dans.insert((1, 100), mk_dan_rec(1, 11.4, "alpha++"));
+        let mut d1_105 = mk_dan_rec(1, 11.6, "beta--");
+        d1_105.rate_pct = 105;
+        dans.insert((1, 105), d1_105);
         dans.insert((2, 100), mk_dan_rec(2, 11.2, "alpha+"));
+        let mut d2_105 = mk_dan_rec(2, 11.62, "beta--");
+        d2_105.rate_pct = 105;
+        dans.insert((2, 105), d2_105);
         let mut skill_dans = HashMap::new();
         skill_dans.insert("js".to_string(), 11.0);
 
@@ -3513,11 +3732,11 @@ mod tests {
             None, &HashSet::new(), &HashSet::new(), &HashSet::new(),
             &meta, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
             90, 290, None, None, &HashMap::new(), false, &skill_dans, &HashMap::new(),
-        ).expect("should pick Clean JS");
+        ).expect("should pick Clean JS using real 105% Dan");
 
         assert_eq!(picked.beatmap_id, 2);
-        // 11.2 + (5 * 0.055) = 11.475 -> RC Alpha++
-        assert_eq!(picked.dan_label.as_deref(), Some("RC Alpha++"));
+        // Exact 105% Dan 11.62 -> frac -0.38 <= -0.30 -> RC Beta--
+        assert_eq!(picked.dan_label.as_deref(), Some("RC Beta--"));
     }
 
     #[test]
@@ -5388,11 +5607,124 @@ mod tests {
         .expect("exact 105% Dan 12.10 should be picked");
         assert_eq!(picked.dan_label.as_deref(), Some("LN Yuugure+"));
 
-        // 3. Fallback when 105% row is absent: 11.60 + 5*0.055 = 11.875 -> LN Yuugure-.
+        // 3. No 105% row -> strictly None (NO 0.055 fallback for rp > 100).
         dans.insert((4775700, 100), mk_ln_dan(4775700, 100, 11.60, "12--"));
-        let (vf, _, lblf) = resolve_dan_at_rate(&dans, 4775700, 105, 80.0).unwrap();
-        assert!((vf - 11.875).abs() < 1e-6);
-        assert_eq!(lblf, "LN Yuugure-");
+        assert!(resolve_dan_at_rate(&dans, 4775700, 105, 80.0).is_none());
+    }
+
+    #[test]
+    fn push_105_rejects_missing_cache_without_osu_accepts_real_and_falls_back_to_100() {
+        let db = Database::open_in_memory().unwrap();
+        let meta_no_cache = mk_meta(9001, "No Cache No Osu", "Insane", "ranked", 5.60, 180.0, 130, "stream");
+        let meta_100_ok = mk_meta(9002, "Fallback 100", "Another", "ranked", 5.40, 185.0, 130, "stream");
+        let mut styles = HashMap::new();
+        styles.insert(9001, "stream".to_string());
+        styles.insert(9002, "stream".to_string());
+        let mut dans = HashMap::new();
+        dans.insert((9001, 100), mk_dan_rec(9001, 11.12, "alpha+"));
+        dans.insert((9002, 100), mk_dan_rec(9002, 11.25, "alpha+"));
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("stream".to_string(), 10.66);
+        let osu_paths: HashMap<i64, String> = HashMap::new();
+
+        // (a) No 105% row and no local .osu -> must NOT pass via 0.055 fallback.
+        {
+            let mut lazy = LazyDanCtx {
+                db: &db,
+                osu_cache_dir: None,
+                osu_paths: &osu_paths,
+                dans: &mut dans,
+                budget: PUSH_LAZY_DAN_BUDGET_PER_SLOT,
+            };
+            let res_105 = pick_fs_budget_core_with_lazy(
+                "push", "push", 94.0, 105, Some("stream"), false, 11.4, 5.8,
+                None, &HashSet::new(), &HashSet::new(), &HashSet::new(), &HashSet::new(),
+                &[meta_no_cache.clone(), meta_100_ok.clone()], &styles, &HashMap::new(), &HashSet::new(), &[], 0,
+                90, 290, None, None, &HashMap::new(), false, &skill_dans, &HashMap::new(), &HashSet::new(),
+                &[0.0, 0.35, 0.70, 1.05, 1.40, 1.75], None, &mut lazy,
+            );
+            assert!(res_105.is_none(), "rp=105 must never pass on 0.055 fallback without real 105% Dan");
+
+            // (c) When no 105% candidate passes, selection falls back cleanly to rp=100.
+            let res_fb = res_105.or_else(|| {
+                pick_fs_budget_with_skills(
+                    "push", "push", 94.0, 100, Some("stream"), false, 11.4, 5.8,
+                    None, &HashSet::new(), &HashSet::new(), &HashSet::new(),
+                    &[meta_no_cache.clone(), meta_100_ok.clone()], &styles, &HashMap::new(), lazy.dans, &HashSet::new(), &[], 0,
+                    90, 290, None, None, &HashMap::new(), false, &skill_dans, &HashMap::new(),
+                )
+            });
+            let fb_item = res_fb.expect("must fall back to rp=100 candidate");
+            assert_eq!(fb_item.target_rate_pct, 100);
+        }
+
+        // (b) Map with a real 105% Dan row inside [11.01, 11.51] passes with exact Dan label.
+        let mut d_real = mk_dan_rec(9003, 11.30, "alpha+");
+        d_real.rate_pct = 105;
+        let meta_real = mk_meta(9003, "Real 105", "Extra", "ranked", 5.65, 180.0, 130, "stream");
+        styles.insert(9003, "stream".to_string());
+        dans.insert((9003, 105), d_real);
+        let picked = {
+            let mut lazy = LazyDanCtx {
+                db: &db,
+                osu_cache_dir: None,
+                osu_paths: &osu_paths,
+                dans: &mut dans,
+                budget: PUSH_LAZY_DAN_BUDGET_PER_SLOT,
+            };
+            pick_fs_budget_core_with_lazy(
+                "push", "push", 94.0, 105, Some("stream"), false, 11.4, 5.8,
+                None, &HashSet::new(), &HashSet::new(), &HashSet::new(), &HashSet::new(),
+                &[meta_no_cache, meta_real], &styles, &HashMap::new(), &HashSet::new(), &[], 0,
+                90, 290, None, None, &HashMap::new(), false, &skill_dans, &HashMap::new(), &HashSet::new(),
+                &[0.0, 0.35, 0.70, 1.05, 1.40, 1.75], None, &mut lazy,
+            )
+            .expect("real 105% Dan inside Push window must be selected")
+        };
+        assert_eq!(picked.beatmap_id, 9003);
+        assert_eq!(picked.target_rate_pct, 105);
+        // Exact 105% Dan 11.30 -> frac +0.30 >= 0.30 -> RC Alpha++
+        assert_eq!(picked.dan_label.as_deref(), Some("RC Alpha++"));
+    }
+
+    #[test]
+    fn push_105_lazy_computes_real_dan_from_temp_osu_and_persists_to_cache() {
+        // Test lazy computation using a real local .osu file if available on this machine,
+        // persisting ONLY into an in-memory SQLite database (never touching player DB).
+        let candidate_osu = r"C:\Users\dawid\AppData\Roaming\osu\files\e\ec\ecab28c8fcae0d0f6eb7a9254384ebb9091234a23c8b42a7ee6d963453eaac6d";
+        if !std::path::Path::new(candidate_osu).exists() {
+            return;
+        }
+        let db = Database::open_in_memory().unwrap();
+        let meta = mk_meta(770548, "Trickstarz", "STEPMANIA", "loved", 5.65, 177.0, 120, "stream");
+        let mut styles = HashMap::new();
+        styles.insert(770548, "stream".to_string());
+        let mut dans = HashMap::new();
+        dans.insert((770548, 100), mk_dan_rec(770548, 11.12, "alpha+"));
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("stream".to_string(), 10.66);
+        let mut osu_paths = HashMap::new();
+        osu_paths.insert(770548, candidate_osu.to_string());
+
+        let mut lazy = LazyDanCtx {
+            db: &db,
+            osu_cache_dir: None,
+            osu_paths: &osu_paths,
+            dans: &mut dans,
+            budget: PUSH_LAZY_DAN_BUDGET_PER_SLOT,
+        };
+        let res = pick_fs_budget_core_with_lazy(
+            "push", "push", 94.0, 105, Some("stream"), false, 11.4, 5.8,
+            None, &HashSet::new(), &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &[meta], &styles, &HashMap::new(), &HashSet::new(), &[], 0,
+            90, 290, None, None, &HashMap::new(), false, &skill_dans, &HashMap::new(), &HashSet::new(),
+            &[0.0, 0.35, 0.70, 1.05, 1.40, 1.75], None, &mut lazy,
+        );
+        // Trickstarz computes lazily to 12.04 (beta), which EXCEEDS sk_c + 0.85 = 11.51 -> MUST be rejected!
+        assert!(res.is_none(), "lazily computed real 105% Dan 12.04 must be rejected above 11.51 ceiling");
+        assert_eq!(lazy.budget, PUSH_LAZY_DAN_BUDGET_PER_SLOT - 1, "lazy budget must decrement by 1");
+        let cached_105 = db.get_dan_estimate(770548, 105).unwrap().expect("real 105% Dan must be cached in DB");
+        assert!((cached_105.raw_dan - 12.04).abs() < 0.05, "expected ~12.04, got {}", cached_105.raw_dan);
     }
 
     #[test]

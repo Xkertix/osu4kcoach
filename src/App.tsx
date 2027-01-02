@@ -4069,8 +4069,8 @@ function InnerApp() {
         />
       )}
 
-      {/* PRACTICE PLAN TAB */}
-      {activeTab === "practice" && (
+      {/* PRACTICE PLAN TAB (kept mounted so switching tabs is instant and preserves focus/state) */}
+      <div style={{ display: activeTab === "practice" ? "contents" : "none" }}>
         <PracticePlanTab
           lang={lang}
           openingMapIds={openingMapIds}
@@ -4093,7 +4093,7 @@ function InnerApp() {
           }}
           onNotify={pushToast}
         />
-      )}
+      </div>
 
       {/* LUCKY MAP TAB */}
       {activeTab === "lucky" && (
