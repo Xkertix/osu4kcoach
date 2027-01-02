@@ -17,6 +17,8 @@ const ADAPT_SCHEMA_VERSION: u32 = 2;
 const MSD_WEIGHT_MIN_SHARE: f64 = 0.15;
 const LN_COMPONENT_MIN_RATIO: f64 = 0.25;
 const STAMINA_DROP_MIN_DRAIN_SEC: f64 = 90.0;
+const FAIL_PENALTY_MIN_COUNT: usize = 3;
+const FAIL_PENALTY_STEP: f64 = -0.08;
 use crate::replay_diag::{
     classify_mashing_level, compute_difficulty_weight, compute_family_base_comfort_dan,
     compute_fatigue_days, compute_normalized_burst_score_weighted, exact_dan_for_family,
@@ -998,6 +1000,44 @@ fn apply_fs_settlement_to_state(
     for m in &pending.items {
         if m.role != "focus" && m.role != "push" {
             continue;
+        }
+        // 3+ distinct failed attempts on the same Training/Push map in one session lower its style by 0.08 Dan, at most once per map.
+        let mut seen_fail_ids: HashSet<i64> = HashSet::new();
+        let fail_scores: Vec<&PlayerScoreRecord> = scores
+            .iter()
+            .filter(|s| {
+                s.score_id != 0
+                    && !s.passed
+                    && s.beatmap_id == m.beatmap_id
+                    && s.rate_pct >= m.target_rate_pct
+                    && in_window(s.played_at)
+                    && !crate::player_profiler::has_disqualifying_mod(&s.mods_json)
+                    && seen_fail_ids.insert(s.score_id)
+            })
+            .collect();
+        if fail_scores.len() >= FAIL_PENALTY_MIN_COUNT {
+            let fkey = format!("fsfail:{}:{}", pending.created_date, m.beatmap_id);
+            if !st.applied_map_steps.contains_key(&fkey) {
+                let latest_fail = fail_scores.iter().max_by_key(|s| s.played_at).copied();
+                let dan_opt = latest_fail
+                    .and_then(|s| dan_map.get(&(m.beatmap_id, s.rate_pct)))
+                    .or_else(|| dan_map.get(&(m.beatmap_id, m.target_rate_pct)));
+                if let Some(d) = dan_opt {
+                    let ln_ratio = bms_by_id
+                        .get(&m.beatmap_id)
+                        .map(|b| b.ln_ratio)
+                        .unwrap_or(m.ln_percent / 100.0);
+                    let weights = compute_msd_component_weights(&d.msd_json, ln_ratio);
+                    if !weights.is_empty() {
+                        let fail_ts = latest_fail.map(|s| s.played_at.max(now)).unwrap_or(now);
+                        for (sk, w) in weights {
+                            apply_skill_delta(st, &sk, FAIL_PENALTY_STEP * w, fail_ts);
+                        }
+                        st.applied_map_steps.insert(fkey, FAIL_PENALTY_STEP);
+                        changed = true;
+                    }
+                }
+            }
         }
         let Some(best_score) = scores
             .iter()
@@ -4998,6 +5038,101 @@ mod tests {
             st_final.applied_map_steps.contains_key(&block_key),
             "block overload step ({block_key}) must be settled after later sync"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_fails_lower_skill_once_and_resync_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("taktix_fail_penalty_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+
+        // Seed pure-Stream map for focus (9401) and pure-Stream map for push (9402).
+        for (id, set_id) in [(9401_i64, 19401_i64), (9402_i64, 19402_i64)] {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO beatmaps (
+                    beatmap_id, beatmapset_id, key_count, ranked_status, drain_sec, bpm_mode,
+                    ln_ratio, dominant_style, in_lazer_library, is_vibro_base, has_bpm_gimmick, is_stamina_trap
+                ) VALUES (?1, ?2, 4, 'ranked', 120.0, 180.0, 0.02, 'stream', 1, 0, 0, 0)",
+                rusqlite::params![id, set_id],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO dan_estimates_cache (
+                    beatmap_id, rate_pct, family, display_name, raw_dan, confidence,
+                    rice_raw_dan, rice_display_name, primary_tile, tiles_json, msd_json, ln_ratio
+                ) VALUES (?1, 100, 'RC', 'RC 10+', 10.5, 0.9, 10.5, 'RC 10+', 'stream', '[]', ?2, 0.02)",
+                rusqlite::params![
+                    id,
+                    r#"[["Stream",10.5],["Jumpstream",5.0],["Handstream",5.0],["JackSpeed",5.0],["Chordjack",5.0],["Technical",5.0]]"#
+                ],
+            ).unwrap();
+        }
+
+        let insert_fail = |score_id: i64, beatmap_id: i64, played_at: i64| {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO player_scores (
+                    score_id, beatmap_id, is_lazer, passed, mods_json, rate_pct,
+                    n320, n300, n200, n100, n50, n_miss, acc_305, acc_320,
+                    pp_official, played_at, is_top100
+                ) VALUES (?1, ?2, 1, 0, '[]', 100, 100, 50, 10, 5, 5, 30, 62.0, 62.0, NULL, ?3, 0)",
+                rusqlite::params![score_id, beatmap_id, played_at],
+            ).unwrap();
+        };
+
+        let created_at = now - 3600;
+        let plan = make_saved_session(
+            &today,
+            created_at,
+            "stream",
+            &[
+                (9401, 19401, "focus"),
+                (9402, 19402, "push"),
+            ],
+        );
+        let st = AdaptiveState {
+            schema_version: ADAPT_SCHEMA_VERSION,
+            fs_created_at: created_at,
+            fs_created_date: today.clone(),
+            last_updated_at: created_at,
+            ..Default::default()
+        };
+        save_adaptive(&dir, &st);
+
+        // 1 fail on Training map -> no change.
+        insert_fail(80001, 9401, now - 1000);
+        record_adaptive_from_fs(&dir, &db, &plan);
+        let after_one = load_adaptive(&dir);
+        assert_eq!(after_one.skill_dan_offset.get("stream").copied().unwrap_or(0.0), 0.0, "1 fail must not lower skill");
+
+        // 3 fails total on Training map -> lowers stream once by -0.08 Dan.
+        insert_fail(80002, 9401, now - 900);
+        insert_fail(80003, 9401, now - 800);
+        record_adaptive_from_fs(&dir, &db, &plan);
+        let after_three = load_adaptive(&dir);
+        let off_three = after_three.skill_dan_offset.get("stream").copied().unwrap_or(0.0);
+        assert!((off_three - (-0.08)).abs() < 1e-6, "3 fails must lower stream by -0.08 Dan, got {off_three}");
+
+        // Re-sync (even with a 4th fail on the same map) -> must NOT lower it a second time.
+        insert_fail(80004, 9401, now - 700);
+        record_adaptive_from_fs(&dir, &db, &plan);
+        let after_resync = load_adaptive(&dir);
+        let off_resync = after_resync.skill_dan_offset.get("stream").copied().unwrap_or(0.0);
+        assert!((off_resync - (-0.08)).abs() < 1e-6, "re-sync must not lower stream a second time, got {off_resync}");
+
+        // 3 fails on Push map -> lowers stream by another -0.08 Dan (total -0.16), once per map.
+        insert_fail(80011, 9402, now - 600);
+        insert_fail(80012, 9402, now - 500);
+        insert_fail(80013, 9402, now - 400);
+        record_adaptive_from_fs(&dir, &db, &plan);
+        let after_push = load_adaptive(&dir);
+        let off_push = after_push.skill_dan_offset.get("stream").copied().unwrap_or(0.0);
+        assert!((off_push - (-0.16)).abs() < 1e-6, "3 fails on Push map must lower stream once more to -0.16 Dan, got {off_push}");
 
         let _ = fs::remove_dir_all(&dir);
     }
