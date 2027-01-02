@@ -97,6 +97,8 @@ pub struct LiveSyncSnapshot {
     pub warmup_progress: Option<DailyWarmupState>,
     pub lucky_status: Option<String>,
     pub lucky_attempts_used: Option<i64>,
+    #[serde(default)]
+    pub api_ok: bool,
 }
 
 fn build_rate_acc_map(db: &Database) -> std::collections::HashMap<String, Vec<RateAccEntry>> {
@@ -1504,8 +1506,32 @@ async fn get_map_details(
 }
 
 #[tauri::command]
-async fn get_full_session_plan(state: State<'_, AppState>, length_mode: Option<String>, focus_skill: Option<String>, force_new: Option<bool>) -> Result<practice_plan::FullSessionPlan, String> {
-    practice_plan::get_or_build_full_session(&state, length_mode, focus_skill, force_new.unwrap_or(false))
+async fn get_full_session_plan(
+    state: State<'_, AppState>,
+    length_mode: Option<String>,
+    focus_skill: Option<String>,
+    force_new: Option<bool>,
+    sync_succeeded: Option<bool>,
+) -> Result<practice_plan::FullSessionPlan, String> {
+    practice_plan::get_or_build_full_session(
+        &state,
+        length_mode,
+        focus_skill,
+        force_new.unwrap_or(false),
+        sync_succeeded.unwrap_or(true),
+    )
+}
+#[tauri::command]
+async fn read_full_session_plan(
+    state: State<'_, AppState>,
+) -> Result<Option<practice_plan::FullSessionPlan>, String> {
+    practice_plan::read_full_session(&state)
+}
+#[tauri::command]
+async fn get_dan_summary(
+    state: State<'_, AppState>,
+) -> Result<Option<practice_plan::DanSummary>, String> {
+    practice_plan::get_dan_summary(&state)
 }
 #[tauri::command]
 async fn toggle_full_session_done(state: State<'_, AppState>, beatmap_id: i64) -> Result<practice_plan::FullSessionPlan, String> {
@@ -1712,6 +1738,7 @@ async fn poll_live_progress(
                 warmup_progress: None,
                 lucky_status: None,
                 lucky_attempts_used: None,
+                api_ok: false,
             });
         }
     }
@@ -1728,11 +1755,15 @@ async fn poll_live_progress(
         .and_then(|c| c.user_id)
         .filter(|&id| id > 0);
     let mut new_scores_count = 0usize;
+    let mut api_ok = false;
+    let mut settled_pending = false;
     let mut warmup_progress_opt: Option<DailyWarmupState> = None;
 
     if let Some(user_id) = user_id_opt {
         if let Ok(recent) = state.api.fetch_user_recent_scores(user_id, 50).await {
+            api_ok = true;
             new_scores_count = persist_recent_scores(&state.db, &recent);
+            settled_pending = practice_plan::settle_pending_fs_after_sync(&state.data_dir, &state.db);
 
             if let Ok((plan, mut w_state)) =
                 get_or_create_warmup_session(&state.db, None, now_utc)
@@ -1822,7 +1853,7 @@ async fn poll_live_progress(
 
     let changed = {
         let mut guard = state.live_poll_state.lock().unwrap();
-        let is_changed = new_scores_count > 0 || guard.last_signature != sig;
+        let is_changed = new_scores_count > 0 || settled_pending || guard.last_signature != sig;
         guard.last_signature = sig;
         is_changed
     };
@@ -1837,6 +1868,7 @@ async fn poll_live_progress(
         warmup_progress: warmup_progress_opt,
         lucky_status,
         lucky_attempts_used,
+        api_ok,
     })
 }
 
@@ -2425,6 +2457,8 @@ pub fn run() {
             get_rate_acc_by_beatmap,
             reroll_practice_map,
             get_full_session_plan,
+            read_full_session_plan,
+            get_dan_summary,
             get_style_mix_batch,
             get_map_details,
             toggle_full_session_done,

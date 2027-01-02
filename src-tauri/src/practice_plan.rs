@@ -25,6 +25,49 @@ use crate::replay_diag::{
 };
 const LN_TIMING_MED_SPLIT_MS: f64 = 12.0;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingFsItem {
+    beatmap_id: i64,
+    beatmapset_id: i64,
+    role: String,
+    target_acc: f64,
+    target_rate_pct: i32,
+    ln_percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingFsSettlement {
+    created_at: i64,
+    created_date: String,
+    cutoff_at: i64,
+    focus_skill: String,
+    #[serde(default)]
+    manual_done_ids: Vec<i64>,
+    items: Vec<PendingFsItem>,
+}
+
+fn pending_from_fs(plan: &FullSessionPlan, created_at: i64, cutoff_at: i64) -> PendingFsSettlement {
+    PendingFsSettlement {
+        created_at,
+        created_date: plan.created_date.clone(),
+        cutoff_at,
+        focus_skill: plan.focus_skill.clone(),
+        manual_done_ids: plan.manual_done_ids.clone(),
+        items: plan
+            .items
+            .iter()
+            .map(|m| PendingFsItem {
+                beatmap_id: m.beatmap_id,
+                beatmapset_id: m.beatmapset_id,
+                role: m.role.clone(),
+                target_acc: m.target_acc,
+                target_rate_pct: m.target_rate_pct,
+                ln_percent: m.ln_percent,
+            })
+            .collect(),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AdaptiveState {
     #[serde(default)]
@@ -45,6 +88,8 @@ struct AdaptiveState {
     fs_created_at: i64,
     #[serde(default)]
     fs_created_date: String,
+    #[serde(default)]
+    pending_fs_settlements: Vec<PendingFsSettlement>,
     #[serde(default)]
     last_updated_at: i64,
 }
@@ -913,29 +958,30 @@ fn record_adaptive_from_plan(data_dir: &Path, db: &Database, plan: &PracticePlan
     }
 }
 
-fn record_adaptive_from_fs(data_dir: &Path, db: &Database, plan: &FullSessionPlan) {
-    let now = chrono::Utc::now().timestamp();
-    let mut st = load_adaptive_migrated(data_dir, now).0;
-    if st.fs_created_at <= 0 || st.fs_created_date != plan.created_date {
-        return;
+fn apply_fs_settlement_to_state(
+    st: &mut AdaptiveState,
+    pending: &PendingFsSettlement,
+    scores: &[PlayerScoreRecord],
+    bms_by_id: &HashMap<i64, crate::db::BeatmapRecord>,
+    dan_map: &HashMap<(i64, i32), DanEstimateRecord>,
+    replay_signals: &ReplayAdaptationSignals,
+    now: i64,
+) -> bool {
+    if pending.created_at <= 0 || pending.created_date.is_empty() {
+        return false;
     }
-    let min_ts = st.fs_created_at.saturating_sub(300);
-    let scores = db.list_player_scores().unwrap_or_default();
-    let bms_by_id: HashMap<i64, _> = db.list_beatmaps().unwrap_or_default().into_iter().map(|b| (b.beatmap_id, b)).collect();
-    let mut dan_map: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
-    if let Ok(all_d) = db.list_all_dan_estimates() {
-        for r in all_d { dan_map.insert((r.beatmap_id, r.rate_pct), r); }
-    }
-    let replay_signals = load_replay_adaptation_signals(db, &bms_by_id, &dan_map, now.saturating_sub(30 * 86_400));
-    let manual_done_set: HashSet<i64> = plan.manual_done_ids.iter().copied().collect();
+    let min_ts = pending.created_at.saturating_sub(300);
+    let max_ts = if pending.cutoff_at > 0 { Some(pending.cutoff_at) } else { None };
+    let in_window = |ts: i64| ts >= min_ts && max_ts.is_none_or(|cap| ts < cap);
+    let manual_done_set: HashSet<i64> = pending.manual_done_ids.iter().copied().collect();
     let mut changed = false;
-    // Record 14d cooldown ONLY for maps that were actually played or manually completed.
-    for m in &plan.items {
+    // Record 14d cooldown ONLY for maps that were actually played or manually completed in this session's window.
+    for m in &pending.items {
         if m.beatmapset_id <= 0 {
             continue;
         }
         let played_hit = scores.iter().find(|s| {
-            s.beatmap_id == m.beatmap_id && s.passed && s.played_at >= min_ts
+            s.beatmap_id == m.beatmap_id && s.passed && in_window(s.played_at)
         });
         if manual_done_set.contains(&m.beatmap_id) || played_hit.is_some() {
             let ts = played_hit.map(|s| s.played_at.max(now)).unwrap_or(now);
@@ -949,7 +995,7 @@ fn record_adaptive_from_fs(data_dir: &Path, db: &Database, plan: &FullSessionPla
     let mut focus_accs: Vec<f64> = Vec::new();
     let mut focus_weight_acc: HashMap<String, f64> = HashMap::new();
     let mut focus_target_acc: f64 = 96.0;
-    for m in &plan.items {
+    for m in &pending.items {
         if m.role != "focus" && m.role != "push" {
             continue;
         }
@@ -960,7 +1006,7 @@ fn record_adaptive_from_fs(data_dir: &Path, db: &Database, plan: &FullSessionPla
                     && s.passed
                     && s.acc_305 > 0.0
                     && s.rate_pct >= m.target_rate_pct
-                    && s.played_at >= min_ts
+                    && in_window(s.played_at)
                     && !crate::player_profiler::has_disqualifying_mod(&s.mods_json)
             })
             .max_by(|a, b| a.acc_305.total_cmp(&b.acc_305))
@@ -988,8 +1034,8 @@ fn record_adaptive_from_fs(data_dir: &Path, db: &Database, plan: &FullSessionPla
             );
             let is_mash = m1k > 30.0 || replay_signals.mash_flag_by_beatmap.contains(&(m.beatmap_id, best_score.rate_pct));
             let is_stam = replay_signals.stamina_drop_by_beatmap.contains(&(m.beatmap_id, best_score.rate_pct));
-            let key = format!("fs:{}:{}:{}", plan.created_date, m.beatmap_id, best_score.rate_pct);
-            if apply_weighted_adaptive_result(&mut st, key, &weights, best_score.acc_305 - m.target_acc, &m.role, is_mash, is_stam, best_score.played_at.max(now)) {
+            let key = format!("fs:{}:{}:{}", pending.created_date, m.beatmap_id, best_score.rate_pct);
+            if apply_weighted_adaptive_result(st, key, &weights, best_score.acc_305 - m.target_acc, &m.role, is_mash, is_stam, best_score.played_at.max(now)) {
                 changed = true;
             }
         }
@@ -1001,16 +1047,84 @@ fn record_adaptive_from_fs(data_dir: &Path, db: &Database, plan: &FullSessionPla
                 .into_iter()
                 .map(|(k, v)| (k, v / wsum))
                 .collect();
-            let bkey = format!("fsblock:{}:{}", plan.created_date, plan.focus_skill);
-            if apply_weighted_block_overload_step(&mut st, bkey, &avg_weights, &focus_accs, focus_target_acc, now) {
+            let bkey = format!("fsblock:{}:{}", pending.created_date, pending.focus_skill);
+            if apply_weighted_block_overload_step(st, bkey, &avg_weights, &focus_accs, focus_target_acc, now) {
                 changed = true;
             }
         }
     }
+    changed
+}
+
+fn load_fs_settlement_inputs(
+    db: &Database,
+    now: i64,
+) -> (
+    Vec<PlayerScoreRecord>,
+    HashMap<i64, crate::db::BeatmapRecord>,
+    HashMap<(i64, i32), DanEstimateRecord>,
+    ReplayAdaptationSignals,
+) {
+    let scores = db.list_player_scores().unwrap_or_default();
+    let bms_by_id: HashMap<i64, _> = db
+        .list_beatmaps()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| (b.beatmap_id, b))
+        .collect();
+    let mut dan_map: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
+    if let Ok(all_d) = db.list_all_dan_estimates() {
+        for r in all_d {
+            dan_map.insert((r.beatmap_id, r.rate_pct), r);
+        }
+    }
+    let replay_signals = load_replay_adaptation_signals(db, &bms_by_id, &dan_map, now.saturating_sub(30 * 86_400));
+    (scores, bms_by_id, dan_map, replay_signals)
+}
+
+fn record_adaptive_from_fs(data_dir: &Path, db: &Database, plan: &FullSessionPlan) {
+    let now = chrono::Utc::now().timestamp();
+    let mut st = load_adaptive_migrated(data_dir, now).0;
+    if st.fs_created_at <= 0 || st.fs_created_date != plan.created_date {
+        return;
+    }
+    let pending = pending_from_fs(plan, st.fs_created_at, 0);
+    let (scores, bms_by_id, dan_map, replay_signals) = load_fs_settlement_inputs(db, now);
+    if apply_fs_settlement_to_state(&mut st, &pending, &scores, &bms_by_id, &dan_map, &replay_signals, now) {
+        st.last_updated_at = now;
+        save_adaptive(data_dir, &st);
+    }
+}
+
+fn settle_fs_with_cutoff(data_dir: &Path, db: &Database, pending: &PendingFsSettlement) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    let mut st = load_adaptive_migrated(data_dir, now).0;
+    let (scores, bms_by_id, dan_map, replay_signals) = load_fs_settlement_inputs(db, now);
+    let changed = apply_fs_settlement_to_state(&mut st, pending, &scores, &bms_by_id, &dan_map, &replay_signals, now);
     if changed {
         st.last_updated_at = now;
         save_adaptive(data_dir, &st);
     }
+    changed
+}
+
+pub fn settle_pending_fs_after_sync(data_dir: &Path, db: &Database) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    let mut st = load_adaptive_migrated(data_dir, now).0;
+    if st.pending_fs_settlements.is_empty() {
+        return false;
+    }
+    let pending_list = std::mem::take(&mut st.pending_fs_settlements);
+    let (scores, bms_by_id, dan_map, replay_signals) = load_fs_settlement_inputs(db, now);
+    let mut any_changed = false;
+    for p in &pending_list {
+        if apply_fs_settlement_to_state(&mut st, p, &scores, &bms_by_id, &dan_map, &replay_signals, now) {
+            any_changed = true;
+        }
+    }
+    st.last_updated_at = now;
+    save_adaptive(data_dir, &st);
+    any_changed
 }
 
 fn sync_adaptive_from_all_scores(data_dir: &Path, db: &Database) {
@@ -2000,6 +2114,14 @@ pub struct FullSessionItem {
     pub display_style: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DanSummary {
+    pub rc_dan: f64,
+    pub rc_dan_label: String,
+    pub ln_dan: f64,
+    pub ln_dan_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullSessionPlan {
     pub created_date: String,
     #[serde(default)]
@@ -2822,23 +2944,90 @@ fn load_fs_ctx(state: &AppState) -> Result<(Vec<CachedMapAnalysis>, HashSet<i64>
     load_fs_ctx_db(&state.db)
 }
 
-pub fn get_or_build_full_session(state: &AppState, len: Option<String>, ov_in: Option<String>, force: bool) -> Result<FullSessionPlan, String> {
-    get_or_build_full_session_inner(&state.data_dir, &state.db, len, ov_in, force)
+pub fn read_full_session(state: &AppState) -> Result<Option<FullSessionPlan>, String> {
+    read_full_session_inner(&state.data_dir, &state.db)
 }
 
-fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<String>, ov_in: Option<String>, force: bool) -> Result<FullSessionPlan, String> {
+fn read_full_session_inner(data_dir: &Path, db: &Database) -> Result<Option<FullSessionPlan>, String> {
+    let path = data_dir.join("full_session.json");
+    let Some(mut s) = load_saved_fs(&path) else {
+        return Ok(None);
+    };
+    refresh_fs(db, &mut s);
+    let scores_live = db.list_player_scores().unwrap_or_default();
+    let bms_live: HashMap<i64, _> = db.list_beatmaps().unwrap_or_default().into_iter().map(|b| (b.beatmap_id, b)).collect();
+    let mut d_live: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
+    if let Ok(ad) = db.list_all_dan_estimates() {
+        for r in ad { d_live.insert((r.beatmap_id, r.rate_pct), r); }
+    }
+    if let Some((rc_opt, ln_opt)) = crate::pp_push::compute_cached_dan_summary_with_cache(db, &scores_live, &bms_live, None, &mut d_live) {
+        if let Some((v, lbl)) = rc_opt { s.rc_dan = v; s.rc_dan_label = lbl; }
+        if let Some((v, lbl)) = ln_opt { s.ln_dan = v; s.ln_dan_label = lbl; }
+    }
+    s.replay_cue = load_replay_analyzer_cue(db);
+    Ok(Some(s))
+}
+
+pub fn get_dan_summary(state: &AppState) -> Result<Option<DanSummary>, String> {
+    get_dan_summary_inner(&state.data_dir, &state.db)
+}
+
+fn get_dan_summary_inner(data_dir: &Path, db: &Database) -> Result<Option<DanSummary>, String> {
+    let scores_live = db.list_player_scores().unwrap_or_default();
+    let bms_live: HashMap<i64, _> = db.list_beatmaps().unwrap_or_default().into_iter().map(|b| (b.beatmap_id, b)).collect();
+    let mut d_live: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
+    if let Ok(ad) = db.list_all_dan_estimates() {
+        for r in ad { d_live.insert((r.beatmap_id, r.rate_pct), r); }
+    }
+    let saved = load_saved_fs(&data_dir.join("full_session.json"));
+    let (mut rc_dan, mut rc_dan_label, mut ln_dan, mut ln_dan_label) = match saved {
+        Some(ref p) => (p.rc_dan, p.rc_dan_label.clone(), p.ln_dan, p.ln_dan_label.clone()),
+        None => (0.0, String::new(), 0.0, String::new()),
+    };
+    if let Some((rc_opt, ln_opt)) = crate::pp_push::compute_cached_dan_summary_with_cache(db, &scores_live, &bms_live, None, &mut d_live) {
+        if let Some((v, lbl)) = rc_opt { rc_dan = v; rc_dan_label = lbl; }
+        if let Some((v, lbl)) = ln_opt { ln_dan = v; ln_dan_label = lbl; }
+    }
+    if rc_dan > 0.0 || ln_dan > 0.0 {
+        Ok(Some(DanSummary { rc_dan, rc_dan_label, ln_dan, ln_dan_label }))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn get_or_build_full_session(
+    state: &AppState,
+    len: Option<String>,
+    ov_in: Option<String>,
+    force: bool,
+    sync_succeeded: bool,
+) -> Result<FullSessionPlan, String> {
+    get_or_build_full_session_inner(&state.data_dir, &state.db, len, ov_in, force, sync_succeeded)
+}
+
+fn get_or_build_full_session_inner(
+    data_dir: &Path,
+    db: &Database,
+    len: Option<String>,
+    ov_in: Option<String>,
+    force: bool,
+    sync_succeeded: bool,
+) -> Result<FullSessionPlan, String> {
     let path = data_dir.join("full_session.json");
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let mode = norm_len(len.as_deref());
     let ov = ov_in.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| TRAINABLE_SKILLS.contains(&s.as_str()));
     let prev_saved = load_saved_fs(&path);
-    if let Some(ref prev_fs) = prev_saved { record_adaptive_from_fs(data_dir, db, prev_fs); }
-    sync_adaptive_from_all_scores(data_dir, db);
     if !force {
         if let Some(mut s) = prev_saved.clone() {
             let len_ok = len.is_none() || s.length_mode == mode;
             let ov_ok = ov_in.is_none() || s.focus_override == ov;
             if s.created_date == today && len_ok && ov_ok && !s.items.is_empty() && !s.priorities.is_empty() {
+                if sync_succeeded {
+                    let _ = settle_pending_fs_after_sync(data_dir, db);
+                }
+                record_adaptive_from_fs(data_dir, db, &s);
+                sync_adaptive_from_all_scores(data_dir, db);
                 refresh_fs(db, &mut s);
                 // Keep displayed RC/LN Dan synced with the live SQLite Dan cache (no disk I/O).
                 let scores_live = db.list_player_scores().unwrap_or_default();
@@ -2855,6 +3044,28 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
         }
     }
     let now = chrono::Utc::now().timestamp();
+    if sync_succeeded {
+        let _ = settle_pending_fs_after_sync(data_dir, db);
+    }
+    let mut pending_to_queue: Option<PendingFsSettlement> = None;
+    if let Some(ref prev_fs) = prev_saved {
+        let st_before = load_adaptive_migrated(data_dir, now).0;
+        let prev_created_at = if prev_fs.created_at > 0 {
+            prev_fs.created_at
+        } else if st_before.fs_created_at > 0 && st_before.fs_created_date == prev_fs.created_date {
+            st_before.fs_created_at
+        } else {
+            0
+        };
+        if prev_created_at > 0 && !prev_fs.items.is_empty() {
+            let pending = pending_from_fs(prev_fs, prev_created_at, now);
+            let _ = settle_fs_with_cutoff(data_dir, db, &pending);
+            if !sync_succeeded {
+                pending_to_queue = Some(pending);
+            }
+        }
+    }
+    sync_adaptive_from_all_scores(data_dir, db);
     let mut adaptive = load_adaptive_migrated(data_dir, now).0;
     adaptive.recent_fs_beatmapsets.retain(|_, &mut ts| ts >= now.saturating_sub(14 * 86_400));
     let replay_cue = load_replay_analyzer_cue(db);
@@ -3046,6 +3257,14 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
         if adaptive.last_fs_skills.len() > 4 { let d = adaptive.last_fs_skills.len() - 4; adaptive.last_fs_skills.drain(0..d); }
     }
     // Do not bulk-add unplayed generated maps to the 14d cooldown; played/completed maps are recorded in record_adaptive_from_fs.
+    if let Some(pending) = pending_to_queue {
+        let already = adaptive.pending_fs_settlements.iter().any(|p| {
+            p.created_at == pending.created_at && p.created_date == pending.created_date
+        });
+        if !already {
+            adaptive.pending_fs_settlements.push(pending);
+        }
+    }
     adaptive.fs_created_at = now; adaptive.fs_created_date = today.clone(); adaptive.last_updated_at = now;
     save_adaptive(data_dir, &adaptive);
     let adaptive_active = !adaptive.skill_dan_offset.is_empty() || !adaptive.auto_score_ts.is_empty();
@@ -3494,6 +3713,7 @@ mod tests {
                 &db,
                 Some("normal".to_string()),
                 ov.map(|s| s.to_string()),
+                true,
                 true,
             ).expect("full_session should generate");
 
@@ -4480,5 +4700,305 @@ mod tests {
             &skill_dans, &skill_srs, &HashSet::new(), None,
         );
         assert!(skipped_pick.is_none(), "manual_skip map must never be picked");
+    }
+
+    fn seed_test_beatmap_and_dan(db: &Database, id: i64, set_id: i64, style: &str, dan_val: f64, sr: f64) {
+        let msd = format!(
+            r#"[["Stream",{dan_val:.2}],["Jumpstream",{:.2}],["Handstream",{:.2}],["JackSpeed",{:.2}],["Chordjack",{:.2}],["Technical",{:.2}]]"#,
+            dan_val - 0.8, dan_val - 1.0, dan_val - 1.2, dan_val - 1.1, dan_val - 1.0
+        );
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO beatmaps (
+                beatmap_id, beatmapset_id, key_count, ranked_status, drain_sec, bpm_mode,
+                ln_ratio, dominant_style, in_lazer_library, is_vibro_base, has_bpm_gimmick, is_stamina_trap
+            ) VALUES (?1, ?2, 4, 'ranked', 120.0, 180.0, 0.05, ?3, 1, 0, 0, 0)",
+            rusqlite::params![id, set_id, style],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO beatmap_metrics_by_rate (beatmap_id, rate_pct, rosu_sr) VALUES (?1, 100, ?2)",
+            rusqlite::params![id, sr],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO dan_estimates_cache (
+                beatmap_id, rate_pct, family, display_name, raw_dan, confidence,
+                rice_raw_dan, rice_display_name, primary_tile, tiles_json, msd_json, ln_ratio
+            ) VALUES (?1, 100, 'RC', 'RC 10+', ?2, 0.9, ?2, 'RC 10+', ?3, '[]', ?4, 0.05)",
+            rusqlite::params![id, dan_val, style, msd],
+        ).unwrap();
+    }
+
+    fn insert_test_score(db: &Database, score_id: i64, beatmap_id: i64, acc: f64, played_at: i64) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO player_scores (
+                score_id, beatmap_id, is_lazer, passed, mods_json, rate_pct,
+                n320, n300, n200, n100, n50, n_miss, acc_305, acc_320,
+                pp_official, played_at, is_top100
+            ) VALUES (?1, ?2, 1, 1, '[]', 100, 600, 150, 5, 0, 0, 1, ?3, ?3, 250.0, ?4, 0)",
+            rusqlite::params![score_id, beatmap_id, acc, played_at],
+        ).unwrap();
+    }
+
+    fn make_saved_session(created_date: &str, created_at: i64, focus_skill: &str, item_ids: &[(i64, i64, &str)]) -> FullSessionPlan {
+        let items = item_ids
+            .iter()
+            .map(|&(id, set_id, role)| FullSessionItem {
+                block: if role == "push" { "push" } else if role == "finisher" { "finisher" } else { "weakness" }.to_string(),
+                beatmap_id: id,
+                beatmapset_id: set_id,
+                role: role.to_string(),
+                target_acc: if role == "push" { 94.0 } else { 96.0 },
+                target_rate_pct: 100,
+                skill: focus_skill.to_string(),
+                dan_label: Some("RC 10+".to_string()),
+                status: "ranked".to_string(),
+                rosu_sr: 5.2,
+                bpm: 180.0,
+                ln_percent: 5.0,
+                total_length: 130,
+                in_lazer_library: true,
+                played: false,
+                manual_done: false,
+                meta: cache_to_meta(&mk_meta(id, &format!("Map {id}"), "Diff", "ranked", 5.2, 180.0, 130, focus_skill)),
+                display_style: Some(focus_skill.to_string()),
+            })
+            .collect();
+        FullSessionPlan {
+            created_date: created_date.to_string(),
+            created_at,
+            length_mode: "normal".to_string(),
+            focus_override: None,
+            focus_skill: focus_skill.to_string(),
+            focus_label: "Stream / Speed".to_string(),
+            rc_dan: 10.5,
+            rc_dan_label: "RC 10+".to_string(),
+            ln_dan: 10.0,
+            ln_dan_label: "LN 10".to_string(),
+            est_minutes: 30,
+            items,
+            manual_done_ids: Vec::new(),
+            completed_count: 0,
+            total_count: item_ids.len(),
+            priorities: vec![SkillDiagnosis {
+                skill: focus_skill.to_string(),
+                label: "Stream / Speed".to_string(),
+                comfort_sr: 5.2,
+                comfort_dan: 10.5,
+                dan_label: "RC 10+".to_string(),
+                avg_acc: 96.0,
+                total_plays: 10,
+                recent_30_plays: 10,
+                priority_score: 5.0,
+                reason: "test".to_string(),
+            }],
+            rotated_reason: None,
+            adaptive_active: true,
+            global_avg_acc: 96.0,
+            replay_cue: None,
+            focus_backfill_note: None,
+        }
+    }
+
+    #[test]
+    fn after_day_change_read_only_does_not_replace_saved_session() {
+        let dir = std::env::temp_dir().join(format!("taktix_daychange_ro_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let yesterday = (chrono::Local::now() - chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+
+        seed_test_beatmap_and_dan(&db, 9101, 19101, "stream", 10.5, 5.2);
+        seed_test_beatmap_and_dan(&db, 9102, 19102, "stream", 10.8, 5.4);
+
+        let prev_plan = make_saved_session(&yesterday, now - 6 * 3600, "stream", &[(9101, 19101, "focus"), (9102, 19102, "push")]);
+        save_fs(&dir.join("full_session.json"), &prev_plan);
+        let st = AdaptiveState {
+            schema_version: ADAPT_SCHEMA_VERSION,
+            fs_created_at: now - 6 * 3600,
+            fs_created_date: yesterday.clone(),
+            last_updated_at: now - 6 * 3600,
+            ..Default::default()
+        };
+        save_adaptive(&dir, &st);
+
+        // First new score played after day change.
+        insert_test_score(&db, 70001, 9101, 97.5, now);
+
+        let read_back = read_full_session_inner(&dir, &db).unwrap().expect("saved session should be returned");
+        assert_eq!(read_back.created_date, yesterday, "background read must keep yesterday's session");
+        assert_eq!(
+            read_back.items.iter().map(|i| i.beatmap_id).collect::<Vec<_>>(),
+            vec![9101, 9102],
+            "background read must not swap the session list"
+        );
+        assert!(read_back.items[0].played, "read-only refresh should still mark newly played map as played");
+
+        // File on disk must remain untouched (still yesterday's session) and adaptive state unchanged.
+        let on_disk = load_saved_fs(&dir.join("full_session.json")).unwrap();
+        assert_eq!(on_disk.created_date, yesterday);
+        let st_after = load_adaptive(&dir);
+        assert_eq!(st_after.fs_created_date, yesterday);
+        assert!(st_after.recent_fs_beatmapsets.is_empty(), "read-only call must not mutate adaptive cooldowns");
+
+        // get_dan_summary_inner must also be strictly read-only.
+        let dan = get_dan_summary_inner(&dir, &db).unwrap().expect("dan summary");
+        assert!(dan.rc_dan > 0.0);
+        assert_eq!(load_saved_fs(&dir.join("full_session.json")).unwrap().created_date, yesterday);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scores_from_hours_ago_while_app_closed_settle_previous_session() {
+        let dir = std::env::temp_dir().join(format!("taktix_closed_settle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let yesterday = (chrono::Local::now() - chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+
+        seed_test_beatmap_and_dan(&db, 9201, 19201, "stream", 10.5, 5.2);
+        seed_test_beatmap_and_dan(&db, 9202, 19202, "stream", 10.6, 5.3);
+        seed_test_beatmap_and_dan(&db, 9203, 19203, "stream", 10.9, 5.5);
+
+        let prev_created_at = now - 6 * 3600; // within 24 h API window
+        let prev_plan = make_saved_session(
+            &yesterday,
+            prev_created_at,
+            "stream",
+            &[(9201, 19201, "focus"), (9202, 19202, "focus"), (9203, 19203, "push")],
+        );
+        save_fs(&dir.join("full_session.json"), &prev_plan);
+        let st = AdaptiveState {
+            schema_version: ADAPT_SCHEMA_VERSION,
+            fs_created_at: prev_created_at,
+            fs_created_date: yesterday.clone(),
+            last_updated_at: prev_created_at,
+            ..Default::default()
+        };
+        save_adaptive(&dir, &st);
+
+        // Simulate 2 focus scores played 3 hours ago while app was closed, now fetched before creating new session.
+        insert_test_score(&db, 70101, 9201, 97.4, now - 3 * 3600);
+        insert_test_score(&db, 70102, 9202, 97.6, now - 3 * 3600 + 180);
+
+        let new_plan = get_or_build_full_session_inner(&dir, &db, Some("normal".to_string()), None, false, true)
+            .expect("should build today's session");
+        assert_eq!(new_plan.created_date, chrono::Local::now().format("%Y-%m-%d").to_string());
+
+        let st_after = load_adaptive(&dir);
+        assert!(
+            st_after.recent_fs_beatmapsets.contains_key(&19201),
+            "played map 9201 from 3h ago must enter 14d cooldown"
+        );
+        assert!(
+            st_after.recent_fs_beatmapsets.contains_key(&19202),
+            "played map 9202 from 3h ago must enter 14d cooldown"
+        );
+        assert!(
+            !st_after.recent_fs_beatmapsets.contains_key(&19203),
+            "unplayed map must not enter 14d cooldown"
+        );
+        let block_key = format!("fsblock:{yesterday}:stream");
+        assert!(
+            st_after.applied_map_steps.contains_key(&block_key),
+            "previous session block overload step ({block_key}) must be settled"
+        );
+        assert!(
+            st_after.pending_fs_settlements.is_empty(),
+            "no pending settlements should remain when sync succeeded"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_fallback_allows_entry_and_settles_only_pre_cutoff_scores_after_sync() {
+        let dir = std::env::temp_dir().join(format!("taktix_offline_fb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let yesterday = (chrono::Local::now() - chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+
+        seed_test_beatmap_and_dan(&db, 9301, 19301, "stream", 10.5, 5.2);
+        seed_test_beatmap_and_dan(&db, 9302, 19302, "stream", 10.6, 5.3);
+        seed_test_beatmap_and_dan(&db, 9303, 19303, "stream", 10.7, 5.3);
+        seed_test_beatmap_and_dan(&db, 9304, 19304, "stream", 10.8, 5.4);
+
+        let prev_created_at = now - 6 * 3600;
+        let prev_plan = make_saved_session(
+            &yesterday,
+            prev_created_at,
+            "stream",
+            &[
+                (9301, 19301, "focus"),
+                (9302, 19302, "focus"),
+                (9303, 19303, "focus"),
+                (9304, 19304, "push"),
+            ],
+        );
+        save_fs(&dir.join("full_session.json"), &prev_plan);
+        let st = AdaptiveState {
+            schema_version: ADAPT_SCHEMA_VERSION,
+            fs_created_at: prev_created_at,
+            fs_created_date: yesterday.clone(),
+            last_updated_at: prev_created_at,
+            ..Default::default()
+        };
+        save_adaptive(&dir, &st);
+
+        // Enter Training offline (sync_succeeded = false): must succeed and preserve yesterday's session as pending.
+        let new_plan = get_or_build_full_session_inner(&dir, &db, Some("normal".to_string()), None, false, false)
+            .expect("offline fallback must allow entering training");
+        assert_eq!(new_plan.created_date, chrono::Local::now().format("%Y-%m-%d").to_string());
+
+        let st_mid = load_adaptive(&dir);
+        assert_eq!(st_mid.pending_fs_settlements.len(), 1, "previous session must be preserved for later sync");
+        let cutoff = st_mid.pending_fs_settlements[0].cutoff_at;
+        assert_eq!(st_mid.pending_fs_settlements[0].created_at, prev_created_at);
+        assert_eq!(st_mid.pending_fs_settlements[0].created_date, yesterday);
+        assert!(st_mid.recent_fs_beatmapsets.is_empty(), "offline without scores should not add cooldown yet");
+
+        // Later successful sync delivers:
+        // - maps 9301 and 9302 played BEFORE the new session was created (must count!)
+        // - map 9303 played AFTER the new session was created (must NOT count toward yesterday's session!)
+        insert_test_score(&db, 70201, 9301, 97.6, cutoff - 1800);
+        insert_test_score(&db, 70202, 9302, 97.4, cutoff - 1500);
+        insert_test_score(&db, 70203, 9303, 98.0, cutoff + 60);
+
+        let settled = settle_pending_fs_after_sync(&dir, &db);
+        assert!(settled, "pending settlement must apply after later sync");
+
+        let st_final = load_adaptive(&dir);
+        assert!(
+            st_final.pending_fs_settlements.is_empty(),
+            "pending queue must be cleared once settled after successful sync"
+        );
+        assert!(
+            st_final.recent_fs_beatmapsets.contains_key(&19301),
+            "pre-cutoff score (9301) must enter 14d cooldown"
+        );
+        assert!(
+            st_final.recent_fs_beatmapsets.contains_key(&19302),
+            "pre-cutoff score (9302) must enter 14d cooldown"
+        );
+        assert!(
+            !st_final.recent_fs_beatmapsets.contains_key(&19303),
+            "post-cutoff score (9303) must NOT be counted for previous session"
+        );
+        assert!(
+            !st_final.recent_fs_beatmapsets.contains_key(&19304),
+            "unplayed map (9304) must NOT enter 14d cooldown"
+        );
+        let block_key = format!("fsblock:{yesterday}:stream");
+        assert!(
+            st_final.applied_map_steps.contains_key(&block_key),
+            "block overload step ({block_key}) must be settled after later sync"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

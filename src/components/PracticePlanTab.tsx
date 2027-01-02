@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Activity, AlertTriangle, Bookmark, Check, ExternalLink, Flame, Loader2, RefreshCw, Sparkles, TrendingUp } from "lucide-react";
 import { MiniAudioPreview } from "./AudioContext";
@@ -71,14 +71,20 @@ const MiniBars: React.FC<{ profile?: number[] }> = ({ profile }) => {
   );
 };
 
+const localTodayIso = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+
 export const PracticePlanTab: React.FC<{
   lang: string; openingMapIds: Record<number, boolean>; queueIds: Set<number>;
   playedBeatmapIds?: Set<number>; bestAccByBeatmap?: Record<string, number>;
   rateAccByBeatmap?: Record<string, RateAccEntry[]>; playedIdsLoaded: boolean; liveSyncVersion?: number;
+  onSyncBeforeNewSession?: () => Promise<boolean>;
   onOpenBeatmap: (id: number, title?: string) => void; onOpenSimilar: (id: number) => void;
   onOpenDetails?: (id: number, ratePct?: number, title?: string) => void;
   onToggleQueueById: (id: number, seed?: { beatmap_id: number; beatmapset_id: number; status: string; sr: number; bpm: number; drain_sec: number; ln_ratio: number; style: string; rate_pct?: number; in_lazer_library?: boolean; peer_count?: number; direct: { title: string; artist: string; version: string; creator: string; genre_name: string; language_name: string; tags: string; favourite_count: number; play_count: number; chordjack_score: number; speedjack_score: number; density_profile: number[]; }; }) => void; onNotify: (m: string, t?: "info" | "success" | "error") => void;
-}> = ({ lang, openingMapIds, queueIds, rateAccByBeatmap = {}, liveSyncVersion = 0, onOpenBeatmap, onOpenSimilar, onOpenDetails, onToggleQueueById, onNotify }) => {
+}> = ({ lang, openingMapIds, queueIds, rateAccByBeatmap = {}, liveSyncVersion = 0, onSyncBeforeNewSession, onOpenBeatmap, onOpenSimilar, onOpenDetails, onToggleQueueById, onNotify }) => {
   const [focus, setFocus] = useState<string>("auto");
   const [lengthMode, setLengthMode] = useState<"short" | "normal" | "long">(() => {
     try {
@@ -94,6 +100,13 @@ export const PracticePlanTab: React.FC<{
   const [rerollingKey, setRerollingKey] = useState<string | null>(null);
   const [todayStats, setTodayStats] = useState<TodayMiniStats | null>(null);
   const [warmupState, setWarmupState] = useState<WarmupStateMini | null>(null);
+  const langRef = useRef(lang);
+  const onNotifyRef = useRef(onNotify);
+  const onSyncRef = useRef(onSyncBeforeNewSession);
+  const loadReqIdRef = useRef(0);
+  useEffect(() => { langRef.current = lang; }, [lang]);
+  useEffect(() => { onNotifyRef.current = onNotify; }, [onNotify]);
+  useEffect(() => { onSyncRef.current = onSyncBeforeNewSession; }, [onSyncBeforeNewSession]);
 
   const trSkill = (lbl: string) => (lang === "en" ? lbl.replace("LN (Holdy)", "LN (Holds)") : lbl);
   const trReason = (r: string) => {
@@ -114,17 +127,50 @@ export const PracticePlanTab: React.FC<{
   const onlySlow = (id: number, req: number): boolean => { const l = rateAccByBeatmap[String(id)]; return Boolean(l && l.length && l.every((e) => e.rate < req)); };
 
   const loadSess = useCallback(async (lk: "short" | "normal" | "long", fk: string, force: boolean) => {
+    const reqId = ++loadReqIdRef.current;
     setLoadingSession(true);
     try {
-      const r = await invoke<FullSessionPlan>("get_full_session_plan", { lengthMode: lk, focusSkill: fk === "auto" ? null : fk, forceNew: force });
+      const ov = fk === "auto" ? null : fk;
+      if (!force) {
+        const existing = await invoke<FullSessionPlan | null>("read_full_session_plan").catch(() => null);
+        if (loadReqIdRef.current !== reqId) return;
+        if (
+          existing &&
+          existing.created_date === localTodayIso() &&
+          existing.length_mode === lk &&
+          (existing.focus_override ?? null) === ov &&
+          existing.items.length > 0 &&
+          (existing.priorities?.length ?? 0) > 0
+        ) {
+          setFullSession(existing);
+          return;
+        }
+      }
+      const syncSucceeded = onSyncRef.current ? await onSyncRef.current() : true;
+      if (loadReqIdRef.current !== reqId) return;
+      const r = await invoke<FullSessionPlan>("get_full_session_plan", {
+        lengthMode: lk,
+        focusSkill: ov,
+        forceNew: force,
+        syncSucceeded,
+      });
+      if (loadReqIdRef.current !== reqId) return;
       setFullSession(r);
       if (force) {
         setSessionGen((g) => g + 1);
-        onNotify(lang === "en" ? `New session: ${r.focus_label.replace("LN (Holdy)", "LN (Holds)")}!` : `Nowa sesja: ${r.focus_label}!`, "success");
+        const curLang = langRef.current;
+        onNotifyRef.current(curLang === "en" ? `New session: ${r.focus_label.replace("LN (Holdy)", "LN (Holds)")}!` : `Nowa sesja: ${r.focus_label}!`, "success");
       }
-    } catch (e) { onNotify(typeof e === "string" ? e : "Full session error", "error"); }
-    finally { setLoadingSession(false); }
-  }, [lang, onNotify]);
+    } catch (e) {
+      if (loadReqIdRef.current === reqId) {
+        onNotifyRef.current(typeof e === "string" ? e : "Full session error", "error");
+      }
+    } finally {
+      if (loadReqIdRef.current === reqId) {
+        setLoadingSession(false);
+      }
+    }
+  }, []);
 
   useEffect(() => { void loadSess(lengthMode, focus, false); }, [lengthMode, focus, loadSess]);
   useEffect(() => {
@@ -133,8 +179,10 @@ export const PracticePlanTab: React.FC<{
   }, [liveSyncVersion]);
   useEffect(() => {
     if (liveSyncVersion <= 0) return;
-    void invoke<FullSessionPlan>("get_full_session_plan", { lengthMode: null, focusSkill: null, forceNew: false }).then(setFullSession).catch(() => {});
-  }, [liveSyncVersion, lengthMode, focus]);
+    void invoke<FullSessionPlan | null>("read_full_session_plan")
+      .then((res) => { if (res) setFullSession(res); })
+      .catch(() => {});
+  }, [liveSyncVersion]);
 
   const roleBadge = (role: string) =>
     role === "push" ? { text: "PUSH", bg: "rgba(248,113,113,0.20)", col: "#fca5a5" }

@@ -227,6 +227,7 @@ interface LiveSyncSnapshot {
   warmup_progress: DailyWarmupState | null;
   lucky_status: string | null;
   lucky_attempts_used: number | null;
+  api_ok?: boolean;
 }
 
 interface UpdateInfo {
@@ -376,6 +377,7 @@ function InnerApp() {
   const [retriedIds, setRetriedIds] = useState<Set<number>>(() => new Set());
   const playedIdsLoadedRef = useRef<boolean>(false);
   const livePollInFlightRef = useRef<boolean>(false);
+  const livePollInFlightPromiseRef = useRef<Promise<boolean> | null>(null);
   const fastModeUntilRef = useRef<number>(0);
   const lastFocusPollRef = useRef<number>(0);
   const prevLuckyStatusRef = useRef<string | null>(null);
@@ -1107,42 +1109,67 @@ function InnerApp() {
   }, []);
 
   const pollLiveProgress = useCallback(
-    async (forceApi = false) => {
-      if (!configured || livePollInFlightRef.current) return;
-      livePollInFlightRef.current = true;
-      try {
-        const snap = await invoke<LiveSyncSnapshot>("poll_live_progress", { forceApi });
-        if (snap.throttled) return;
-        if (snap.changed || !playedIdsLoadedRef.current) {
-          setPlayedBeatmapIds(new Set(snap.completed_beatmap_ids));
-          setBestAccByBeatmap(snap.best_acc_by_beatmap);
-          setRateAccByBeatmap(snap.rate_acc_by_beatmap ?? {});
-          playedIdsLoadedRef.current = true;
-          setPlayedIdsLoaded(true);
-          if (snap.warmup_progress) {
-            setWarmupProgress(snap.warmup_progress);
-          }
-          if (prevLuckyStatusRef.current === "active") {
-            if (snap.lucky_status === "cleared") pushToast(t("toastLuckyCleared"), "success");
-            else if (snap.lucky_status === "failed") pushToast(t("toastLuckyFailed"), "error");
-          }
-          prevLuckyStatusRef.current = snap.lucky_status;
-          if (snap.changed) {
-            setLiveSyncVersion((v) => v + 1);
-            try {
-              const rep = await invoke<{ retry_summaries?: { beatmap_id: number }[] }>("get_progress_report");
-              if (rep?.retry_summaries) setRetriedIds(new Set(rep.retry_summaries.map((r) => r.beatmap_id)));
-            } catch {}
-          }
-        }
-      } catch {
-        // ignore transient offline / rate-limit errors
-      } finally {
-        livePollInFlightRef.current = false;
+    async (forceApi = false): Promise<boolean> => {
+      if (!configured) return false;
+      if (livePollInFlightRef.current) {
+        return livePollInFlightPromiseRef.current ?? false;
       }
+      livePollInFlightRef.current = true;
+      const task = (async (): Promise<boolean> => {
+        try {
+          const snap = await invoke<LiveSyncSnapshot>("poll_live_progress", { forceApi });
+          if (snap.throttled) return Boolean(snap.api_ok);
+          if (snap.changed || !playedIdsLoadedRef.current) {
+            setPlayedBeatmapIds(new Set(snap.completed_beatmap_ids));
+            setBestAccByBeatmap(snap.best_acc_by_beatmap);
+            setRateAccByBeatmap(snap.rate_acc_by_beatmap ?? {});
+            playedIdsLoadedRef.current = true;
+            setPlayedIdsLoaded(true);
+            if (snap.warmup_progress) {
+              setWarmupProgress(snap.warmup_progress);
+            }
+            if (prevLuckyStatusRef.current === "active") {
+              if (snap.lucky_status === "cleared") pushToast(t("toastLuckyCleared"), "success");
+              else if (snap.lucky_status === "failed") pushToast(t("toastLuckyFailed"), "error");
+            }
+            prevLuckyStatusRef.current = snap.lucky_status;
+            if (snap.changed) {
+              setLiveSyncVersion((v) => v + 1);
+              try {
+                const rep = await invoke<{ retry_summaries?: { beatmap_id: number }[] }>("get_progress_report");
+                if (rep?.retry_summaries) setRetriedIds(new Set(rep.retry_summaries.map((r) => r.beatmap_id)));
+              } catch {}
+            }
+          }
+          return Boolean(snap.api_ok);
+        } catch {
+          // ignore transient offline / rate-limit errors
+          return false;
+        } finally {
+          livePollInFlightRef.current = false;
+          livePollInFlightPromiseRef.current = null;
+        }
+      })();
+      livePollInFlightPromiseRef.current = task;
+      return task;
     },
     [configured, pushToast, t]
   );
+
+  const syncScoresBeforeNewSession = useCallback(async (): Promise<boolean> => {
+    if (!configured) return false;
+    let timer: number | undefined;
+    try {
+      const timeoutPromise = new Promise<boolean>((resolve) => {
+        timer = window.setTimeout(() => resolve(false), 5_000);
+      });
+      return await Promise.race([pollLiveProgress(true), timeoutPromise]);
+    } catch {
+      return false;
+    } finally {
+      if (timer !== undefined) window.clearTimeout(timer);
+    }
+  }, [configured, pollLiveProgress]);
 
   useEffect(() => {
     if (!configured) return;
@@ -1187,11 +1214,7 @@ function InnerApp() {
   const autoScanLazerEnabled = config?.auto_scan_lazer ?? true;
   useEffect(() => {
     if (!configured) return;
-    void invoke<{ rc_dan: number; rc_dan_label: string; ln_dan: number; ln_dan_label: string }>("get_full_session_plan", {
-      lengthMode: null,
-      focusSkill: null,
-      forceNew: false,
-    })
+    void invoke<{ rc_dan: number; rc_dan_label: string; ln_dan: number; ln_dan_label: string } | null>("get_dan_summary")
       .then((res) => {
         if (res && Number.isFinite(res.rc_dan) && res.rc_dan > 0) {
           setDanSummary({
@@ -4057,6 +4080,7 @@ function InnerApp() {
           rateAccByBeatmap={rateAccByBeatmap}
           playedIdsLoaded={playedIdsLoaded}
           liveSyncVersion={liveSyncVersion}
+          onSyncBeforeNewSession={syncScoresBeforeNewSession}
           onOpenBeatmap={(id, title) => void handleOpenBeatmap(id, title)}
           onOpenSimilar={(id) => setSimilarTargetId(id)}
           onOpenDetails={(id, ratePct, title) => setDetailsTarget({ beatmapId: id, ratePct, title })}
