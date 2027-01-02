@@ -267,7 +267,7 @@ fn map_stamina_share(msd_json: &str) -> f64 {
     (stamina / max_other).clamp(0.0, 1.5)
 }
 
-/// Separate expected accuracy curve for LN (~95% is neutral) vs RC (~96% via credit_dan_pass_for_tile).
+/// Separate expected accuracy curve for LN (~95% is neutral) vs RC (~95.5% acc_305 via credit_dan_pass_for_tile).
 fn compute_adaptive_nudge_for_component(
     dv: f64,
     ref_dan: f64,
@@ -275,7 +275,8 @@ fn compute_adaptive_nudge_for_component(
     is_ln_skill: bool,
     tile_opt: Option<&str>,
 ) -> Option<f64> {
-    if !dv.is_finite() || !ref_dan.is_finite() || !acc_for_skill.is_finite() || acc_for_skill < 91.0 {
+    let min_acc = if is_ln_skill { 91.0 } else { 90.5 };
+    if !dv.is_finite() || !ref_dan.is_finite() || !acc_for_skill.is_finite() || acc_for_skill < min_acc {
         return None;
     }
     let credited = if is_ln_skill {
@@ -1195,7 +1196,7 @@ fn sync_adaptive_from_all_scores(data_dir: &Path, db: &Database) {
         .iter()
         .filter(|s| {
             s.score_id != 0 && s.passed && s.rate_pct >= 100 && s.played_at >= cutoff_30d
-                && s.acc_305 >= 91.0 && !crate::player_profiler::has_disqualifying_mod(&s.mods_json)
+                && s.acc_305 >= 90.5 && !crate::player_profiler::has_disqualifying_mod(&s.mods_json)
         })
         .collect();
     recent.sort_by(|a, b| a.played_at.cmp(&b.played_at));
@@ -1207,12 +1208,6 @@ fn sync_adaptive_from_all_scores(data_dir: &Path, db: &Database) {
         let Some(d) = dan_map.get(&(s.beatmap_id, s.rate_pct)) else { continue; };
         let weights = compute_msd_component_weights(&d.msd_json, bm.ln_ratio);
         if weights.is_empty() { continue; }
-        let tot = s.n320 + s.n300 + s.n200 + s.n100 + s.n50 + s.n_miss;
-        let classic_acc = if tot > 0 {
-            crate::player_profiler::compute_classic_acc_from_counts(s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss)
-        } else {
-            s.acc_305
-        };
         let m1k = crate::player_profiler::compute_misses_per_1k(s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss);
         let is_mash = m1k > 30.0 || replay_signals.mash_flag_by_beatmap.contains(&(s.beatmap_id, s.rate_pct));
         let is_stamina_drop = replay_signals.stamina_drop_by_beatmap.contains(&(s.beatmap_id, s.rate_pct));
@@ -1225,7 +1220,7 @@ fn sync_adaptive_from_all_scores(data_dir: &Path, db: &Database) {
                 d.rice_raw_dan.unwrap_or(d.raw_dan)
             };
             if !dv.is_finite() || dv < ref_dan - 0.80 || dv > ref_dan + 1.50 { continue; }
-            let acc_for_skill = if is_ln_sk { s.acc_305 } else { classic_acc };
+            let acc_for_skill = s.acc_305;
             let Some(raw_nudge) = compute_adaptive_nudge_for_component(
                 dv, ref_dan, acc_for_skill, is_ln_sk, if is_ln_sk { None } else { Some(sk.as_str()) },
             ) else { continue; };
@@ -1505,12 +1500,7 @@ fn build_practice_plan_with_maps_inner(
                     if d.rate_pct != s.rate_pct && s.rate_pct > 0 && d.rate_pct > 0 {
                         dv = (dv + ((s.rate_pct - d.rate_pct) as f64) * 0.055).clamp(1.0, 20.0);
                     }
-                    let acc_for_dan = if is_ln {
-                        s.acc_305
-                    } else {
-                        let tot = s.n320 + s.n300 + s.n200 + s.n100 + s.n50 + s.n_miss;
-                        if tot > 0 { crate::player_profiler::compute_classic_acc_from_counts(s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss) } else { s.acc_305 }
-                    };
+                    let acc_for_dan = s.acc_305;
                     let cred_opt = if acc_for_dan > 0.0 {
                         crate::pp_push::credit_dan_pass_for_tile(dv, acc_for_dan, is_ln, if is_ln { None } else { Some(sk.as_str()) })
                     } else { Some(dv) };
@@ -4192,7 +4182,12 @@ mod tests {
         let ln_nudge = compute_adaptive_nudge_for_component(10.0, 10.0, 95.0, true, None).unwrap();
         let rc_nudge = compute_adaptive_nudge_for_component(10.0, 10.0, 95.0, false, Some("js")).unwrap();
         assert!(ln_nudge.abs() < 1e-6, "95% LN should be neutral, got {ln_nudge}");
-        assert!(rc_nudge < -0.02, "95% RC below 96% bar should be negative, got {rc_nudge}");
+        assert!(rc_nudge < -0.02, "95% RC below 95.5% bar should be negative, got {rc_nudge}");
+        // Verify new RC floor 90.50% and pass bar 95.50% work in adaptive nudge while LN keeps 91.00% floor.
+        assert!(compute_adaptive_nudge_for_component(10.0, 10.0, 90.49, false, Some("js")).is_none());
+        assert!(compute_adaptive_nudge_for_component(10.0, 10.0, 90.50, false, Some("js")).is_some());
+        assert!(compute_adaptive_nudge_for_component(10.0, 10.0, 90.90, true, None).is_none());
+        assert!(compute_adaptive_nudge_for_component(10.0, 10.0, 95.50, false, Some("js")).unwrap().abs() < 1e-6);
     }
 
     #[test]

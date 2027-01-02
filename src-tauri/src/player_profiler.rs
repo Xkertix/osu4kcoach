@@ -755,7 +755,7 @@ pub async fn sync_recent_scores_only(
     api: &Arc<OsuClient>,
     user_id: i64,
 ) -> Result<usize, String> {
-    let recent = api.fetch_user_recent_scores(user_id, 50).await?;
+    let recent = api.fetch_user_recent_scores(user_id, 100).await?;
     let recent_records: Vec<PlayerScoreRecord> = recent
         .iter()
         .filter(|s| s.score_id != 0)

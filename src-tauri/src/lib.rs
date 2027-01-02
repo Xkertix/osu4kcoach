@@ -1760,7 +1760,7 @@ async fn poll_live_progress(
     let mut warmup_progress_opt: Option<DailyWarmupState> = None;
 
     if let Some(user_id) = user_id_opt {
-        if let Ok(recent) = state.api.fetch_user_recent_scores(user_id, 50).await {
+        if let Ok(recent) = state.api.fetch_user_recent_scores(user_id, 100).await {
             api_ok = true;
             new_scores_count = persist_recent_scores(&state.db, &recent);
             settled_pending = practice_plan::settle_pending_fs_after_sync(&state.data_dir, &state.db);

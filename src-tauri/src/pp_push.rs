@@ -447,7 +447,7 @@ pub(crate) fn credit_dan_pass_for_tile(
     const RC_BELOW: [(f64, f64); 4] = [(0.0, 0.0), (0.2, -0.5075), (0.8, -1.25), (1.0, -1.5)];
     const LN_4K_ABOVE: [(f64, f64); 6] = [(0.0, 0.0), (0.01, 0.0), (0.015, 0.15), (0.02, 0.3), (0.025, 0.5), (0.027, 0.7)];
     const LN_4K_BELOW: [(f64, f64); 5] = [(0.0, 0.0), (1.0 / 6.0, -0.5075), (4.0 / 6.0, -1.25), (5.0 / 6.0, -1.5), (1.0, -1.75)];
-    let pass_bar = if is_ln_ladder { 97.0 } else { 96.0 };
+    let pass_bar = if is_ln_ladder { 97.0 } else { 95.5 };
     let below_window = if is_ln_ladder { 6.0 } else { 5.0 };
     let delta = acc_pct - pass_bar;
     if delta < -below_window - 1e-6 { return None; }
@@ -457,8 +457,8 @@ pub(crate) fn credit_dan_pass_for_tile(
     } else if is_ln_ladder {
         interp_dan_anchors(&LN_4K_ABOVE, (delta / 100.0).max(0.0))
     } else {
-        let headroom = (100.0 - pass_bar).max(4.0);
-        let t = (delta / headroom).clamp(0.0, 1.0);
+        // Uniform -0.50 pp shift for acc_305: 90.50% floor, 95.50% pass bar, 96.50% plateau end, 99.50% cap.
+        let t = (delta / 4.0).clamp(0.0, 1.0);
         let is_jack = primary_tile.map(|tk| matches!(tk.trim().to_ascii_lowercase().as_str(), "jack" | "cj" | "speedjack")).unwrap_or(false);
         interp_dan_anchors(&RC_ABOVE, t) * if is_jack { 0.5 } else { 1.0 }
     };
@@ -508,7 +508,7 @@ fn compute_player_dans(
     let mut best_ln_by_map: HashMap<i64, f64> = HashMap::new();
 
     for s in top100_scores {
-        if !s.passed {
+        if !s.passed || crate::player_profiler::has_disqualifying_mod(&s.mods_json) {
             continue;
         }
         let Some(bm) = beatmaps_by_id.get(&s.beatmap_id) else {
@@ -533,18 +533,7 @@ fn compute_player_dans(
             .map(|f| f.ln_count_ratio * (1.0 - f.short_ln_ratio_100ms) >= 0.45)
             .unwrap_or(bm.ln_ratio >= 0.45);
         let base_lvl = sr_to_dan_level(mr.rosu_sr, is_ln_ladder);
-        let acc_for_dan = if is_ln_ladder {
-            s.acc_305
-        } else {
-            let total_hits = s.n320 + s.n300 + s.n200 + s.n100 + s.n50 + s.n_miss;
-            if total_hits > 0 {
-                crate::player_profiler::compute_classic_acc_from_counts(
-                    s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss,
-                )
-            } else {
-                s.acc_305
-            }
-        };
+        let acc_for_dan = s.acc_305;
         let Some(credited) = credit_dan_pass(base_lvl, acc_for_dan, is_ln_ladder) else {
             continue;
         };
@@ -789,14 +778,7 @@ fn compute_real_dan_profile(
         };
         if is_ln { ln_samples.push((eff_raw_dan, eff_disp_name.to_string())); }
         else { rc_samples.push((eff_raw_dan, eff_disp_name.to_string())); }
-        let acc_for_dan = if is_ln {
-            s.acc_305
-        } else {
-            let total_hits = s.n320 + s.n300 + s.n200 + s.n100 + s.n50 + s.n_miss;
-            if total_hits > 0 {
-                crate::player_profiler::compute_classic_acc_from_counts(s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss)
-            } else { s.acc_305 }
-        };
+        let acc_for_dan = s.acc_305;
         let tile = if is_ln {
             String::new()
         } else if d.primary_tile.is_empty() {
@@ -5308,6 +5290,77 @@ mod tests {
             assert!((it.smoothness_mult - 1.0).abs() < 1e-6);
             assert!(it.personal_badge.is_none());
         }
+    }
+
+    #[test]
+    fn rc_dan_credit_shifted_minus_0_50_pp_and_fallback_uses_acc_305_and_mod_filter() {
+        let base = 10.0;
+        // RC shifted uniformly by -0.50 pp: floor 90.50%, pass bar 95.50%, plateau end 96.50%, cap 99.50%.
+        assert!(credit_dan_pass_for_tile(base, 90.49, false, Some("js")).is_none());
+        assert!((credit_dan_pass_for_tile(base, 90.50, false, Some("js")).unwrap() - 8.50).abs() < 1e-6);
+        assert!((credit_dan_pass_for_tile(base, 95.50, false, Some("js")).unwrap() - 10.00).abs() < 1e-6);
+        assert!((credit_dan_pass_for_tile(base, 96.50, false, Some("js")).unwrap() - 10.00).abs() < 1e-6);
+        assert!(credit_dan_pass_for_tile(base, 96.51, false, Some("js")).unwrap() > 10.00);
+        assert!((credit_dan_pass_for_tile(base, 99.50, false, Some("js")).unwrap() - 11.50).abs() < 1e-6);
+        assert!((credit_dan_pass_for_tile(base, 100.00, false, Some("js")).unwrap() - 11.50).abs() < 1e-6);
+        assert!((credit_dan_pass_for_tile(base, 99.50, false, Some("jack")).unwrap() - 10.75).abs() < 1e-6);
+
+        // LN ladder remains untouched (91.00% floor, 97.00% pass bar).
+        assert!(credit_dan_pass_for_tile(base, 90.99, true, None).is_none());
+        assert!(credit_dan_pass_for_tile(base, 96.99, true, None).unwrap() < 10.00);
+        assert!((credit_dan_pass_for_tile(base, 97.00, true, None).unwrap() - 10.00).abs() < 1e-6);
+
+        // Fallback compute_player_dans must ignore HO/NF scores and use acc_305 (not classic acc).
+        let mut bms = HashMap::new();
+        let mut metrics = HashMap::new();
+        for id in 8101..=8104 {
+            bms.insert(id, make_bm(id, "ranked", "stream", false, true));
+            metrics.insert((id, 100), make_rate_metrics(id, 100, 5.0, 250.0));
+        }
+        // High SR map passed only with HO/NF must be rejected and not raise fallback Dan.
+        bms.insert(8199, make_bm(8199, "ranked", "stream", false, true));
+        metrics.insert((8199, 100), make_rate_metrics(8199, 100, 9.0, 500.0));
+
+        // Hit counts: classic = 90.60% (above old 90.50 floor), acc_305 < 90.50% (below new floor!) -> must NOT pass!
+        let n320 = 200_i64;
+        let n300 = 706_i64;
+        let n_miss = 94_i64;
+        let classic = crate::player_profiler::compute_classic_acc_from_counts(n320, n300, 0, 0, 0, n_miss);
+        let acc_305 = crate::player_profiler::compute_acc_305(n320, n300, 0, 0, 0, n_miss);
+        assert!(classic > 90.55 && acc_305 < 90.50, "sanity: classic={classic}, acc_305={acc_305}");
+
+        let mut scores_rejected = Vec::new();
+        for (idx, id) in (8101..=8104).enumerate() {
+            let mut sc = make_score(idx as i64 + 1, id, acc_305, Some(200.0), true);
+            sc.n320 = n320;
+            sc.n300 = n300;
+            sc.n200 = 0;
+            sc.n100 = 0;
+            sc.n50 = 0;
+            sc.n_miss = n_miss;
+            scores_rejected.push(sc);
+        }
+        let (_, _, rc_low, _) = compute_player_dans(&scores_rejected, &bms, &metrics, None);
+        assert!(rc_low.is_none(), "acc_305 < 90.50% must not count even when classic > 90.55%");
+
+        // Now pass 4 clean maps at 95.50% acc_305 + 2 high-SR maps with HO and NF.
+        let mut scores_clean = Vec::new();
+        for (idx, id) in (8101..=8104).enumerate() {
+            scores_clean.push(make_score(10 + idx as i64, id, 95.50, Some(250.0), true));
+        }
+        let mut s_ho = make_score(20, 8199, 99.5, Some(500.0), true);
+        s_ho.mods_json = r#"["HO"]"#.to_string();
+        let mut s_nf = make_score(21, 8199, 99.5, Some(500.0), true);
+        s_nf.mods_json = r#"[{"acronym":"NF"}]"#.to_string();
+        scores_clean.push(s_ho);
+        scores_clean.push(s_nf);
+
+        let expected = sr_to_dan_level(5.0, false);
+        let (_, _, rc_clean, _) = compute_player_dans(&scores_clean, &bms, &metrics, None);
+        assert!(
+            (rc_clean.expect("4 clean 95.50% maps must yield fallback Dan") - expected).abs() < 1e-6,
+            "HO/NF maps must be ignored by compute_player_dans"
+        );
     }
 }
 

@@ -247,7 +247,7 @@ pub fn compute_family_base_comfort_dan(db: &Database) -> (Option<f64>, Option<f6
     let mut rc_rec: Vec<f64> = Vec::new();
     let mut ln_rec: Vec<f64> = Vec::new();
 
-    for (bmid, rate_pct, acc_305, mods_json, played_at, n320, n300, n200, n100, n50, n_miss) in scores {
+    for (bmid, rate_pct, acc_305, mods_json, played_at, _n320, _n300, _n200, _n100, _n50, _n_miss) in scores {
         if crate::player_profiler::has_disqualifying_mod(&mods_json) {
             continue;
         }
@@ -259,16 +259,7 @@ pub fn compute_family_base_comfort_dan(db: &Database) -> (Option<f64>, Option<f6
         let Some(dv) = exact_dan_for_family(d, ln_ratio) else {
             continue;
         };
-        let acc_for_dan = if is_ln {
-            acc_305
-        } else {
-            let tot = n320 + n300 + n200 + n100 + n50 + n_miss;
-            if tot > 0 {
-                crate::player_profiler::compute_classic_acc_from_counts(n320, n300, n200, n100, n50, n_miss)
-            } else {
-                acc_305
-            }
-        };
+        let acc_for_dan = acc_305;
         let cred_opt = if acc_for_dan > 0.0 {
             crate::pp_push::credit_dan_pass_for_tile(dv, acc_for_dan, is_ln, None)
         } else {

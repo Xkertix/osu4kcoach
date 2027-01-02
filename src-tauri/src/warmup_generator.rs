@@ -909,7 +909,7 @@ pub async fn check_warmup_progress_live(
 ) -> Result<DailyWarmupState, String> {
     let now_utc = chrono::Utc::now().timestamp();
     let (plan, mut state) = get_or_create_warmup_session(db, None, now_utc)?;
-    let recent = api.fetch_user_recent_scores(user_id, 50).await?;
+    let recent = api.fetch_user_recent_scores(user_id, 100).await?;
     let _ = crate::persist_recent_scores(db, &recent);
     evaluate_warmup_scores(&plan, &mut state, &recent);
     let _ = db.save_daily_warmup(&state);
