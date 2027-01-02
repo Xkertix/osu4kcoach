@@ -3468,7 +3468,7 @@ function InnerApp() {
                           <span className="badge pp" title={lang === "en" ? "Estimated PP at expected accuracy" : "Szacowane PP przy przewidywanym wyniku"}>{item.potential_pp.toFixed(0)} PP</span>
                           <span className={item.delta_pp >= 0.05 ? "badge done" : "badge"} style={item.delta_pp >= 0.05 ? undefined : { color: "var(--text-dim)" }} title={lang === "en" ? "Estimated gain to your total profile PP" : "Ile realnie doda Ci do łącznego PP na profilu"}>+{item.delta_pp.toFixed(1)} ΔPP</span>
                           {item.rate_pct !== 100 && (
-                            <span className="badge rate">{item.rate_pct === 150 ? "DT 1.50x" : "HT 0.75x"}</span>
+                            <span className="badge rate">{item.rate_pct === 150 ? "DT 1.50x" : item.rate_pct === 75 ? "HT 0.75x" : `${(item.rate_pct / 100).toFixed(2)}x`}</span>
                           )}
                           {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAccAtRate(item.beatmap_id, item.rate_pct) !== undefined ? ` (${bestAccAtRate(item.beatmap_id, item.rate_pct)!.toFixed(1)}%)` : ""}</span> : (item.in_lazer_library || sessionOpenedIds.has(item.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
                           <span className="badge ln" title={lang === "en" ? "Share of hold (long) notes" : "Udział nut typu hold (przytrzymywanych)"}>LN {Math.round(item.ln_ratio * 100)}%</span>
@@ -3938,7 +3938,7 @@ function InnerApp() {
                         <span className="badge pp" title={lang === "en" ? "Dan rating from mania-tracker dan-calc" : "Dokładna ocena mania-tracker dan-calc"}>{item.dan_label}</span>
                         <span className="badge">{statusLabel(item.ranked_status)}</span>
                         {item.rate_pct !== 100 && (
-                          <span className="badge rate">{item.rate_pct === 150 ? "DT 1.50x" : "HT 0.75x"}</span>
+                          <span className="badge rate">{item.rate_pct === 150 ? "DT 1.50x" : item.rate_pct === 75 ? "HT 0.75x" : `${(item.rate_pct / 100).toFixed(2)}x`}</span>
                         )}
                         {playedIdsLoaded && hasPassedAtRate(item.beatmap_id, item.rate_pct) ? <span className="badge done">{"\u2713"} {lang === "en" ? "Cleared" : "Uko\u0144czone"}{bestAccAtRate(item.beatmap_id, item.rate_pct) !== undefined ? ` (${bestAccAtRate(item.beatmap_id, item.rate_pct)!.toFixed(1)}%)` : ""}</span> : (item.in_lazer_library || sessionOpenedIds.has(item.beatmap_id)) ? <span className="badge done" title={lang === "en" ? "Already in your osu!lazer library" : "Mapa jest ju\u017c w bibliotece osu!lazer"}>{"\u2713"} {lang === "en" ? "Downloaded" : "Pobrana"}</span> : <span className="badge new">{t("newBadge")}</span>}
                         <span className="badge ln">LN {Math.round(item.ln_ratio * 100)}%</span>

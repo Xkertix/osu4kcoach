@@ -480,8 +480,17 @@ pub fn recompute_skill_profiles(
     let beatmap_map: HashMap<i64, BeatmapRecord> =
         beatmaps.into_iter().map(|b| (b.beatmap_id, b)).collect();
 
-    // Resolve SR for each (beatmap_id, rate_pct, is_lazer) from beatmap_metrics_by_rate or local .osu
+    let mut prev_profiles: HashMap<String, SkillProfileRecord> = db
+        .list_skill_profiles()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| (p.skill_name.to_ascii_lowercase(), p))
+        .collect();
+
+    // Resolve SR for each (beatmap_id, rate_pct, is_lazer) from exact beatmap_metrics_by_rate or local .osu.
+    // NEVER fall back to rate_pct = 100 for rate_pct != 100 (would mix 1.00x SR with scaled BPM).
     let mut sr_cache: HashMap<(i64, i32, bool), f64> = HashMap::new();
+    let mut skipped_missing_rate_sr = 0usize;
     let mut resolve_sr = |s: &PlayerScoreRecord| -> Option<f64> {
         let bm = beatmap_map.get(&s.beatmap_id)?;
         if bm.key_count != 4 {
@@ -507,12 +516,15 @@ pub fn recompute_skill_profiles(
                 }
             }
         }
-        // Fallback to rate_pct = 100 metrics if exact rate wasn't cached & no local file path
-        if let Ok(Some(m)) = db.get_beatmap_rate_metrics(s.beatmap_id, 100) {
-            if m.rosu_sr > 0.0 {
-                sr_cache.insert(key, m.rosu_sr);
-                return Some(m.rosu_sr);
+        if s.rate_pct == 100 {
+            if let Ok(Some(m)) = db.get_beatmap_rate_metrics(s.beatmap_id, 100) {
+                if m.rosu_sr > 0.0 {
+                    sr_cache.insert(key, m.rosu_sr);
+                    return Some(m.rosu_sr);
+                }
             }
+        } else {
+            skipped_missing_rate_sr += 1;
         }
         None
     };
@@ -521,7 +533,7 @@ pub fn recompute_skill_profiles(
     let mut top100_srs: Vec<f64> = Vec::new();
     let mut top100_bpms: Vec<f64> = Vec::new();
     for s in &scores {
-        if !s.is_top100 {
+        if !s.is_top100 || has_disqualifying_mod(&s.mods_json) {
             continue;
         }
         if let Some(sr) = resolve_sr(s) {
@@ -635,15 +647,36 @@ pub fn recompute_skill_profiles(
         };
 
         let rec = if chosen.is_empty() {
-            SkillProfileRecord {
-                skill_name: style.to_string(),
-                comfort_level: global_comfort * ESTIMATED_STYLE_FALLBACK_FACTOR,
-                comfort_bpm: global_comfort_bpm,
-                median_acc_305: 0.0,
-                misses_per_1k: 0.0,
-                sample_count: 0,
-                is_estimated: true,
-                updated_at: now_utc,
+            if let Some(prev) = prev_profiles.remove(style) {
+                if prev.comfort_level > 0.0 {
+                    prev
+                } else if global_comfort > 0.0 {
+                    SkillProfileRecord {
+                        skill_name: style.to_string(),
+                        comfort_level: global_comfort * ESTIMATED_STYLE_FALLBACK_FACTOR,
+                        comfort_bpm: global_comfort_bpm,
+                        median_acc_305: 0.0,
+                        misses_per_1k: 0.0,
+                        sample_count: 0,
+                        is_estimated: true,
+                        updated_at: now_utc,
+                    }
+                } else {
+                    continue;
+                }
+            } else if global_comfort > 0.0 {
+                SkillProfileRecord {
+                    skill_name: style.to_string(),
+                    comfort_level: global_comfort * ESTIMATED_STYLE_FALLBACK_FACTOR,
+                    comfort_bpm: global_comfort_bpm,
+                    median_acc_305: 0.0,
+                    misses_per_1k: 0.0,
+                    sample_count: 0,
+                    is_estimated: true,
+                    updated_at: now_utc,
+                }
+            } else {
+                continue;
             }
         } else {
             let mut srs: Vec<f64> = chosen.iter().map(|x| x.rosu_sr).collect();
@@ -662,6 +695,25 @@ pub fn recompute_skill_profiles(
             }
         };
         records.push(rec);
+    }
+
+    if skipped_missing_rate_sr > 0 {
+        eprintln!(
+            "[player_profiler] Pominieto {skipped_missing_rate_sr} wynikow rate_pct != 100 bez dokladnego SR."
+        );
+    }
+    if records.is_empty() {
+        eprintln!(
+            "[player_profiler] Brak probek z dokladnym SR - zachowano poprzednie profile bez nadpisania zerami."
+        );
+        let kept = db.list_skill_profiles().unwrap_or_default();
+        return Ok(PlayerSkillSummary {
+            global_comfort,
+            global_comfort_bpm,
+            top1_pp: top100_pp.top1_pp,
+            weighted_pp_sum: top100_pp.weighted_pp_sum,
+            profiles: kept,
+        });
     }
 
     db.replace_skill_profiles(&records)
@@ -1270,5 +1322,99 @@ mod tests {
         assert_eq!(r2.beatmap_id, m2.beatmap_id);
         assert!(db.get_beatmap_rate_metrics(r1.beatmap_id, 100).unwrap().is_some());
         assert!(db.get_beatmap_rate_metrics(r2.beatmap_id, 100).unwrap().is_some());
+    }
+
+    #[test]
+    fn recompute_skill_profiles_skips_missing_rate_sr_and_preserves_previous_profile() {
+        let db = Database::open_in_memory().unwrap();
+        let prev = SkillProfileRecord {
+            skill_name: "stream".to_string(),
+            comfort_level: 5.25,
+            comfort_bpm: 185.0,
+            median_acc_305: 97.2,
+            misses_per_1k: 3.1,
+            sample_count: 6,
+            is_estimated: false,
+            updated_at: 1_700_000_000,
+        };
+        db.replace_skill_profiles(&[prev.clone()]).unwrap();
+
+        // Map 501 has ONLY rate_pct = 100 metrics and NO local .osu path.
+        let mut bm = BeatmapRecord {
+            beatmap_id: 501,
+            beatmapset_id: 501,
+            key_count: 4,
+            ranked_status: "ranked".to_string(),
+            total_notes: 800,
+            ln_count: 0,
+            ln_ratio: 0.0,
+            drain_sec: 120.0,
+            bpm_mode: 180.0,
+            bpm_max: 180.0,
+            sv_change_count: 0,
+            sv_multiplier_std: 0.0,
+            has_bpm_gimmick: false,
+            p50_nps: 10.0,
+            p90_nps: 12.0,
+            max_nps: 14.0,
+            active_drain_sec: 100.0,
+            active_drain_ratio: 0.85,
+            max_cont_sec: 30.0,
+            half_split_ratio: 1.0,
+            is_stamina_trap: false,
+            dominant_style: "stream".to_string(),
+            style_tags_json: "[]".to_string(),
+            is_vibro_base: false,
+            in_lazer_library: true,
+            sha256_hash: "sha_501".to_string(),
+            md5_hash: "md5_501".to_string(),
+            osu_file_path: String::new(),
+            indexed_at: 1_700_000_000,
+        };
+        db.upsert_beatmap(&bm).unwrap();
+        db.upsert_beatmap_rate_metrics(&BeatmapRateMetricsRecord {
+            beatmap_id: 501,
+            rate_pct: 100,
+            is_ranked_rate: true,
+            rosu_sr: 4.5,
+            rosu_pp_92: 100.0, rosu_pp_94: 110.0, rosu_pp_95: 120.0, rosu_pp_96: 130.0,
+            rosu_pp_97: 140.0, rosu_pp_98: 150.0, rosu_pp_99: 160.0,
+            is_vibro_at_rate: false, max_combo: 800, n_objects: 800, n_hold_notes: 0, is_convert: false,
+        })
+        .unwrap();
+
+        // Score is DT 1.50x -> must NOT fall back to 100% SR (4.5) and mix with scaled BPM (270).
+        let s_dt = PlayerScoreRecord {
+            score_id: 7001,
+            beatmap_id: 501,
+            is_lazer: true,
+            passed: true,
+            mods_json: r#"["DT"]"#.to_string(),
+            rate_pct: 150,
+            n320: 700,
+            n300: 90,
+            n200: 5,
+            n100: 5,
+            n50: 0,
+            n_miss: 0,
+            acc_305: 97.5,
+            acc_320: 97.0,
+            pp_official: Some(220.0),
+            played_at: 1_700_000_100,
+            is_top100: true,
+        };
+        db.replace_top100_scores(&[s_dt]).unwrap();
+        bm.beatmap_id = 501; // keep explicit
+
+        let summary = recompute_skill_profiles(&db, 1_700_000_500).unwrap();
+        assert_eq!(summary.global_comfort, 0.0, "missing 150% SR must be skipped");
+        let after = db.list_skill_profiles().unwrap();
+        let stream_after = after
+            .iter()
+            .find(|p| p.skill_name == "stream")
+            .expect("previous stream profile must be preserved, not overwritten with zeros");
+        assert!((stream_after.comfort_level - prev.comfort_level).abs() < 1e-6);
+        assert_eq!(stream_after.sample_count, prev.sample_count);
+        assert!(!stream_after.is_estimated);
     }
 }

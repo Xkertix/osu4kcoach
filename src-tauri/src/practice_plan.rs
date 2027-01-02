@@ -136,24 +136,24 @@ fn adaptive_path(data_dir: &Path) -> std::path::PathBuf {
 
 fn load_adaptive_migrated(data_dir: &Path, now_ts: i64) -> (AdaptiveState, bool) {
     let path = adaptive_path(data_dir);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        let fresh = AdaptiveState {
-            schema_version: ADAPT_SCHEMA_VERSION,
-            ..Default::default()
-        };
-        return (fresh, false);
-    };
-    let Ok(mut st) = serde_json::from_str::<AdaptiveState>(&raw) else {
-        let fresh = AdaptiveState {
-            schema_version: ADAPT_SCHEMA_VERSION,
-            ..Default::default()
-        };
-        return (fresh, false);
+    let mut st = match crate::safe_json::read_json_safe::<AdaptiveState>(&path) {
+        crate::safe_json::ReadJsonResult::Loaded(loaded) => loaded,
+        crate::safe_json::ReadJsonResult::Missing
+        | crate::safe_json::ReadJsonResult::CorruptedBackedUp { .. }
+        | crate::safe_json::ReadJsonResult::Blocked { .. } => {
+            let fresh = AdaptiveState {
+                schema_version: ADAPT_SCHEMA_VERSION,
+                ..Default::default()
+            };
+            return (fresh, false);
+        }
     };
     if st.schema_version < ADAPT_SCHEMA_VERSION {
         let bak_path = data_dir.join("adaptive_training.v1.bak");
         if !bak_path.exists() {
-            let _ = fs::copy(&path, &bak_path);
+            if let Err(e) = fs::copy(&path, &bak_path) {
+                eprintln!("[practice_plan] Failed backing up adaptive v1: {e}");
+            }
         }
         // Preserve rotation, cooldowns and applied_map_steps; reset inflated v1 offsets
         // and auto_score_ts so sync_adaptive_from_all_scores recomputes clean v2 values.
@@ -183,8 +183,8 @@ fn save_adaptive(data_dir: &Path, st: &AdaptiveState) {
     for v in to_save.skill_dan_offset.values_mut() {
         *v = clamp_adapt(*v);
     }
-    if let Ok(j) = serde_json::to_string(&to_save) {
-        let _ = fs::write(adaptive_path(data_dir), j);
+    if let Err(e) = crate::safe_json::write_json_atomic(&adaptive_path(data_dir), &to_save) {
+        eprintln!("[practice_plan] Failed saving adaptive_training.json: {e}");
     }
 }
 
@@ -1416,6 +1416,37 @@ fn build_practice_plan_with_maps(
     )
 }
 
+fn resolve_exact_score_dan(
+    dan_map: &HashMap<(i64, i32), DanEstimateRecord>,
+    dan_extra: &mut HashMap<(i64, i32), DanEstimateRecord>,
+    lazy_ctx: Option<(&Database, Option<&Path>, &HashMap<i64, String>)>,
+    budget: &mut usize,
+    beatmap_id: i64,
+    rate_pct: i32,
+) -> Option<DanEstimateRecord> {
+    if let Some(d) = dan_map.get(&(beatmap_id, rate_pct)) {
+        return Some(d.clone());
+    }
+    if let Some(d) = dan_extra.get(&(beatmap_id, rate_pct)) {
+        return Some(d.clone());
+    }
+    let (db, osu_cache_dir, osu_paths) = lazy_ctx?;
+    if *budget == 0 {
+        return None;
+    }
+    let osu_path = osu_paths.get(&beatmap_id).map(|s| s.as_str()).unwrap_or("");
+    crate::dan_engine::get_or_compute_dan(
+        db,
+        beatmap_id,
+        osu_path,
+        osu_cache_dir,
+        rate_pct,
+        None,
+        dan_extra,
+        budget,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_practice_plan_with_maps_inner(
     scores: &[PlayerScoreRecord], metrics_map: &HashMap<(i64, i32), BeatmapRateMetricsRecord>,
@@ -1428,13 +1459,42 @@ fn build_practice_plan_with_maps_inner(
     stamina_trap_ids_opt: Option<&HashSet<i64>>,
     dismissed_ids_opt: Option<&HashSet<i64>>,
 ) -> (PracticePlan, HashMap<String, f64>, HashMap<String, f64>) {
+    build_practice_plan_with_maps_full(
+        scores, metrics_map, dan_map, all_meta, style_by_id, lazer_ids,
+        vibro_or_gimmick_ids, focus_override, now_utc, adaptive_opt,
+        real_dan_override, replay_signals_opt, stamina_trap_ids_opt,
+        dismissed_ids_opt, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_practice_plan_with_maps_full(
+    scores: &[PlayerScoreRecord], metrics_map: &HashMap<(i64, i32), BeatmapRateMetricsRecord>,
+    dan_map: &HashMap<(i64, i32), DanEstimateRecord>, all_meta: &[CachedMapAnalysis],
+    style_by_id: &HashMap<i64, String>, lazer_ids: &HashSet<i64>,
+    vibro_or_gimmick_ids: &HashSet<i64>, focus_override: Option<String>, now_utc: i64,
+    adaptive_opt: Option<&AdaptiveState>,
+    real_dan_override: Option<(Option<(f64, String)>, Option<(f64, String)>)>,
+    replay_signals_opt: Option<&ReplayAdaptationSignals>,
+    stamina_trap_ids_opt: Option<&HashSet<i64>>,
+    dismissed_ids_opt: Option<&HashSet<i64>>,
+    lazy_dan_ctx: Option<(&Database, Option<&Path>, &HashMap<i64, String>)>,
+    last_saved_dans: Option<(f64, f64)>,
+) -> (PracticePlan, HashMap<String, f64>, HashMap<String, f64>) {
     let mut meta_by_id: HashMap<i64, &CachedMapAnalysis> = HashMap::with_capacity(all_meta.len());
     let mut sr100_by_id: HashMap<i64, f64> = HashMap::with_capacity(all_meta.len());
     for c in all_meta { meta_by_id.insert(c.beatmap_id, c); }
     for ((bmid, rate), m) in metrics_map { if *rate == 100 && m.rosu_sr > 0.0 { sr100_by_id.insert(*bmid, m.rosu_sr); } }
-    let top100: Vec<PlayerScoreRecord> = scores.iter().filter(|s| s.is_top100).cloned().collect();
+    let top100: Vec<PlayerScoreRecord> = scores
+        .iter()
+        .filter(|s| s.is_top100 && !crate::player_profiler::has_disqualifying_mod(&s.mods_json))
+        .cloned()
+        .collect();
     let global_raw = compute_global_comfort(&top100, metrics_map);
-    let mut passed_sorted: Vec<&PlayerScoreRecord> = scores.iter().filter(|s| s.passed).collect();
+    let mut passed_sorted: Vec<&PlayerScoreRecord> = scores
+        .iter()
+        .filter(|s| s.passed && !crate::player_profiler::has_disqualifying_mod(&s.mods_json))
+        .collect();
     passed_sorted.sort_by(|a, b| b.played_at.cmp(&a.played_at).then(b.score_id.cmp(&a.score_id)));
 
     let mut raw_all_srs: Vec<f64> = passed_sorted
@@ -1462,6 +1522,9 @@ fn build_practice_plan_with_maps_inner(
     let played_ids: HashSet<i64> = scores.iter().map(|s| s.beatmap_id).collect();
 
     let mut score_mash_sev: HashMap<String, f64> = HashMap::new();
+    let mut dan_extra: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
+    let mut lazy_dan_budget = 20usize;
+    let mut skipped_no_exact_dan = 0usize;
     for (idx, s) in passed_sorted.iter().enumerate() {
         let Some(c) = meta_by_id.get(&s.beatmap_id) else { continue };
         let sr = metrics_map.get(&(s.beatmap_id, s.rate_pct)).or_else(|| metrics_map.get(&(s.beatmap_id, 100))).map(|m| m.rosu_sr).filter(|v| *v > 0.0).unwrap_or(c.star_rating);
@@ -1494,12 +1557,16 @@ fn build_practice_plan_with_maps_inner(
         if idx < 30 { *sk_recent30.entry(sk.clone()).or_insert(0) += 1; }
         if s.is_top100 { *sk_top100.entry(sk.clone()).or_insert(0) += 1; }
         if !vibro_or_gimmick_ids.contains(&s.beatmap_id) && sk != "sv" {
-            if let Some(d) = dan_map.get(&(s.beatmap_id, s.rate_pct)).or_else(|| dan_map.get(&(s.beatmap_id, 100))) {
-                let (mut dv, is_ln, _) = resolve_dan_entry(d, c.ln_percent);
+            if let Some(d) = resolve_exact_score_dan(
+                dan_map,
+                &mut dan_extra,
+                lazy_dan_ctx,
+                &mut lazy_dan_budget,
+                s.beatmap_id,
+                s.rate_pct,
+            ) {
+                let (dv, is_ln, _) = resolve_dan_entry(&d, c.ln_percent);
                 if dv > 0.0 {
-                    if d.rate_pct != s.rate_pct && s.rate_pct > 0 && d.rate_pct > 0 {
-                        dv = (dv + ((s.rate_pct - d.rate_pct) as f64) * 0.055).clamp(1.0, 20.0);
-                    }
                     let acc_for_dan = s.acc_305;
                     let cred_opt = if acc_for_dan > 0.0 {
                         crate::pp_push::credit_dan_pass_for_tile(dv, acc_for_dan, is_ln, if is_ln { None } else { Some(sk.as_str()) })
@@ -1513,10 +1580,26 @@ fn build_practice_plan_with_maps_inner(
                         }
                     }
                 }
+            } else {
+                skipped_no_exact_dan += 1;
             }
         }
     }
-    let base_rc_dan = if rc_dans.len() >= 5 { percentile(&mut rc_dans, 0.80) } else if !rc_dans.is_empty() { percentile(&mut rc_dans, 0.70) } else { (global_comfort_sr * 1.4).clamp(1.5, 14.0) };
+    if skipped_no_exact_dan > 0 {
+        eprintln!("[Trening] Pominieto {skipped_no_exact_dan} wynikow bez dokladnego Dan (rate_pct) w cache.");
+    }
+    let base_rc_dan = if rc_dans.len() >= 5 {
+        percentile(&mut rc_dans, 0.80)
+    } else if !rc_dans.is_empty() {
+        percentile(&mut rc_dans, 0.70)
+    } else if let Some((saved_rc, _)) = last_saved_dans.filter(|(rc, _)| *rc > 0.0) {
+        eprintln!("[Trening] Brak probek RC z dokladnym Dan - uzyto ostatniego zapisanego rc_dan={saved_rc:.2}.");
+        saved_rc
+    } else {
+        let est = (global_comfort_sr * 1.4).clamp(1.5, 14.0);
+        eprintln!("[Trening] Brak probek RC i zapisanego rc_dan - uzyto szacunku z SR={est:.2}.");
+        est
+    };
     let rc_dan = if recent_rc_dans.len() >= 4 {
         let rec_p75 = percentile(&mut recent_rc_dans, 0.75);
         if rec_p75 > base_rc_dan {
@@ -1529,7 +1612,18 @@ fn build_practice_plan_with_maps_inner(
     } else {
         base_rc_dan
     };
-    let base_ln_dan = if ln_dans.len() >= 5 { percentile(&mut ln_dans, 0.75) } else if !ln_dans.is_empty() { percentile(&mut ln_dans, 0.65) } else { (rc_dan - 1.5).max(1.5) };
+    let base_ln_dan = if ln_dans.len() >= 5 {
+        percentile(&mut ln_dans, 0.75)
+    } else if !ln_dans.is_empty() {
+        percentile(&mut ln_dans, 0.65)
+    } else if let Some((_, saved_ln)) = last_saved_dans.filter(|(_, ln)| *ln > 0.0) {
+        eprintln!("[Trening] Brak probek LN z dokladnym Dan - uzyto ostatniego zapisanego ln_dan={saved_ln:.2}.");
+        saved_ln
+    } else {
+        let est = (rc_dan - 1.5).max(1.5);
+        eprintln!("[Trening] Brak probek LN i zapisanego ln_dan - uzyto szacunku z rc_dan={est:.2}.");
+        est
+    };
     let ln_dan = if recent_ln_dans.len() >= 3 {
         let rec_p75 = percentile(&mut recent_ln_dans, 0.75);
         if rec_p75 > base_ln_dan {
@@ -1846,8 +1940,19 @@ fn build_practice_plan_with_maps_inner(
     (plan, all_skill_dans, all_skill_srs)
 }
 
-fn load_saved_plan(path: &Path) -> Option<PracticePlan> { serde_json::from_str(&fs::read_to_string(path).ok()?).ok() }
-fn save_plan(path: &Path, plan: &PracticePlan) { if let Ok(j) = serde_json::to_string(plan) { let _ = fs::write(path, j); } }
+fn load_saved_plan(path: &Path) -> Option<PracticePlan> {
+    match crate::safe_json::read_json_safe::<PracticePlan>(path) {
+        crate::safe_json::ReadJsonResult::Loaded(p) => Some(p),
+        crate::safe_json::ReadJsonResult::Missing
+        | crate::safe_json::ReadJsonResult::CorruptedBackedUp { .. }
+        | crate::safe_json::ReadJsonResult::Blocked { .. } => None,
+    }
+}
+fn save_plan(path: &Path, plan: &PracticePlan) {
+    if let Err(e) = crate::safe_json::write_json_atomic(path, plan) {
+        eprintln!("[practice_plan] Failed saving practice_plan.json: {e}");
+    }
+}
 
 fn refresh_plan_progress(db: &Database, plan: &mut PracticePlan) {
     let best_acc_map = db.get_best_acc_at_or_above_100_since(plan.created_at).unwrap_or_default();
@@ -1908,10 +2013,17 @@ pub fn get_or_build_practice_plan(state: &AppState, focus_override: Option<Strin
     let adaptive = load_adaptive_migrated(&state.data_dir, now_utc).0;
     let replay_signals = load_replay_adaptation_signals(&state.db, &beatmaps_by_id, &dan_map, now_utc.saturating_sub(30 * 86_400));
     let manual_dismissed = state.db.get_manually_dismissed_beatmap_ids().unwrap_or_default();
-    let mut plan = build_practice_plan_with_maps_inner(
+    let osu_paths: HashMap<i64, String> = beatmaps_by_id
+        .iter()
+        .filter(|(_, b)| !b.osu_file_path.is_empty())
+        .map(|(&id, b)| (id, b.osu_file_path.clone()))
+        .collect();
+    let last_saved_dans = load_saved_plan(&path).map(|p| (p.rc_dan, p.ln_dan));
+    let mut plan = build_practice_plan_with_maps_full(
         &scores, &metrics_map, &dan_map, &all_meta, &style_by_id, &lazer_ids,
         &vibro_or_gimmick_ids, clean_ov, now_utc, Some(&adaptive), real_dan_ov,
         Some(&replay_signals), Some(&stamina_trap_ids), Some(&manual_dismissed),
+        Some((&state.db, Some(&osu_cache_dir), &osu_paths)), last_saved_dans,
     ).0;
     refresh_plan_progress(&state.db, &mut plan);
     save_plan(&path, &plan);
@@ -2356,8 +2468,19 @@ fn load_replay_analyzer_cue(db: &Database) -> Option<ReplayAnalyzerCue> {
         stamina_uses_normalized: sig.stamina_uses_normalized,
     })
 }
-fn load_saved_fs(p: &Path) -> Option<FullSessionPlan> { serde_json::from_str(&fs::read_to_string(p).ok()?).ok() }
-fn save_fs(p: &Path, pl: &FullSessionPlan) { if let Ok(j) = serde_json::to_string(pl) { let _ = fs::write(p, j); } }
+fn load_saved_fs(p: &Path) -> Option<FullSessionPlan> {
+    match crate::safe_json::read_json_safe::<FullSessionPlan>(p) {
+        crate::safe_json::ReadJsonResult::Loaded(pl) => Some(pl),
+        crate::safe_json::ReadJsonResult::Missing
+        | crate::safe_json::ReadJsonResult::CorruptedBackedUp { .. }
+        | crate::safe_json::ReadJsonResult::Blocked { .. } => None,
+    }
+}
+fn save_fs(p: &Path, pl: &FullSessionPlan) {
+    if let Err(e) = crate::safe_json::write_json_atomic(p, pl) {
+        eprintln!("[practice_plan] Failed saving full_session.json: {e}");
+    }
+}
 fn norm_len(r: Option<&str>) -> &'static str { match r.map(|s| s.trim().to_ascii_lowercase()).as_deref() { Some("short") => "short", Some("long") => "long", _ => "normal" } }
 const FS_OVERHEAD_MULT: f64 = 1.35;
 fn fs_est_secs(total_length: i64, rate_pct: i32) -> f64 {
@@ -2718,16 +2841,28 @@ fn apply_rate_sr_to_fs_items(db: &Database, items: &mut [FullSessionItem]) {
     }
 }
 
-fn has_rate_token(text: &str) -> bool {
+pub(crate) fn has_rate_token(text: &str) -> bool {
     const RATES: [&str; 15] = [
         "1.05", "1.10", "1.15", "1.20", "1.25",
         "1.30", "1.35", "1.40", "1.45", "1.50",
         "1.1", "1.2", "1.3", "1.4", "1.5",
     ];
+    has_any_token_from(text, &RATES)
+}
+
+pub(crate) fn has_downrate_token(text: &str) -> bool {
+    const DOWN_RATES: [&str; 9] = [
+        "0.70", "0.75", "0.80", "0.85", "0.90", "0.95",
+        "0.7", "0.8", "0.9",
+    ];
+    has_any_token_from(text, &DOWN_RATES)
+}
+
+fn has_any_token_from(text: &str, rates: &[&str]) -> bool {
     let is_rate_x = |c: char| matches!(c, 'x' | 'X' | '×');
     let is_blocking = |c: char| c.is_alphanumeric() || c == '.';
 
-    for rate in RATES {
+    for rate in rates {
         let mut search_from = 0usize;
         while let Some(rel) = text[search_from..].find(rate) {
             let start = search_from + rel;
@@ -2756,10 +2891,21 @@ fn has_rate_token(text: &str) -> bool {
     false
 }
 
-fn is_already_rated_or_marathon(version: &str, title: &str) -> bool {
+pub(crate) fn is_already_rated_or_marathon(version: &str, title: &str) -> bool {
     let v = version.to_ascii_lowercase();
     let t = title.to_ascii_lowercase();
     v.contains("marathon") || t.contains("marathon") || has_rate_token(&v) || has_rate_token(&t)
+}
+
+pub(crate) fn is_already_rated_any_or_marathon(version: &str, title: &str) -> bool {
+    let v = version.to_ascii_lowercase();
+    let t = title.to_ascii_lowercase();
+    v.contains("marathon")
+        || t.contains("marathon")
+        || has_rate_token(&v)
+        || has_rate_token(&t)
+        || has_downrate_token(&v)
+        || has_downrate_token(&t)
 }
 
 fn has_non_standard_od_or_rate_tag(version: &str, title: &str) -> bool {
@@ -3381,11 +3527,18 @@ fn get_or_build_full_session_inner(
         }
     }
     let osu_cache_dir = data_dir.join("osu_cache");
+    let osu_paths: HashMap<i64, String> = beatmaps_by_id
+        .iter()
+        .filter(|(_, b)| !b.osu_file_path.is_empty())
+        .map(|(&id, b)| (id, b.osu_file_path.clone()))
+        .collect();
+    let last_saved_dans = prev_saved.as_ref().map(|p| (p.rc_dan, p.ln_dan));
     let real_dan_ov = crate::pp_push::compute_cached_dan_summary_with_cache(db, &scores, &beatmaps_by_id, Some(&osu_cache_dir), &mut dans);
     let replay_signals = load_replay_adaptation_signals(db, &beatmaps_by_id, &dans, now.saturating_sub(30 * 86_400));
-    let (dp, skill_dans, skill_srs) = build_practice_plan_with_maps(
+    let (dp, skill_dans, skill_srs) = build_practice_plan_with_maps_full(
         &scores, &mmap, &dans, &meta, &styles, &lazer, &blocked, ov.clone(), now,
         Some(&adaptive), real_dan_ov, Some(&replay_signals), Some(&stamina_trap_ids),
+        None, Some((db, Some(&osu_cache_dir), &osu_paths)), last_saved_dans,
     );
     let base_max_len: i64 = if mode == "short" { 240 } else if mode == "long" { 360 } else { 290 };
     let base_min_len: i64 = if mode == "short" { 65 } else { 95 };
@@ -5803,5 +5956,108 @@ mod tests {
         assert!(!is_already_rated_or_marathon("[Cadence 1.55x]", "Rhythm of Love"));
         assert!(!is_already_rated_or_marathon("[.*1.32? EZ++.]", ".*302? ionwan2go*."));
         assert!(!is_already_rated_or_marathon("Map v1.1", "Song"));
+    }
+
+    #[test]
+    fn exact_score_dan_skips_missing_rate_instead_of_0055_and_respects_budget_and_fallback() {
+        let db = Database::open_in_memory().unwrap();
+        let mut dan_map: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
+        let mut d100 = mk_dan_rec(9001, 10.0, "10th");
+        d100.rate_pct = 100;
+        dan_map.insert((9001, 100), d100);
+
+        let mut dan_extra: HashMap<(i64, i32), DanEstimateRecord> = HashMap::new();
+        let osu_paths: HashMap<i64, String> = HashMap::new();
+        let mut budget = 20usize;
+
+        // No 150% entry and no .osu file -> MUST return None (NO 0.055 fallback from 100%!).
+        assert!(resolve_exact_score_dan(
+            &dan_map,
+            &mut dan_extra,
+            Some((&db, None, &osu_paths)),
+            &mut budget,
+            9001,
+            150,
+        )
+        .is_none());
+
+        // Budget = 0 stops lazy lookup even if ctx is present.
+        let mut zero_budget = 0usize;
+        assert!(resolve_exact_score_dan(
+            &dan_map,
+            &mut dan_extra,
+            Some((&db, None, &osu_paths)),
+            &mut zero_budget,
+            9001,
+            150,
+        )
+        .is_none());
+
+        // Full plan builder with only a 150% score missing exact Dan must fall back to
+        // last_saved_dans (NOT 10.0 + 50 * 0.055 = 12.75).
+        let scores = vec![PlayerScoreRecord {
+            score_id: 1,
+            beatmap_id: 9001,
+            is_lazer: true,
+            passed: true,
+            mods_json: "[\"DT\"]".to_string(),
+            rate_pct: 150,
+            n320: 700,
+            n300: 250,
+            n200: 10,
+            n100: 0,
+            n50: 0,
+            n_miss: 2,
+            acc_305: 96.5,
+            acc_320: 96.5,
+            pp_official: Some(250.0),
+            played_at: 1_797_000_000,
+            is_top100: true,
+        }];
+        let mut metrics = HashMap::new();
+        metrics.insert(
+            (9001, 150),
+            BeatmapRateMetricsRecord {
+                beatmap_id: 9001,
+                rate_pct: 150,
+                is_ranked_rate: true,
+                rosu_sr: 5.5,
+                rosu_pp_92: 180.0,
+                rosu_pp_94: 200.0,
+                rosu_pp_95: 215.0,
+                rosu_pp_96: 230.0,
+                rosu_pp_97: 250.0,
+                rosu_pp_98: 270.0,
+                rosu_pp_99: 300.0,
+                is_vibro_at_rate: false,
+                max_combo: 900,
+                n_objects: 900,
+                n_hold_notes: 0,
+                is_convert: false,
+            },
+        );
+        let all_meta = vec![mk_meta(9001, "Song", "Insane", "ranked", 4.5, 180.0, 120, "stream")];
+        let mut styles = HashMap::new();
+        styles.insert(9001, "stream".to_string());
+        let (plan_saved, _, _) = build_practice_plan_with_maps_full(
+            &scores,
+            &metrics,
+            &dan_map,
+            &all_meta,
+            &styles,
+            &HashSet::new(),
+            &HashSet::new(),
+            None,
+            1_797_500_000,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some((&db, None, &osu_paths)),
+            Some((9.25, 8.75)),
+        );
+        assert!((plan_saved.rc_dan - 9.25).abs() < 1e-6, "got rc_dan={}", plan_saved.rc_dan);
+        assert!((plan_saved.ln_dan - 8.75).abs() < 1e-6, "got ln_dan={}", plan_saved.ln_dan);
     }
 }

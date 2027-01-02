@@ -1008,17 +1008,18 @@ fn build_pp_farm_shard_tasks(windows: &PpFarmSrWindows, deep: bool) -> Vec<Shard
     tasks
 }
 
-fn load_shard_state(state_path: &Path) -> Option<PpFarmShardState> {
-    let text = fs::read_to_string(state_path).ok()?;
-    serde_json::from_str::<PpFarmShardState>(&text).ok()
+fn load_shard_state(state_path: &Path) -> (Option<PpFarmShardState>, bool) {
+    match crate::safe_json::read_json_safe::<PpFarmShardState>(state_path) {
+        crate::safe_json::ReadJsonResult::Loaded(v) => (Some(v), false),
+        crate::safe_json::ReadJsonResult::Missing
+        | crate::safe_json::ReadJsonResult::CorruptedBackedUp { .. } => (None, false),
+        crate::safe_json::ReadJsonResult::Blocked { .. } => (None, true),
+    }
 }
 
 fn save_shard_state(state_path: &Path, state: &PpFarmShardState) {
-    if let Some(parent) = state_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(state) {
-        let _ = fs::write(state_path, json);
+    if let Err(e) = crate::safe_json::write_json_pretty_atomic(state_path, state) {
+        eprintln!("[sync_engine] Failed saving shard state: {e}");
     }
 }
 
@@ -1031,9 +1032,10 @@ fn prepare_pp_farm_shard_tasks(
     let state_path = osu_cache_dir.join("pp_farm_shards_state.json");
     let all_tasks = build_pp_farm_shard_tasks(windows, deep);
 
-    let (mut state, was_reset) = match load_shard_state(&state_path) {
+    let (loaded_opt, blocked) = load_shard_state(&state_path);
+    let (mut state, was_reset) = match loaded_opt {
         Some(prev) if prev.matches_windows(windows) => (prev, false),
-        _ => (PpFarmShardState::from_windows(windows), true),
+        _ => (PpFarmShardState::from_windows(windows), !blocked),
     };
 
     let mut pending: Vec<ShardTask> = all_tasks
@@ -1050,7 +1052,7 @@ fn prepare_pp_farm_shard_tasks(
         pending = all_tasks;
     }
 
-    if was_reset {
+    if was_reset && !blocked {
         save_shard_state(&state_path, &state);
     }
 
@@ -1837,10 +1839,17 @@ pub async fn run_silent_auto_sync(
 ) -> Result<usize, String> {
     let now_utc = chrono::Utc::now().timestamp();
     let state_path = osu_cache_dir.join("silent_auto_sync.json");
-    let mut sync_state: SilentAutoSyncState = fs::read_to_string(&state_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let (mut sync_state, sync_state_blocked): (SilentAutoSyncState, bool) =
+        match crate::safe_json::read_json_safe::<SilentAutoSyncState>(&state_path) {
+            crate::safe_json::ReadJsonResult::Loaded(v) => (v, false),
+            crate::safe_json::ReadJsonResult::Missing
+            | crate::safe_json::ReadJsonResult::CorruptedBackedUp { .. } => {
+                (SilentAutoSyncState::default(), false)
+            }
+            crate::safe_json::ReadJsonResult::Blocked { .. } => {
+                (SilentAutoSyncState::default(), true)
+            }
+        };
 
     let profiles = db.list_skill_profiles().unwrap_or_default();
     let scores = db.list_player_scores().unwrap_or_default();
@@ -1961,9 +1970,10 @@ pub async fn run_silent_auto_sync(
     }
 
     sync_state.last_fresh_sync_at = now_utc;
-    if let Ok(json) = serde_json::to_string_pretty(&sync_state) {
-        let _ = fs::create_dir_all(osu_cache_dir);
-        let _ = fs::write(&state_path, json);
+    if !sync_state_blocked {
+        if let Err(e) = crate::safe_json::write_json_pretty_atomic(&state_path, &sync_state) {
+            eprintln!("[sync_engine] Failed saving silent_auto_sync state: {e}");
+        }
     }
 
     // Also run Peer Meta sync in background if 7-day TTL has expired

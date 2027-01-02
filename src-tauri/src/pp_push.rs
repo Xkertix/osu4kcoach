@@ -254,7 +254,10 @@ fn compute_player_physics_baseline(
     let mut b_sig: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
 
     for s in top100_scores {
-        if !s.is_top100 || !s.passed {
+        if !s.is_top100
+            || !s.passed
+            || crate::player_profiler::has_disqualifying_mod(&s.mods_json)
+        {
             continue;
         }
         let rate_mult = if s.rate_pct > 0 {
@@ -437,6 +440,9 @@ fn interp_dan_anchors(anchors: &[(f64, f64)], at: f64) -> f64 {
 }
 
 /// Exact 4K curve ported from vendor/mania-tracker/algorithms/player/dan-credit.ts
+pub(crate) const RC_DAN_PASS_BAR_ACC_305: f64 = 95.5;
+pub(crate) const LN_DAN_PASS_BAR_ACC_305: f64 = 97.0;
+
 pub(crate) fn credit_dan_pass_for_tile(
     base_level: f64,
     acc_pct: f64,
@@ -447,7 +453,7 @@ pub(crate) fn credit_dan_pass_for_tile(
     const RC_BELOW: [(f64, f64); 4] = [(0.0, 0.0), (0.2, -0.5075), (0.8, -1.25), (1.0, -1.5)];
     const LN_4K_ABOVE: [(f64, f64); 6] = [(0.0, 0.0), (0.01, 0.0), (0.015, 0.15), (0.02, 0.3), (0.025, 0.5), (0.027, 0.7)];
     const LN_4K_BELOW: [(f64, f64); 5] = [(0.0, 0.0), (1.0 / 6.0, -0.5075), (4.0 / 6.0, -1.25), (5.0 / 6.0, -1.5), (1.0, -1.75)];
-    let pass_bar = if is_ln_ladder { 97.0 } else { 95.5 };
+    let pass_bar = if is_ln_ladder { LN_DAN_PASS_BAR_ACC_305 } else { RC_DAN_PASS_BAR_ACC_305 };
     let below_window = if is_ln_ladder { 6.0 } else { 5.0 };
     let delta = acc_pct - pass_bar;
     if delta < -below_window - 1e-6 { return None; }
@@ -1007,7 +1013,7 @@ pub fn compute_global_comfort(
 ) -> f64 {
     let mut srs: Vec<f64> = scores
         .iter()
-        .filter(|s| s.is_top100)
+        .filter(|s| s.is_top100 && !crate::player_profiler::has_disqualifying_mod(&s.mods_json))
         .filter_map(|s| {
             metrics_by_map
                 .get(&(s.beatmap_id, s.rate_pct))
@@ -1454,8 +1460,11 @@ pub fn recommend_pp_farm_with_rank_mode(
         metrics_map.insert((m.beatmap_id, m.rate_pct), m);
     }
 
-    let top100_scores: Vec<PlayerScoreRecord> =
-        scores.iter().filter(|s| s.is_top100).cloned().collect();
+    let top100_scores: Vec<PlayerScoreRecord> = scores
+        .iter()
+        .filter(|s| s.is_top100 && !crate::player_profiler::has_disqualifying_mod(&s.mods_json))
+        .cloned()
+        .collect();
     let top1_pp = compute_top100_pp_summary(&top100_scores).top1_pp;
     let median_acc_320 = compute_top100_median_acc_320(&top100_scores);
     let top100_acc_305 = compute_top100_median_acc_305(&top100_scores);
@@ -1688,6 +1697,7 @@ pub fn recommend_pp_farm_with_rank_mode(
     let player_rc_dan_lvl = if real_dan.using_real_engine { real_dan.rc_top100 } else { fallback_rc_lvl };
     let player_ln_dan_lvl = if real_dan.using_real_engine { real_dan.ln_top100 } else { fallback_ln_lvl };
     let mut post_dan_budget = 60usize;
+    let mut dt_est_dan_budget = 20usize;
 
     let mut top100_style_srs: HashMap<(String, u8, bool), Vec<f64>> = HashMap::new();
     let mut top100_style_accs: HashMap<(String, u8, bool), Vec<f64>> = HashMap::new();
@@ -1696,6 +1706,9 @@ pub fn recommend_pp_farm_with_rank_mode(
     let mut ht_ln_top100_count = 0usize;
     let mut sv_fast_top100_count = 0usize;
     for s in &top100_scores {
+        if crate::player_profiler::has_disqualifying_mod(&s.mods_json) {
+            continue;
+        }
         *rate_top100_count.entry(s.rate_pct).or_insert(0) += 1;
         let Some(bm_t) = top100_beatmaps.get(&s.beatmap_id) else {
             continue;
@@ -2090,7 +2103,7 @@ pub fn recommend_pp_farm_with_rank_mode(
                 if !has_custom_pp && (eff_raw_dan > filter_td + (if is_records_mode { 1.50 } else { 0.50 }) || eff_raw_dan < filter_td - (if is_records_mode { 1.80 } else { 2.50 })) {
                     continue;
                 }
-                let pass_bar = if cand_is_ln_map { 97.0 } else { 96.0 };
+                let pass_bar = if cand_is_ln_map { LN_DAN_PASS_BAR_ACC_305 } else { RC_DAN_PASS_BAR_ACC_305 };
                 let dd = eff_raw_dan - real_td;
                 cand_dan_acc_override = Some(
                     (pass_bar - dd.max(0.0) * 2.8 + (-dd).max(0.0) * 1.1)
@@ -2102,34 +2115,56 @@ pub fn recommend_pp_farm_with_rank_mode(
             && real_dan.using_real_engine
             && dan_cache_map.contains_key(&(bm.beatmap_id, 100))
         {
-            // Conservative DT 1.50x Dan estimate from cached 100% entry (tighter ceiling, blocks hidden high CJ).
-            let d100 = dan_cache_map.get(&(bm.beatmap_id, 100)).unwrap();
-            let force_ln = bm.ln_ratio >= 0.45 && d100.ln_raw_dan.is_some();
-            cand_is_ln_map = d100.family == "ln" || force_ln;
-            let base_raw_100 = if force_ln && d100.family != "ln" {
-                d100.ln_raw_dan.unwrap_or(d100.raw_dan)
+            // Try exact/lazy DT 1.50x Dan from cache or local .osu (budget 20) before falling back to ~extrapolation.
+            let d100 = dan_cache_map.get(&(bm.beatmap_id, 100)).cloned().unwrap();
+            let lazy_150 = crate::dan_engine::get_or_compute_dan(
+                db,
+                bm.beatmap_id,
+                &bm.osu_file_path,
+                osu_cache_dir,
+                150,
+                None,
+                &mut dan_cache_map,
+                &mut dt_est_dan_budget,
+            );
+            let (raw_150, disp_150_opt, is_estimated_150, d_ref) = if let Some(d150) = lazy_150 {
+                let force_ln = bm.ln_ratio >= 0.45 && d150.ln_raw_dan.is_some();
+                cand_is_ln_map = d150.family == "ln" || force_ln;
+                let (rv, dn) = if force_ln && d150.family != "ln" {
+                    (d150.ln_raw_dan.unwrap_or(d150.raw_dan), d150.ln_display_name.as_deref().unwrap_or(&d150.display_name).to_string())
+                } else {
+                    (d150.raw_dan, d150.display_name.clone())
+                };
+                (rv, Some(dn), false, d150)
             } else {
-                d100.raw_dan
+                let force_ln = bm.ln_ratio >= 0.45 && d100.ln_raw_dan.is_some();
+                cand_is_ln_map = d100.family == "ln" || force_ln;
+                let base_raw_100 = if force_ln && d100.family != "ln" {
+                    d100.ln_raw_dan.unwrap_or(d100.raw_dan)
+                } else {
+                    d100.raw_dan
+                };
+                if !cand_is_ln_map && is_high_chordjack_msd(&d100) {
+                    continue;
+                }
+                (estimate_dan_from_base_rate(base_raw_100, 150), None, true, d100)
             };
-            if !cand_is_ln_map && is_high_chordjack_msd(d100) {
-                continue;
-            }
-            let est_raw_150 = estimate_dan_from_base_rate(base_raw_100, 150);
             let real_target_dan = if cand_is_ln_map {
                 real_dan.ln_top100.or(real_dan.rc_top100)
             } else {
-                let t_key = d100.primary_tile.to_ascii_lowercase();
+                let t_key = d_ref.primary_tile.to_ascii_lowercase();
                 real_dan.rc_by_tile.get(&t_key).copied().or(real_dan.rc_top100)
             };
             if let Some(real_td) = real_target_dan {
                 let filter_td = real_td + mood_dan_delta;
+                let max_over = if is_estimated_150 { 1.00 } else { 1.50 };
                 if !has_custom_pp
-                    && (est_raw_150 > filter_td + 1.00 || est_raw_150 < filter_td - 1.80)
+                    && (raw_150 > filter_td + max_over || raw_150 < filter_td - 1.80)
                 {
                     continue;
                 }
-                let pass_bar = if cand_is_ln_map { 97.0 } else { 96.0 };
-                let dd = est_raw_150 - real_td;
+                let pass_bar = if cand_is_ln_map { LN_DAN_PASS_BAR_ACC_305 } else { RC_DAN_PASS_BAR_ACC_305 };
+                let dd = raw_150 - real_td;
                 cand_dan_acc_override = Some(
                     (pass_bar - dd.max(0.0) * 2.8 + (-dd).max(0.0) * 1.1)
                         .clamp(EXPECTED_ACC_MIN, EXPECTED_ACC_MAX),
@@ -2138,10 +2173,23 @@ pub fn recommend_pp_farm_with_rank_mode(
             cand_display_style = crate::dan_engine::resolve_display_style(
                 &bm.dominant_style,
                 bm.ln_ratio,
-                Some(d100),
+                Some(&d_ref),
                 false,
             );
-            cand_dan_label = format!("~{}", pretty_dan_name(&format_unified_dan_num(est_raw_150, cand_is_ln_map), cand_is_ln_map));
+            cand_dan_label = if is_estimated_150 {
+                format_estimated_rate_dan_label(
+                    if cand_is_ln_map && d_ref.family != "ln" {
+                        d_ref.ln_raw_dan.unwrap_or(d_ref.raw_dan)
+                    } else {
+                        d_ref.raw_dan
+                    },
+                    150,
+                    cand_is_ln_map,
+                )
+                .1
+            } else {
+                pretty_dan_name(disp_150_opt.as_deref().unwrap_or(&d_ref.display_name), cand_is_ln_map)
+            };
         } else {
             if !has_custom_pp && m.rosu_sr > style_comfort + (if is_records_mode { 1.15 } else { PP_FARM_MAX_DELTA_SR }) {
                 continue;
@@ -2726,6 +2774,15 @@ fn estimate_dan_from_base_rate(base_raw: f64, rate_pct: i32) -> f64 {
     }
 }
 
+pub(crate) fn format_estimated_rate_dan_label(base_raw: f64, rate_pct: i32, is_ln: bool) -> (f64, String) {
+    let est_raw = estimate_dan_from_base_rate(base_raw, rate_pct);
+    let label = format!(
+        "~{}",
+        pretty_dan_name(&format_unified_dan_num(est_raw, is_ln), is_ln)
+    );
+    (est_raw, label)
+}
+
 fn is_high_chordjack_msd(d: &crate::db::DanEstimateRecord) -> bool {
     let entries = crate::dan_engine::parse_msd_entries(&d.msd_json);
     if entries.is_empty() {
@@ -2904,8 +2961,11 @@ pub fn recommend_push_with_mode_and_cache(
             .insert(m.rate_pct, m);
     }
 
-    let top100_scores: Vec<PlayerScoreRecord> =
-        scores.iter().filter(|s| s.is_top100).cloned().collect();
+    let top100_scores: Vec<PlayerScoreRecord> = scores
+        .iter()
+        .filter(|s| s.is_top100 && !crate::player_profiler::has_disqualifying_mod(&s.mods_json))
+        .cloned()
+        .collect();
     let global_comfort = compute_global_comfort(&top100_scores, &flat_metrics);
     let top100_acc_305 = compute_top100_median_acc_305(&top100_scores);
     let mut push_profile_bpms: Vec<f64> = profiles
@@ -3389,6 +3449,66 @@ pub fn recommend_push_with_mode_and_cache(
         it.is_new_unplayed = !played_bmids.contains(&it.beatmap_id);
 
         if is_estimated_rate {
+            let exact_or_lazy = if let Some(d) = push_dan_map.get(&(it.beatmap_id, it.rate_pct)) {
+                Some(d.clone())
+            } else if it.rate_pct != 100 && dan_budget > 0 {
+                let osu_path = bm_path_by_id
+                    .get(&it.beatmap_id)
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                crate::dan_engine::get_or_compute_dan(
+                    db,
+                    it.beatmap_id,
+                    osu_path,
+                    osu_cache_dir,
+                    it.rate_pct,
+                    None,
+                    &mut push_dan_map,
+                    &mut dan_budget,
+                )
+            } else {
+                None
+            };
+            if let Some(d) = exact_or_lazy {
+                let is_ln = d.family == "ln" || (it.ln_ratio >= 0.45 && d.ln_raw_dan.is_some());
+                let (eff_raw, disp) = if is_ln && d.family != "ln" {
+                    (
+                        d.ln_raw_dan.unwrap_or(d.raw_dan),
+                        d.ln_display_name.as_deref().unwrap_or(&d.display_name),
+                    )
+                } else {
+                    (d.raw_dan, d.display_name.as_str())
+                };
+                it.dominant_style = crate::dan_engine::resolve_display_style(
+                    &it.dominant_style,
+                    it.ln_ratio,
+                    Some(&d),
+                    false,
+                );
+                if !push_style_compatible_at_rate(&chosen_style, &it.dominant_style) {
+                    continue;
+                }
+                it.dan_label = Some(pretty_dan_name(disp, is_ln));
+                let ref_dan = if is_ln {
+                    player_ln_dan_push.or(player_rc_dan_push)
+                } else {
+                    player_rc_dan_push.or(player_ln_dan_push)
+                };
+                if let Some(pd) = ref_dan {
+                    if eff_raw > pd + PUSH_MAX_DAN_OVER || eff_raw < pd - PUSH_MIN_DAN_UNDER {
+                        continue;
+                    }
+                    let pass_bar = if is_ln { LN_DAN_PASS_BAR_ACC_305 } else { RC_DAN_PASS_BAR_ACC_305 };
+                    let dd = eff_raw - pd;
+                    let dan_acc = (pass_bar - dd.max(0.0) * 2.5 + (-dd).max(0.0) * 1.1).clamp(86.0, 98.2);
+                    it.expected_acc = (0.65 * dan_acc + 0.35 * it.expected_acc).clamp(86.0, 98.2);
+                }
+                if it.beatmapset_id > 0 {
+                    seen_verify_sets.insert(it.beatmapset_id);
+                }
+                tier2.push(it);
+                continue;
+            }
             if let Some(d100) = push_dan_map.get(&(it.beatmap_id, 100)) {
                 let is_ln = d100.family == "ln" || (it.ln_ratio >= 0.45 && d100.ln_raw_dan.is_some());
                 let base_raw = if is_ln && d100.family != "ln" {
@@ -3396,7 +3516,7 @@ pub fn recommend_push_with_mode_and_cache(
                 } else {
                     d100.raw_dan
                 };
-                let est_raw = estimate_dan_from_base_rate(base_raw, it.rate_pct);
+                let (_, est_label) = format_estimated_rate_dan_label(base_raw, it.rate_pct, is_ln);
                 it.dominant_style = crate::dan_engine::resolve_display_style(
                     &it.dominant_style,
                     it.ln_ratio,
@@ -3406,10 +3526,7 @@ pub fn recommend_push_with_mode_and_cache(
                 if !push_style_compatible_at_rate(&chosen_style, &it.dominant_style) {
                     continue;
                 }
-                it.dan_label = Some(format!(
-                    "~{}",
-                    pretty_dan_name(&format_unified_dan_num(est_raw, is_ln), is_ln)
-                ));
+                it.dan_label = Some(est_label);
                 if it.beatmapset_id > 0 {
                     seen_verify_sets.insert(it.beatmapset_id);
                 }
@@ -3472,7 +3589,7 @@ pub fn recommend_push_with_mode_and_cache(
                 if eff_raw > pd + PUSH_MAX_DAN_OVER || eff_raw < pd - PUSH_MIN_DAN_UNDER {
                     continue;
                 }
-                let pass_bar = if is_ln { 97.0 } else { 96.0 };
+                let pass_bar = if is_ln { LN_DAN_PASS_BAR_ACC_305 } else { RC_DAN_PASS_BAR_ACC_305 };
                 let dd = eff_raw - pd;
                 let dan_acc = (pass_bar - dd.max(0.0) * 2.5 + (-dd).max(0.0) * 1.1).clamp(86.0, 98.2);
                 it.expected_acc = (0.65 * dan_acc + 0.35 * it.expected_acc).clamp(86.0, 98.2);
@@ -3511,14 +3628,11 @@ pub fn recommend_push_with_mode_and_cache(
                     } else {
                         d100.raw_dan
                     };
-                    let est_raw = estimate_dan_from_base_rate(base_raw, it.rate_pct);
+                    let (est_raw, est_label) = format_estimated_rate_dan_label(base_raw, it.rate_pct, is_ln);
                     if est_raw > pd + PUSH_MAX_DAN_OVER || est_raw < pd - PUSH_MIN_DAN_UNDER {
                         continue;
                     }
-                    it.dan_label = Some(format!(
-                        "~{}",
-                        pretty_dan_name(&format_unified_dan_num(est_raw, is_ln), is_ln)
-                    ));
+                    it.dan_label = Some(est_label);
                 }
             }
         } else {
@@ -5361,6 +5475,26 @@ mod tests {
             (rc_clean.expect("4 clean 95.50% maps must yield fallback Dan") - expected).abs() < 1e-6,
             "HO/NF maps must be ignored by compute_player_dans"
         );
+    }
+
+    #[test]
+    fn shared_pass_bar_constants_and_estimated_rate_label_prefix() {
+        assert!((RC_DAN_PASS_BAR_ACC_305 - 95.5).abs() < 1e-6);
+        assert!((LN_DAN_PASS_BAR_ACC_305 - 97.0).abs() < 1e-6);
+        // At exactly 95.5% RC acc_305, credit equals base level (delta = 0).
+        let rc_cred = credit_dan_pass_for_tile(10.0, RC_DAN_PASS_BAR_ACC_305, false, Some("js")).unwrap();
+        assert!((rc_cred - 10.0).abs() < 1e-6);
+        // At exactly 97.0% LN acc_305, credit equals base level (delta = 0).
+        let ln_cred = credit_dan_pass_for_tile(10.0, LN_DAN_PASS_BAR_ACC_305, true, None).unwrap();
+        assert!((ln_cred - 10.0).abs() < 1e-6);
+
+        // Fallback +14/-12 extrapolation must always carry '~' prefix.
+        let (est_up, lbl_up) = format_estimated_rate_dan_label(10.0, 110, false);
+        assert!((est_up - 11.4).abs() < 1e-6, "got {est_up}");
+        assert!(lbl_up.starts_with('~'), "expected '~' prefix, got {lbl_up}");
+        let (est_dn, lbl_dn) = format_estimated_rate_dan_label(10.0, 90, false);
+        assert!((est_dn - 8.8).abs() < 1e-6, "got {est_dn}");
+        assert!(lbl_dn.starts_with('~'), "expected '~' prefix, got {lbl_dn}");
     }
 }
 

@@ -1,4 +1,5 @@
 mod replay_diag;
+mod safe_json;
 pub mod catalog;
 pub mod db;
 mod dan_engine;
@@ -818,41 +819,78 @@ async fn get_discover_cached_recommendations(
     };
 
     // Per-style Dan ceiling when showing mixed styles in Odkrywaj.
-    let mut dan100: std::collections::HashMap<i64, db::DanEstimateRecord> = std::collections::HashMap::new();
+    let mut dan_cache: std::collections::HashMap<(i64, i32), db::DanEstimateRecord> =
+        std::collections::HashMap::new();
+    let mut dan100: std::collections::HashMap<i64, db::DanEstimateRecord> =
+        std::collections::HashMap::new();
     let (mut rc_ref_dan, mut ln_ref_dan): (Option<f64>, Option<f64>) = (None, None);
     if style_is_all {
         if let Ok(all_d) = state.db.list_all_dan_estimates() {
             for d in all_d {
                 if d.rate_pct == 100 {
-                    dan100.insert(d.beatmap_id, d);
+                    dan100.insert(d.beatmap_id, d.clone());
                 }
+                dan_cache.insert((d.beatmap_id, d.rate_pct), d);
             }
         }
-        if !dan100.is_empty() {
-            let mut rc_vals: Vec<f64> = Vec::new();
-            let mut ln_vals: Vec<f64> = Vec::new();
-            if let Ok(scores) = state.db.list_player_scores() {
-                for s in scores.iter().filter(|s| s.passed && s.is_top100) {
-                    if let Some(d) = dan100.get(&s.beatmap_id) {
-                        let dv = d.raw_dan + if s.rate_pct != d.rate_pct { (s.rate_pct - d.rate_pct) as f64 * 0.055 } else { 0.0 };
-                        if dv.is_finite() && dv > 0.0 {
-                            if d.family == "ln" || d.ln_ratio >= 0.45 {
-                                ln_vals.push(dv);
-                            } else {
-                                rc_vals.push(dv);
-                            }
-                        }
+        let osu_cache_dir = state.data_dir.join("osu_cache");
+        let mut lazy_dan_budget = 20usize;
+        let mut skipped_no_dan = 0usize;
+        let mut rc_vals: Vec<f64> = Vec::new();
+        let mut ln_vals: Vec<f64> = Vec::new();
+        if let Ok(scores) = state.db.list_player_scores() {
+            for s in scores.iter().filter(|s| {
+                s.passed
+                    && s.is_top100
+                    && !player_profiler::has_disqualifying_mod(&s.mods_json)
+            }) {
+                let dan_opt = if let Some(d) = dan_cache.get(&(s.beatmap_id, s.rate_pct)) {
+                    Some(d.clone())
+                } else {
+                    let osu_path = state
+                        .db
+                        .get_beatmap(s.beatmap_id)
+                        .ok()
+                        .flatten()
+                        .map(|b| b.osu_file_path)
+                        .unwrap_or_default();
+                    dan_engine::get_or_compute_dan(
+                        &state.db,
+                        s.beatmap_id,
+                        &osu_path,
+                        Some(&osu_cache_dir),
+                        s.rate_pct,
+                        None,
+                        &mut dan_cache,
+                        &mut lazy_dan_budget,
+                    )
+                };
+                let Some(d) = dan_opt else {
+                    skipped_no_dan += 1;
+                    continue;
+                };
+                let dv = d.raw_dan;
+                if dv.is_finite() && dv > 0.0 {
+                    if d.family == "ln" || d.ln_ratio >= 0.45 {
+                        ln_vals.push(dv);
+                    } else {
+                        rc_vals.push(dv);
                     }
                 }
             }
-            if rc_vals.len() >= 3 {
-                rc_vals.sort_by(|a, b| a.total_cmp(b));
-                rc_ref_dan = Some(rc_vals[(rc_vals.len() * 65) / 100]);
-            }
-            if ln_vals.len() >= 3 {
-                ln_vals.sort_by(|a, b| a.total_cmp(b));
-                ln_ref_dan = Some(ln_vals[(ln_vals.len() * 65) / 100]);
-            }
+        }
+        if skipped_no_dan > 0 {
+            eprintln!(
+                "[Odkrywaj] Pominieto {skipped_no_dan} wynikow Top 100 bez dokladnego Dan (rate_pct) w cache."
+            );
+        }
+        if rc_vals.len() >= 3 {
+            rc_vals.sort_by(|a, b| a.total_cmp(b));
+            rc_ref_dan = Some(rc_vals[(rc_vals.len() * 65) / 100]);
+        }
+        if ln_vals.len() >= 3 {
+            ln_vals.sort_by(|a, b| a.total_cmp(b));
+            ln_ref_dan = Some(ln_vals[(ln_vals.len() * 65) / 100]);
         }
     }
     let _ = mood;

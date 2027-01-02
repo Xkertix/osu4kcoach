@@ -9,7 +9,6 @@ use crate::AppState;
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 const WEEKLY_SYNC_TTL_SEC: i64 = 300;
@@ -236,7 +235,8 @@ pub fn build_progress_report_from_data(
     }
     let (mut weeks_map, mut by_map, mut total_passed): (HashMap<String, WeekAcc>, HashMap<i64, Vec<&PlayerScoreRecord>>, usize) = (HashMap::new(), HashMap::new(), 0);
     for s in scores {
-        if s.passed { total_passed += 1; by_map.entry(s.beatmap_id).or_default().push(s); }
+        let is_disq = crate::player_profiler::has_disqualifying_mod(&s.mods_json);
+        if s.passed && !is_disq { total_passed += 1; by_map.entry(s.beatmap_id).or_default().push(s); }
         if s.played_at <= 0 { continue; }
         let Some(dt) = chrono::DateTime::from_timestamp(s.played_at, 0) else { continue };
         let iw = dt.iso_week();
@@ -248,7 +248,7 @@ pub fn build_progress_report_from_data(
         });
         entry.attempts += 1;
         if week_start_ts < entry.week_start_ts { entry.week_start_ts = week_start_ts; }
-        if !s.passed { continue; }
+        if !s.passed || is_disq { continue; }
         entry.plays += 1;
         entry.acc_sum += s.acc_305;
         let miss1k = score_misses_per_1k(s);
@@ -303,8 +303,16 @@ pub fn build_progress_report_from_data(
         if list.len() < 2 { continue; }
         list.sort_by(|a, b| a.played_at.cmp(&b.played_at).then(a.score_id.cmp(&b.score_id)));
         let (first, latest) = (list.first().unwrap(), list.last().unwrap());
-        let best_acc = list.iter().map(|s| s.acc_305).fold(0.0_f64, f64::max);
-        let best_pp = list.iter().filter_map(|s| s.pp_official).reduce(f64::max);
+        let best_acc = list
+            .iter()
+            .filter(|s| !crate::player_profiler::has_disqualifying_mod(&s.mods_json))
+            .map(|s| s.acc_305)
+            .fold(0.0_f64, f64::max);
+        let best_pp = list
+            .iter()
+            .filter(|s| !crate::player_profiler::has_disqualifying_mod(&s.mods_json))
+            .filter_map(|s| s.pp_official)
+            .reduce(f64::max);
         if best_acc > first.acc_305 + 0.05 || latest.n_miss < first.n_miss { improved_maps_count += 1; }
         let (set_id, title, artist, version) = meta_map.get(&bmid).cloned().unwrap_or_else(|| (0, format!("Beatmap #{bmid}"), String::new(), "4K".to_string()));
         let rosu_sr = metrics_map.get(&(bmid, latest.rate_pct)).or_else(|| metrics_map.get(&(bmid, 100))).map(|m| m.rosu_sr).unwrap_or(0.0);
@@ -471,13 +479,17 @@ pub fn find_similar_maps(db: &Database, beatmap_id: i64, limit: usize) -> Result
     }).collect())
 }
 fn load_weekly_cache(path: &Path) -> Option<WeeklyNewResponse> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    match crate::safe_json::read_json_safe::<WeeklyNewResponse>(path) {
+        crate::safe_json::ReadJsonResult::Loaded(v) => Some(v),
+        crate::safe_json::ReadJsonResult::Missing
+        | crate::safe_json::ReadJsonResult::CorruptedBackedUp { .. }
+        | crate::safe_json::ReadJsonResult::Blocked { .. } => None,
+    }
 }
 
 fn save_weekly_cache(path: &Path, resp: &WeeklyNewResponse) {
-    if let Ok(json) = serde_json::to_string(resp) {
-        let _ = fs::write(path, json);
+    if let Err(e) = crate::safe_json::write_json_atomic(path, resp) {
+        eprintln!("[insights] Failed saving weekly_new_cache: {e}");
     }
 }
 
@@ -862,5 +874,31 @@ mod tests {
         assert!(!weekly_item_in_dan_window(8.7, false, rc, ln)); // RC 9-
         assert!(weekly_item_in_dan_window(11.6, true, rc, ln)); // Mora LN Yuugure--
         assert!(!weekly_item_in_dan_window(8.0, true, rc, ln)); // Into Gray LN 8
+    }
+
+    #[test]
+    fn progress_report_excludes_nf_and_ez_from_weeks_and_retries() {
+        let w1 = 1_795_000_000;
+        let mut s_nf = mk_score(2, 100, w1 + 14 * 86_400, 99.5, 790, 10, 0, 320.0);
+        s_nf.mods_json = r#"["NF"]"#.to_string();
+        let mut s_ez = mk_score(3, 100, w1 + 14 * 86_400 + 60, 99.0, 780, 20, 0, 300.0);
+        s_ez.mods_json = r#"[{"acronym":"EZ"}]"#.to_string();
+        let s_clean = mk_score(1, 100, w1, 93.0, 500, 250, 8, 180.0);
+        let scores = vec![s_clean, s_nf, s_ez];
+
+        let mut metrics = HashMap::new();
+        metrics.insert((100, 100), BeatmapRateMetricsRecord { beatmap_id: 100, rate_pct: 100, is_ranked_rate: true, rosu_sr: 5.0, rosu_pp_92: 180.0, rosu_pp_94: 200.0, rosu_pp_95: 215.0, rosu_pp_96: 230.0, rosu_pp_97: 250.0, rosu_pp_98: 270.0, rosu_pp_99: 300.0, is_vibro_at_rate: false, max_combo: 800, n_objects: 800, n_hold_notes: 0, is_convert: false });
+        let mut styles = HashMap::new();
+        styles.insert(100, "jumpstream".to_string());
+        let mut metas = HashMap::new();
+        metas.insert(100, (50, "Test".to_string(), "A".to_string(), "4K".to_string()));
+
+        let rep = build_progress_report_from_data(&scores, &metrics, &HashMap::new(), &styles, &HashMap::new(), &metas);
+        assert_eq!(rep.total_passed, 1);
+        assert_eq!(rep.total_weeks, 1);
+        assert!((rep.weeks[0].avg_acc_305 - 93.0).abs() < 1e-6);
+        assert!((rep.weeks[0].best_pp - 180.0).abs() < 1e-6);
+        assert!(rep.retry_summaries.is_empty());
+        assert_eq!(rep.improved_maps_count, 0);
     }
 }

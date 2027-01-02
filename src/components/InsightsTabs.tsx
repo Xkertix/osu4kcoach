@@ -498,19 +498,28 @@ export const WeeklyNewTab: React.FC<{
 
 export const BeforeAfterModal: React.FC<{ beatmapId: number; lang: string; onClose: () => void; }> = ({ beatmapId, lang, onClose }) => {
   const [data, setData] = useState<MapAttemptHistory | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [leftIdx, setLeftIdx] = useState(0);
   const [rightIdx, setRightIdx] = useState(0);
   const hitCount = (a: AttemptRow) => a.n320 + a.n300 + a.n200 + a.n100 + a.n50 + a.n_miss;
 
   useEffect(() => {
+    let active = true;
+    setData(null);
+    setLoadError(null);
     invoke<MapAttemptHistory>("get_map_attempt_history", { beatmapId }).then((res) => {
+      if (!active) return;
       setData(res);
       const maxH = Math.max(0, ...res.attempts.map(hitCount));
       const fullIdxs = res.attempts.map((a, i) => ({ a, i })).filter(({ a }) => a.passed && (maxH < 100 || hitCount(a) * 2 >= maxH)).map(({ i }) => i);
       if (fullIdxs.length >= 2) { setLeftIdx(fullIdxs[0]); setRightIdx(fullIdxs[fullIdxs.length - 1]); }
       else { setLeftIdx(0); setRightIdx(Math.max(0, res.attempts.length - 1)); }
-    }).catch(() => {});
-  }, [beatmapId]);
+    }).catch((err) => {
+      if (!active) return;
+      setLoadError(typeof err === "string" && err.trim() ? err : (lang === "en" ? "Failed to load attempt history." : "Nie uda\u0142o si\u0119 wczyta\u0107 historii pr\u00f3b."));
+    });
+    return () => { active = false; };
+  }, [beatmapId, lang]);
 
   const left = data?.attempts[leftIdx], right = data?.attempts[rightIdx];
   const maxHits = data ? Math.max(0, ...data.attempts.map(hitCount)) : 0;
@@ -533,7 +542,9 @@ export const BeforeAfterModal: React.FC<{ beatmapId: number; lang: string; onClo
           <div><strong style={{ fontSize: 15 }}>{lang === "en" ? "Before \u2192 Now" : "Przed \u2192 Teraz"}</strong>{data && <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{`${data.title}${DOT}${data.artist}${DOT}[${data.version}]`}</div>}</div>
           <button type="button" className="btn-secondary" onClick={onClose}><X size={15} /></button>
         </div>
-        {!data ? <div style={{ padding: 20, textAlign: "center" }}><Loader2 size={18} style={{ animation: "spin 1s linear infinite" }} /></div> : data.attempts.length < 2 ? (
+        {loadError ? (
+          <div style={{ padding: 16, borderRadius: 8, background: "rgba(248,113,113,0.12)", border: "1px solid rgba(248,113,113,0.35)", color: "#fca5a5", fontSize: 13 }}>{loadError}</div>
+        ) : !data ? <div style={{ padding: 20, textAlign: "center" }}><Loader2 size={18} style={{ animation: "spin 1s linear infinite" }} /></div> : data.attempts.length < 2 ? (
           <div style={{ padding: 16, fontSize: 13, color: "var(--text-muted)" }}>{lang === "en" ? `Only ${fmtAttempts(data.attempts.length, lang)} recorded so far. Replay to compare!` : `Na tej mapie zapisano na razie ${fmtAttempts(data.attempts.length, lang)}. Zagraj ponownie, aby por\u00f3wna\u0107!`}</div>
         ) : (
           <>

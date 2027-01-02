@@ -290,6 +290,12 @@ pub fn generate_warmup_plan_with_options(
             dan_by_bmid.insert((r.beatmap_id, r.rate_pct), r);
         }
     }
+    let meta_titles: HashMap<i64, (String, String)> = db
+        .list_all_cached_meta()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.beatmap_id, (c.version, c.title)))
+        .collect();
     let eff_style = |bm_id: i64, bm_style: &str, ln_ratio: f64, rate_pct: i32| -> String {
         let dan_opt = dan_by_bmid
             .get(&(bm_id, rate_pct))
@@ -568,8 +574,16 @@ pub fn generate_warmup_plan_with_options(
             let sr_mid = (sr_lo + sr_hi) * 0.5;
             let drain_lo = if pass == 2 { 45.0 } else { STAGE3_DRAIN_MIN_SEC };
 
+            let is_rated_or_marathon = meta_titles
+                .get(&bm.beatmap_id)
+                .is_some_and(|(ver, title)| {
+                    crate::practice_plan::is_already_rated_any_or_marathon(ver, title)
+                });
             let mut best_for_map: Option<(f64, WarmupStageItem)> = None;
             for &rate_pct in &STAGE3_ALLOWED_RATES {
+                if rate_pct != 100 && is_rated_or_marathon {
+                    continue;
+                }
                 let Some(m) = lookup_metrics(db, bm, rate_pct, &mut metrics_by_map) else {
                     continue;
                 };
@@ -1568,6 +1582,183 @@ mod tests {
         evaluate_warmup_scores(&plan, &mut state, &[s_clean]);
         assert!(state.completed_map_ids.contains(&7001));
         assert!(state.stage1_done);
+    }
+
+    #[test]
+    fn stage3_blocks_non_100_rates_on_already_rated_titles_and_allows_normal_names() {
+        assert!(crate::practice_plan::is_already_rated_any_or_marathon("[1.10x]", "Song"));
+        assert!(crate::practice_plan::is_already_rated_any_or_marathon("[dou-jack 1.05]", "Song"));
+        assert!(crate::practice_plan::is_already_rated_any_or_marathon("1.15x", "Song"));
+        assert!(crate::practice_plan::is_already_rated_any_or_marathon("Reality 0.9x", "Song"));
+        assert!(crate::practice_plan::is_already_rated_any_or_marathon("Extra 0.85x", "Song"));
+        assert!(crate::practice_plan::is_already_rated_any_or_marathon("42 [0.9]", "Song"));
+        assert!(crate::practice_plan::is_already_rated_any_or_marathon("Marathon", "Song"));
+        assert!(!crate::practice_plan::is_already_rated_any_or_marathon("[11.186 km/s]", "Exit"));
+        assert!(!crate::practice_plan::is_already_rated_any_or_marathon("Map v1.1", "Song"));
+        assert!(!crate::practice_plan::is_already_rated_any_or_marathon("Insane", "Regular Song"));
+
+        let db = Database::open_in_memory().unwrap();
+        let prof = SkillProfileRecord {
+            skill_name: "stream".to_string(),
+            comfort_level: 5.0,
+            comfort_bpm: 180.0,
+            median_acc_305: 97.5,
+            misses_per_1k: 2.0,
+            sample_count: 10,
+            is_estimated: false,
+            updated_at: 1_700_000_000,
+        };
+        db.replace_skill_profiles(&[prof.clone()]).unwrap();
+        db.replace_top100_scores(&[PlayerScoreRecord {
+            score_id: 1,
+            beatmap_id: 8000,
+            is_lazer: true,
+            passed: true,
+            mods_json: "[]".to_string(),
+            rate_pct: 100,
+            n320: 900,
+            n300: 100,
+            n200: 0,
+            n100: 0,
+            n50: 0,
+            n_miss: 0,
+            acc_305: 99.0,
+            acc_320: 98.5,
+            pp_official: Some(250.0),
+            played_at: 1_700_000_000,
+            is_top100: true,
+        }])
+        .unwrap();
+        seed_bm(&db, 8000, "stream", 120.0, 5.0, false, false, false);
+        db.upsert_beatmap_rate_metrics(&BeatmapRateMetricsRecord {
+            beatmap_id: 8000,
+            rate_pct: 100,
+            is_ranked_rate: true,
+            rosu_sr: 5.0,
+            rosu_pp_92: 100.0, rosu_pp_94: 110.0, rosu_pp_95: 120.0, rosu_pp_96: 130.0,
+            rosu_pp_97: 140.0, rosu_pp_98: 150.0, rosu_pp_99: 160.0,
+            is_vibro_at_rate: false,
+            max_combo: 500, n_objects: 500, n_hold_notes: 0, is_convert: false,
+        })
+        .unwrap();
+
+        // Already-rated map [1.10x]: rate 100% is too hard (5.2), ONLY 95% (4.5) fits Stage 3 (0.86-0.93 * 5.0 = 4.30..4.65).
+        // It must NOT be picked on 95% because it's already rated!
+        seed_bm(&db, 8001, "stream", 120.0, 5.2, false, false, false);
+        db.upsert_light_cache_meta(&crate::db::CachedMapAnalysis {
+            beatmap_id: 8001,
+            beatmapset_id: 8001,
+            title: "Rated Song".to_string(),
+            artist: "Art".to_string(),
+            version: "Hard [1.10x]".to_string(),
+            creator: "M".to_string(),
+            status: "ranked".to_string(),
+            star_rating: 5.2,
+            bpm: 160.0,
+            total_length: 120,
+            hit_length: 115,
+            genre_id: 0, genre_name: String::new(), language_id: 0, language_name: String::new(),
+            tags: String::new(), favourite_count: 0, play_count: 0,
+            avg_nps: 10.0, peak_nps: 15.0, ln_percent: 0.0,
+            chordjack_score: 0.0, speedjack_score: 0.0, stream_score: 80.0, tech_score: 0.0,
+            style_label: "stream".to_string(), density_profile: Vec::new(),
+        })
+        .unwrap();
+        db.upsert_beatmap_rate_metrics(&BeatmapRateMetricsRecord {
+            beatmap_id: 8001, rate_pct: 100, is_ranked_rate: true, rosu_sr: 5.2,
+            rosu_pp_92: 100.0, rosu_pp_94: 110.0, rosu_pp_95: 120.0, rosu_pp_96: 130.0,
+            rosu_pp_97: 140.0, rosu_pp_98: 150.0, rosu_pp_99: 160.0,
+            is_vibro_at_rate: false, max_combo: 500, n_objects: 500, n_hold_notes: 0, is_convert: false,
+        })
+        .unwrap();
+        db.upsert_beatmap_rate_metrics(&BeatmapRateMetricsRecord {
+            beatmap_id: 8001, rate_pct: 95, is_ranked_rate: false, rosu_sr: 4.5,
+            rosu_pp_92: 100.0, rosu_pp_94: 110.0, rosu_pp_95: 120.0, rosu_pp_96: 130.0,
+            rosu_pp_97: 140.0, rosu_pp_98: 150.0, rosu_pp_99: 160.0,
+            is_vibro_at_rate: false, max_combo: 500, n_objects: 500, n_hold_notes: 0, is_convert: false,
+        })
+        .unwrap();
+
+        // Normal-named map [11.186 km/s]: same SRs -> SHOULD be allowed on 95%.
+        seed_bm(&db, 8002, "stream", 120.0, 5.2, false, false, false);
+        db.upsert_light_cache_meta(&crate::db::CachedMapAnalysis {
+            beatmap_id: 8002,
+            beatmapset_id: 8002,
+            title: "Exit".to_string(),
+            artist: "Camellia".to_string(),
+            version: "[11.186 km/s]".to_string(),
+            creator: "M".to_string(),
+            status: "ranked".to_string(),
+            star_rating: 5.2,
+            bpm: 160.0,
+            total_length: 120,
+            hit_length: 115,
+            genre_id: 0, genre_name: String::new(), language_id: 0, language_name: String::new(),
+            tags: String::new(), favourite_count: 0, play_count: 0,
+            avg_nps: 10.0, peak_nps: 15.0, ln_percent: 0.0,
+            chordjack_score: 0.0, speedjack_score: 0.0, stream_score: 80.0, tech_score: 0.0,
+            style_label: "stream".to_string(), density_profile: Vec::new(),
+        })
+        .unwrap();
+        db.upsert_beatmap_rate_metrics(&BeatmapRateMetricsRecord {
+            beatmap_id: 8002, rate_pct: 100, is_ranked_rate: true, rosu_sr: 5.2,
+            rosu_pp_92: 100.0, rosu_pp_94: 110.0, rosu_pp_95: 120.0, rosu_pp_96: 130.0,
+            rosu_pp_97: 140.0, rosu_pp_98: 150.0, rosu_pp_99: 160.0,
+            is_vibro_at_rate: false, max_combo: 500, n_objects: 500, n_hold_notes: 0, is_convert: false,
+        })
+        .unwrap();
+        db.upsert_beatmap_rate_metrics(&BeatmapRateMetricsRecord {
+            beatmap_id: 8002, rate_pct: 95, is_ranked_rate: false, rosu_sr: 4.5,
+            rosu_pp_92: 100.0, rosu_pp_94: 110.0, rosu_pp_95: 120.0, rosu_pp_96: 130.0,
+            rosu_pp_97: 140.0, rosu_pp_98: 150.0, rosu_pp_99: 160.0,
+            is_vibro_at_rate: false, max_combo: 500, n_objects: 500, n_hold_notes: 0, is_convert: false,
+        })
+        .unwrap();
+
+        let plan = generate_warmup_plan(&db, Some("stream")).unwrap();
+        let s3: Vec<_> = plan.stages.iter().filter(|s| s.stage == 3).collect();
+        assert!(!s3.iter().any(|s| s.beatmap_id == 8001), "already-rated [1.10x] must not get rate-adjusted in Stage 3");
+        assert!(s3.iter().any(|s| s.beatmap_id == 8002 && s.rate_pct == 95), "normal [11.186 km/s] must be allowed at 95%");
+
+        // Also verify end-to-end Stage 3 behavior for [dou-jack 1.05], 1.15x, 0.9x (blocked) and Map v1.1 (allowed).
+        let check_case = |version: &str, expect_allowed_at_95: bool| {
+            let db2 = Database::open_in_memory().unwrap();
+            db2.replace_skill_profiles(&[prof.clone()]).unwrap();
+            db2.replace_top100_scores(&[PlayerScoreRecord {
+                score_id: 1, beatmap_id: 8100, is_lazer: true, passed: true,
+                mods_json: "[]".to_string(), rate_pct: 100,
+                n320: 900, n300: 100, n200: 0, n100: 0, n50: 0, n_miss: 0,
+                acc_305: 99.0, acc_320: 98.5, pp_official: Some(250.0),
+                played_at: 1_700_000_000, is_top100: true,
+            }]).unwrap();
+            seed_bm(&db2, 8100, "stream", 120.0, 5.0, false, false, false);
+            seed_bm(&db2, 8101, "stream", 120.0, 5.2, false, false, false);
+            db2.upsert_light_cache_meta(&crate::db::CachedMapAnalysis {
+                beatmap_id: 8101, beatmapset_id: 8101,
+                title: "Song".to_string(), artist: "Art".to_string(),
+                version: version.to_string(), creator: "M".to_string(),
+                status: "ranked".to_string(), star_rating: 5.2, bpm: 160.0,
+                total_length: 120, hit_length: 115,
+                genre_id: 0, genre_name: String::new(), language_id: 0, language_name: String::new(),
+                tags: String::new(), favourite_count: 0, play_count: 0,
+                avg_nps: 10.0, peak_nps: 15.0, ln_percent: 0.0,
+                chordjack_score: 0.0, speedjack_score: 0.0, stream_score: 80.0, tech_score: 0.0,
+                style_label: "stream".to_string(), density_profile: Vec::new(),
+            }).unwrap();
+            db2.upsert_beatmap_rate_metrics(&BeatmapRateMetricsRecord {
+                beatmap_id: 8101, rate_pct: 95, is_ranked_rate: false, rosu_sr: 4.5,
+                rosu_pp_92: 100.0, rosu_pp_94: 110.0, rosu_pp_95: 120.0, rosu_pp_96: 130.0,
+                rosu_pp_97: 140.0, rosu_pp_98: 150.0, rosu_pp_99: 160.0,
+                is_vibro_at_rate: false, max_combo: 500, n_objects: 500, n_hold_notes: 0, is_convert: false,
+            }).unwrap();
+            let p2 = generate_warmup_plan(&db2, Some("stream")).unwrap();
+            let found = p2.stages.iter().any(|s| s.stage == 3 && s.beatmap_id == 8101 && s.rate_pct == 95);
+            assert_eq!(found, expect_allowed_at_95, "case '{version}' expected allowed={expect_allowed_at_95}, got {found}");
+        };
+        check_case("[dou-jack 1.05]", false);
+        check_case("1.15x", false);
+        check_case("0.9x", false);
+        check_case("Map v1.1", true);
     }
 }
 
