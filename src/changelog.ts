@@ -12,6 +12,26 @@ export const RELEASES_URL = "https://github.com/Xkertix/taktix-4k-mania/releases
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: "0.9.9",
+    date: "2027-01-02",
+    titlePl: "Dokładny Dan/SR na rate'ach, atomowy zapis i poprawki trenera",
+    titleEn: "Exact rate Dan/SR, atomic saves & coach accuracy fixes",
+    itemsPl: [
+      "Usunięto przybliżenie +0.055 Dan dla rate'ów != 100% — Trening, Odkrywaj, Push i PP Farm liczą dokładny Dan/SR z cache lub lokalnego pliku .osu (a w razie braku oznaczają wynik prefiksem ~ lub pomijają go).",
+      "Wyrównano progi RC na skali acc_305 (95.50%) i domknięto filtrowanie modów dyskwalifikujących (NF/EZ/HO itp.) w rekomendacjach, Rozgrzewce i Postępie.",
+      "Nowy atomowy zapis plików JSON z automatyczną kopią .corrupt-* chroni historię sesji i adaptacji przed uszkodzeniem przy nagłym zamknięciu.",
+      "Lepsza rotacja Auto, pomijanie ręcznie odrzuconych map, poprawna obsługa zmiany dnia (z odroczonym rozliczeniem offline) oraz reakcja na >=3 porażki na jednej mapie w sesji.",
+      "Rozgrzewka Stage 3 nie nakłada już rate'ów na mapy już oznaczone rate'em (w tym wolniejsze <1.00×); dodano dokładne etykiety rate'ów na kartach, utrzymywanie stanu zakładki Trening oraz czytelną obsługę błędu w „Przed → Teraz”.",
+    ],
+    itemsEn: [
+      "Removed the +0.055 Dan fallback for rate_pct != 100% — Train, Discover, Push, and PP Farm now use exact cached or lazily computed .osu Dan/SR (explicitly prefixing rare fallbacks with ~).",
+      "Aligned RC pass thresholds to acc_305 (95.50%) and enforced disqualifying mod filtering (NF/EZ/HO, etc.) consistently across recommendations, Warm-up, and Progress.",
+      "Added atomic JSON writes with automatic .corrupt-* backups to protect session and adaptive training files from truncation on abrupt shutdown.",
+      "Improved Auto focus rotation, respected manually dismissed maps, handled day changes cleanly (with deferred offline settlement), and adjusted skill rating on >=3 fails on the same session map.",
+      "Warm-up Stage 3 now blocks stacking rates onto already-rated maps (including <1.00×); fixed non-standard rate badges, kept the Train tab mounted, and added proper error handling in Before → Now.",
+    ],
+  },
+  {
     version: "0.9.8",
     date: "2027-01-01",
     titlePl: "Poprawka Push dla silnych stylów i okno „Co nowego”",
