@@ -2644,12 +2644,79 @@ fn pick_fs_budget(
     )
 }
 
+fn resolve_dan_at_rate(
+    dans: &HashMap<(i64, i32), DanEstimateRecord>,
+    beatmap_id: i64,
+    rate_pct: i32,
+    ln_percent: f64,
+) -> Option<(f64, bool, String)> {
+    if rate_pct != 100 {
+        if let Some(d_exact) = dans.get(&(beatmap_id, rate_pct)) {
+            let (v, l, _) = resolve_dan_entry(d_exact, ln_percent);
+            if v > 0.0 {
+                return Some((v, l, dan_label_from_num(v, l)));
+            }
+        }
+    }
+    let d100 = dans.get(&(beatmap_id, 100))?;
+    let (v, l, n) = resolve_dan_entry(d100, ln_percent);
+    if v <= 0.0 {
+        return None;
+    }
+    if rate_pct > 0 && rate_pct != 100 {
+        let shifted = (v + ((rate_pct - 100) as f64) * 0.055).clamp(1.0, 20.0);
+        Some((shifted, l, dan_label_from_num(shifted, l)))
+    } else {
+        Some((v, l, n))
+    }
+}
+
+fn resolve_item_rate_sr(
+    db: &Database,
+    beatmap_id: i64,
+    rate_pct: i32,
+    fallback_sr100: f64,
+) -> f64 {
+    if rate_pct == 100 || rate_pct <= 0 {
+        return fallback_sr100;
+    }
+    if let Ok(Some(m)) = db.get_beatmap_rate_metrics(beatmap_id, rate_pct) {
+        if m.rosu_sr > 0.0 {
+            return m.rosu_sr;
+        }
+    }
+    if let Ok(Some(bm)) = db.get_beatmap(beatmap_id) {
+        if !bm.osu_file_path.is_empty() {
+            if let Ok(m) = crate::player_profiler::ensure_rate_metrics_from_osu_path(
+                db,
+                beatmap_id,
+                &bm.osu_file_path,
+                rate_pct,
+            ) {
+                if m.rosu_sr > 0.0 {
+                    return m.rosu_sr;
+                }
+            }
+        }
+    }
+    fallback_sr100
+}
+
+fn apply_rate_sr_to_fs_items(db: &Database, items: &mut [FullSessionItem]) {
+    for it in items {
+        if it.target_rate_pct != 100 {
+            it.rosu_sr = resolve_item_rate_sr(db, it.beatmap_id, it.target_rate_pct, it.rosu_sr);
+        }
+    }
+}
+
 fn is_already_rated_or_marathon(version: &str, title: &str) -> bool {
     let v = version.to_ascii_lowercase();
     let t = title.to_ascii_lowercase();
     for pat in [
-        "marathon", "x1.1", "x1.2", "x1.3", "x1.4", "x1.5",
-        "1.1x", "1.2x", "1.3x", "1.4x", "1.5x",
+        "marathon",
+        "x1.05", "x1.1", "x1.15", "x1.2", "x1.25", "x1.3", "x1.4", "x1.5",
+        "1.05x", "1.1x", "1.15x", "1.2x", "1.25x", "1.3x", "1.4x", "1.5x",
     ] {
         if v.contains(pat) || t.contains(pat) {
             return true;
@@ -2788,13 +2855,9 @@ fn pick_fs_budget_core(
                 let base_sr = style_sr_opt.unwrap_or(fb_sr - 0.50);
                 if sr > base_sr + 1.00 { continue; }
             }
-            let rsh = if rp > 100 { ((rp - 100) as f64) * 0.055 } else { 0.0 };
-            let di = dans.get(&(c.beatmap_id, 100)).map(|d| resolve_dan_entry(d, c.ln_percent));
+            let di = resolve_dan_at_rate(dans, c.beatmap_id, rp, c.ln_percent);
             let (dv_o, is_ln, dlbl) = match di {
-                Some((v, l, n)) => {
-                    let lbl = if rp > 100 { dan_label_from_num(v + rsh, l) } else { n };
-                    (Some(v + rsh), l, Some(lbl))
-                }
+                Some((v, l, lbl)) => (Some(v), l, Some(lbl)),
                 None => (None, sk == "ln", None),
             };
             let sk_c_opt = skill_dans.get(&sk).copied();
@@ -3277,6 +3340,7 @@ fn get_or_build_full_session_inner(
         } else { break; }
     }
     dedup_fs_items(&mut items);
+    apply_rate_sr_to_fs_items(db, &mut items);
     let focus_backfill_note = if related_w_cnt > 0 {
         Some(format!("+{related_w_cnt} uzup. pokrewnym stylem"))
     } else {
@@ -3327,7 +3391,9 @@ pub fn reroll_full_session_map(state: &AppState, beatmap_id: i64) -> Result<Full
         }
     }
     let bdan = if wln { pl.ln_dan } else { pl.rc_dan };
-    let td = dans.get(&(old.beatmap_id, 100)).map(|d| resolve_dan_entry(d, old.ln_percent).0 + if old.target_rate_pct > 100 { ((old.target_rate_pct - 100) as f64) * 0.055 } else { 0.0 }).unwrap_or_else(|| if old.block == "push" { bdan + 0.75 } else if old.block == "finisher" { ((if old.ln_percent >= 25.0 { pl.ln_dan } else { bdan }) - 0.35).max(1.5) } else { bdan });
+    let td = resolve_dan_at_rate(&dans, old.beatmap_id, old.target_rate_pct, old.ln_percent)
+        .map(|(v, _, _)| v)
+        .unwrap_or_else(|| if old.block == "push" { bdan + 0.75 } else if old.block == "finisher" { ((if old.ln_percent >= 25.0 { pl.ln_dan } else { bdan }) - 0.35).max(1.5) } else { bdan });
     let fb_sr = old.rosu_sr * ((old.target_rate_pct as f64) / 100.0).powf(0.85);
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as usize).unwrap_or(0);
     let max_len = if old.block == "finisher" { 210 } else if pl.length_mode == "long" { 360 } else if pl.length_mode == "short" { 240 } else { 290 };
@@ -3335,9 +3401,12 @@ pub fn reroll_full_session_map(state: &AppState, beatmap_id: i64) -> Result<Full
     let reroll_stamina = load_replay_analyzer_cue(&state.db).is_some_and(|c| c.stamina_nudge_active || c.stamina_weakness >= 0.25);
     let skill_dans: HashMap<String, f64> = pl.priorities.iter().map(|p| (p.skill.clone(), p.comfort_dan)).collect();
     let skill_srs: HashMap<String, f64> = pl.priorities.iter().map(|p| (p.skill.clone(), p.comfort_sr)).collect();
-    let rep = pick_fs_budget_with_stamina(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, min_len, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs, &stamina_trap_ids)
+    let mut rep = pick_fs_budget_with_stamina(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, min_len, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs, &stamina_trap_ids)
         .or_else(|| pick_fs_budget_with_stamina(&old.block, &old.role, old.target_acc, old.target_rate_pct, rsk, wln, td, fb_sr, Some(beatmap_id), &used, &used_ids, &dism, &blocked, &meta, &styles, &sr100, &dans, &lazer, &rows, seed, 65, max_len, None, None, &statuses, reroll_stamina, &skill_dans, &skill_srs, &stamina_trap_ids))
         .ok_or_else(|| "Brak innej pasuj\u{0105}cej mapy.".to_string())?;
+    if rep.target_rate_pct != 100 {
+        rep.rosu_sr = resolve_item_rate_sr(&state.db, rep.beatmap_id, rep.target_rate_pct, rep.rosu_sr);
+    }
     pl.manual_done_ids.retain(|&id| id != beatmap_id);
     pl.items[idx] = rep;
     refresh_fs(&state.db, &mut pl); pl.replay_cue = load_replay_analyzer_cue(&state.db); save_fs(&path, &pl); Ok(pl)
@@ -5227,5 +5296,136 @@ mod tests {
         assert!(!fs_plan.items[1].played, "map with only NF pass must stay unchecked");
         refresh_plan_progress(&db, &mut prac);
         assert!(prac.sessions[0].maps[0].played, "clean pass must check off PracticePlan map");
+    }
+
+    #[test]
+    fn push_uses_exact_cached_dan_for_rate_105_and_rejects_above_ceiling() {
+        let mk_ln_dan = |beatmap_id: i64, rate_pct: i32, raw_dan: f64, disp: &str| DanEstimateRecord {
+            beatmap_id,
+            rate_pct,
+            family: "ln".to_string(),
+            display_name: disp.to_string(),
+            raw_dan,
+            confidence: 0.6,
+            rice_raw_dan: Some(raw_dan - 0.7),
+            rice_display_name: None,
+            ln_raw_dan: Some(raw_dan),
+            ln_display_name: Some(disp.to_string()),
+            is_hybrid: false,
+            primary_tile: "lnwalls".to_string(),
+            tiles_json: "[]".to_string(),
+            msd_json: "[]".to_string(),
+            ln_ratio: 0.86,
+        };
+
+        // 1. Over-ceiling map: 100% = 11.60, exact 105% = 12.40 (above 11.506 + 0.85 = 12.356).
+        // Old linear approximation (11.60 + 0.275 = 11.875) would have let it pass.
+        let mut meta_over = mk_meta(4775650, "Dreamin' attraction!!", "Moe Factor", "loved", 5.90, 215.3, 128, "ln");
+        meta_over.ln_percent = 86.0;
+        let mut styles = HashMap::new();
+        styles.insert(4775650, "ln".to_string());
+        let mut dans = HashMap::new();
+        dans.insert((4775650, 100), mk_ln_dan(4775650, 100, 11.60, "12--"));
+        dans.insert((4775650, 105), mk_ln_dan(4775650, 105, 12.40, "12++"));
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("ln".to_string(), 11.506);
+
+        let (v, is_ln, lbl) = resolve_dan_at_rate(&dans, 4775650, 105, 86.0).unwrap();
+        assert!((v - 12.40).abs() < 1e-6);
+        assert!(is_ln);
+        assert_eq!(lbl, "LN Yuugure++");
+
+        let rejected = pick_fs_budget_with_skills(
+            "push", "push", 94.0, 105, Some("ln"), true, 12.156, 6.2,
+            None, &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &[meta_over], &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
+            90, 290, None, None, &HashMap::new(), false, &skill_dans, &HashMap::new(),
+        );
+        assert!(rejected.is_none(), "exact 105% Dan 12.40 must exceed Push ceiling 12.356");
+
+        // 2. Valid exact 105% map: 100% = 11.60, exact 105% = 12.10 -> picked with exact label LN Yuugure+.
+        let mut meta_ok = mk_meta(4775699, "Valid LN Push", "Insane", "ranked", 5.90, 200.0, 128, "ln");
+        meta_ok.ln_percent = 80.0;
+        styles.insert(4775699, "ln".to_string());
+        dans.insert((4775699, 100), mk_ln_dan(4775699, 100, 11.60, "12--"));
+        dans.insert((4775699, 105), mk_ln_dan(4775699, 105, 12.10, "12+"));
+
+        let picked = pick_fs_budget_with_skills(
+            "push", "push", 94.0, 105, Some("ln"), true, 12.156, 6.2,
+            None, &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &[meta_ok], &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
+            90, 290, None, None, &HashMap::new(), false, &skill_dans, &HashMap::new(),
+        )
+        .expect("exact 105% Dan 12.10 should be picked");
+        assert_eq!(picked.dan_label.as_deref(), Some("LN Yuugure+"));
+
+        // 3. Fallback when 105% row is absent: 11.60 + 5*0.055 = 11.875 -> LN Yuugure-.
+        dans.insert((4775700, 100), mk_ln_dan(4775700, 100, 11.60, "12--"));
+        let (vf, _, lblf) = resolve_dan_at_rate(&dans, 4775700, 105, 80.0).unwrap();
+        assert!((vf - 11.875).abs() < 1e-6);
+        assert_eq!(lblf, "LN Yuugure-");
+    }
+
+    #[test]
+    fn resolve_item_rate_sr_uses_exact_target_rate_metrics_when_available() {
+        let db = Database::open_in_memory().unwrap();
+        let mk_m = |beatmap_id: i64, rate_pct: i32, sr: f64| crate::db::BeatmapRateMetricsRecord {
+            beatmap_id,
+            rate_pct,
+            is_ranked_rate: matches!(rate_pct, 75 | 100 | 150),
+            rosu_sr: sr,
+            rosu_pp_92: 150.0,
+            rosu_pp_94: 180.0,
+            rosu_pp_95: 200.0,
+            rosu_pp_96: 220.0,
+            rosu_pp_97: 240.0,
+            rosu_pp_98: 260.0,
+            rosu_pp_99: 290.0,
+            is_vibro_at_rate: false,
+            max_combo: 1000,
+            n_objects: 1000,
+            n_hold_notes: 500,
+            is_convert: false,
+        };
+        db.upsert_beatmap_rate_metrics(&mk_m(4775650, 100, 5.90)).unwrap();
+        db.upsert_beatmap_rate_metrics(&mk_m(4775650, 105, 6.24)).unwrap();
+
+        assert!((resolve_item_rate_sr(&db, 4775650, 105, 5.90) - 6.24).abs() < 1e-6);
+        // Missing 110% without local .osu falls back to 100% SR
+        assert!((resolve_item_rate_sr(&db, 4775650, 110, 5.90) - 5.90).abs() < 1e-6);
+
+        let mut items = vec![FullSessionItem {
+            block: "push".to_string(),
+            beatmap_id: 4775650,
+            beatmapset_id: 2246225,
+            role: "push".to_string(),
+            target_acc: 94.0,
+            target_rate_pct: 105,
+            skill: "ln".to_string(),
+            dan_label: Some("LN Yuugure+".to_string()),
+            status: "loved".to_string(),
+            rosu_sr: 5.90,
+            bpm: 215.3,
+            ln_percent: 86.0,
+            total_length: 128,
+            in_lazer_library: true,
+            played: false,
+            manual_done: false,
+            meta: cache_to_meta(&mk_meta(4775650, "Dreamin' attraction!!", "Moe Factor", "loved", 5.90, 215.3, 128, "ln")),
+            display_style: Some("ln".to_string()),
+        }];
+        apply_rate_sr_to_fs_items(&db, &mut items);
+        assert!((items[0].rosu_sr - 6.24).abs() < 1e-6);
+    }
+
+    #[test]
+    fn already_rated_blocks_half_step_rate_tags() {
+        assert!(is_already_rated_or_marathon("Moe Factor [1.05x Rate]", "Dreamin' attraction!!"));
+        assert!(is_already_rated_or_marathon("Insane x1.05", "Song"));
+        assert!(is_already_rated_or_marathon("Hard 1.15x", "Song"));
+        assert!(is_already_rated_or_marathon("Hard x1.15", "Song"));
+        assert!(is_already_rated_or_marathon("Hard 1.25x", "Song"));
+        assert!(is_already_rated_or_marathon("Hard x1.25", "Song"));
+        assert!(!is_already_rated_or_marathon("Insane", "Regular Song"));
     }
 }

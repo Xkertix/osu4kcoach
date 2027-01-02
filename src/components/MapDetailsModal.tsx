@@ -182,15 +182,20 @@ export const MapDetailsModal: React.FC<MapDetailsModalProps> = ({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  const exactMetrics = useMemo(() => {
+    if (!data) return null;
+    return data.rate_metrics.find((m) => m.rate_pct === selectedRate) ?? null;
+  }, [data, selectedRate]);
+
   const activeMetrics = useMemo(() => {
     if (!data) return null;
     return (
-      data.rate_metrics.find((m) => m.rate_pct === selectedRate) ??
+      exactMetrics ??
       data.rate_metrics.find((m) => m.rate_pct === 100) ??
       data.rate_metrics[0] ??
       null
     );
-  }, [data, selectedRate]);
+  }, [data, exactMetrics]);
 
   const activeDan = useMemo(() => {
     if (!data) return null;
@@ -262,6 +267,8 @@ export const MapDetailsModal: React.FC<MapDetailsModalProps> = ({
   const statusLbl = statusPillLabel(statusRaw);
   const rateMult = Math.max(0.5, selectedRate / 100);
   const activeSr = activeMetrics?.rosu_sr ?? data?.cache?.star_rating ?? null;
+  const isSrFallback = selectedRate !== 100 && !exactMetrics && activeSr !== null;
+  const fallbackSrRateLabel = activeMetrics ? `${(activeMetrics.rate_pct / 100).toFixed(2)}×` : "1.00×";
   const baseBpm = data?.beatmap?.bpm_mode ?? data?.cache?.bpm ?? 0;
   const bpmMax = data?.beatmap?.bpm_max ?? baseBpm;
   const effBpm = baseBpm * rateMult;
@@ -351,7 +358,19 @@ export const MapDetailsModal: React.FC<MapDetailsModalProps> = ({
               </div>
               <div className="map-details-sr-row">
                 {activeSr !== null && (
-                  <span className="map-details-sr-pill">★ {activeSr.toFixed(2)}</span>
+                  <span
+                    className="map-details-sr-pill"
+                    title={
+                      isSrFallback
+                        ? lang === "en"
+                          ? `No SR metrics cached for ${(selectedRate / 100).toFixed(2)}× — showing ${fallbackSrRateLabel} SR`
+                          : `Brak zapisanych metryk SR dla ${(selectedRate / 100).toFixed(2)}× — pokazuję SR dla ${fallbackSrRateLabel}`
+                        : undefined
+                    }
+                  >
+                    ★ {activeSr.toFixed(2)}
+                    {isSrFallback ? ` (${fallbackSrRateLabel})` : ""}
+                  </span>
                 )}
                 {resolvedStyle && (
                   <span className="style-badge" data-style={normStyleKey(resolvedStyle)}>
