@@ -1260,6 +1260,25 @@ fn build_practice_plan_with_maps(
     replay_signals_opt: Option<&ReplayAdaptationSignals>,
     stamina_trap_ids_opt: Option<&HashSet<i64>>,
 ) -> (PracticePlan, HashMap<String, f64>, HashMap<String, f64>) {
+    build_practice_plan_with_maps_inner(
+        scores, metrics_map, dan_map, all_meta, style_by_id, lazer_ids,
+        vibro_or_gimmick_ids, focus_override, now_utc, adaptive_opt,
+        real_dan_override, replay_signals_opt, stamina_trap_ids_opt, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_practice_plan_with_maps_inner(
+    scores: &[PlayerScoreRecord], metrics_map: &HashMap<(i64, i32), BeatmapRateMetricsRecord>,
+    dan_map: &HashMap<(i64, i32), DanEstimateRecord>, all_meta: &[CachedMapAnalysis],
+    style_by_id: &HashMap<i64, String>, lazer_ids: &HashSet<i64>,
+    vibro_or_gimmick_ids: &HashSet<i64>, focus_override: Option<String>, now_utc: i64,
+    adaptive_opt: Option<&AdaptiveState>,
+    real_dan_override: Option<(Option<(f64, String)>, Option<(f64, String)>)>,
+    replay_signals_opt: Option<&ReplayAdaptationSignals>,
+    stamina_trap_ids_opt: Option<&HashSet<i64>>,
+    dismissed_ids_opt: Option<&HashSet<i64>>,
+) -> (PracticePlan, HashMap<String, f64>, HashMap<String, f64>) {
     let mut meta_by_id: HashMap<i64, &CachedMapAnalysis> = HashMap::with_capacity(all_meta.len());
     let mut sr100_by_id: HashMap<i64, f64> = HashMap::with_capacity(all_meta.len());
     for c in all_meta { meta_by_id.insert(c.beatmap_id, c); }
@@ -1397,6 +1416,7 @@ fn build_practice_plan_with_maps(
     let mut skill_pool_counts: HashMap<String, usize> = HashMap::new();
     for c in all_meta {
         if c.title.trim().is_empty() || vibro_or_gimmick_ids.contains(&c.beatmap_id) || c.title.to_ascii_lowercase().contains("vibro") || c.version.to_ascii_lowercase().contains("vibro") { continue; }
+        if dismissed_ids_opt.is_some_and(|d| d.contains(&c.beatmap_id)) { continue; }
         let st = c.status.to_ascii_lowercase();
         if !matches!(st.as_str(), "ranked" | "approved" | "loved" | "1" | "2" | "4") || c.total_length < 65 || c.total_length > 290 || c.bpm > 275.0 { continue; }
         let skill = classify_skill_with_dan(c, style_by_id.get(&c.beatmap_id).map(|x| x.as_str()), dan_map.get(&(c.beatmap_id, 100)));
@@ -1743,10 +1763,11 @@ pub fn get_or_build_practice_plan(state: &AppState, focus_override: Option<Strin
     let dan_map = dan_map_cache;
     let adaptive = load_adaptive_migrated(&state.data_dir, now_utc).0;
     let replay_signals = load_replay_adaptation_signals(&state.db, &beatmaps_by_id, &dan_map, now_utc.saturating_sub(30 * 86_400));
-    let mut plan = build_practice_plan_with_maps(
+    let manual_dismissed = state.db.get_manually_dismissed_beatmap_ids().unwrap_or_default();
+    let mut plan = build_practice_plan_with_maps_inner(
         &scores, &metrics_map, &dan_map, &all_meta, &style_by_id, &lazer_ids,
         &vibro_or_gimmick_ids, clean_ov, now_utc, Some(&adaptive), real_dan_ov,
-        Some(&replay_signals), Some(&stamina_trap_ids),
+        Some(&replay_signals), Some(&stamina_trap_ids), Some(&manual_dismissed),
     ).0;
     refresh_plan_progress(&state.db, &mut plan);
     save_plan(&path, &plan);
@@ -1788,7 +1809,7 @@ pub fn reroll_practice_map(state: &AppState, session_num: usize, beatmap_id: i64
     let req_skill = if old_item.role == "warmup" { None } else { Some(focus_sk.as_str()) };
 
     let all_meta = state.db.list_all_cached_meta().map_err(|e| format!("Blad katalogu: {e}"))?;
-    let dismissed = state.db.get_dismissed_beatmap_ids().unwrap_or_default();
+    let dismissed = state.db.get_manually_dismissed_beatmap_ids().unwrap_or_default();
     let played_valid: HashSet<i64> = state.db.get_best_acc_at_or_above_100().unwrap_or_default().into_keys().collect();
     let mut sr100_by_id: HashMap<i64, f64> = HashMap::new();
     for m in state.db.list_all_beatmap_rate_metrics().unwrap_or_default() {
@@ -2219,6 +2240,100 @@ fn related_skills_for(skill: &str) -> &'static [&'static str] {
     }
 }
 
+const WEAKNESS_NARROW_TIGHT_WIDEN: f64 = 0.00;
+const WEAKNESS_NARROW_WIDEN: f64 = 0.30;
+const WEAKNESS_AUTO_MIN_NARROW_MAPS: usize = 2;
+
+#[allow(clippy::too_many_arguments)]
+fn count_weakness_narrow_maps(
+    sk: &str, want_ln: bool, wt: f64, sk_sr: f64,
+    used_cur: &HashSet<i64>, dism: &HashSet<i64>, blocked: &HashSet<i64>,
+    meta: &[CachedMapAnalysis], styles: &HashMap<i64, String>, sr100: &HashMap<i64, f64>,
+    dans: &HashMap<(i64, i32), DanEstimateRecord>, statuses: &HashMap<i64, String>,
+    skill_dans: &HashMap<String, f64>, skill_srs: &HashMap<String, f64>,
+    max_len: i64,
+) -> usize {
+    let mut sets: HashSet<i64> = HashSet::new();
+    let sk_c_opt = skill_dans.get(sk).copied();
+    let eff_tdan = sk_c_opt.map(|sk_c| sk_c.min(wt)).unwrap_or(wt);
+    let style_sr_opt = skill_srs.get(sk).copied();
+    let base_sr = style_sr_opt.unwrap_or(sk_sr);
+
+    for c in meta {
+        if c.title.trim().is_empty() { continue; }
+        if c.beatmapset_id > 0 && used_cur.contains(&c.beatmapset_id) { continue; }
+        if dism.contains(&c.beatmap_id) || blocked.contains(&c.beatmap_id) { continue; }
+        if c.title.to_ascii_lowercase().contains("vibro") || c.version.to_ascii_lowercase().contains("vibro") { continue; }
+        let eff_st = statuses.get(&c.beatmap_id).filter(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or(c.status.as_str());
+        let eff_st_low = eff_st.to_ascii_lowercase();
+        let is_ranked = matches!(eff_st_low.as_str(), "ranked" | "approved" | "1" | "2");
+        let is_loved = matches!(eff_st_low.as_str(), "loved" | "4");
+        if !is_ranked && !is_loved { continue; }
+        if c.total_length < 65 || c.total_length > max_len { continue; }
+        if c.bpm > 275.0 { continue; }
+        let map_sk = classify_skill_with_dan(c, styles.get(&c.beatmap_id).map(|x| x.as_str()), dans.get(&(c.beatmap_id, 100)));
+        if map_sk != sk || (!want_ln && c.ln_percent > 28.0) { continue; }
+        let sr = sr100.get(&c.beatmap_id).copied().unwrap_or(c.star_rating);
+        if sr <= 0.5 || sr > base_sr + 0.95 { continue; }
+        let already_rated = is_already_rated_or_marathon(&c.version, &c.title);
+        let di = dans.get(&(c.beatmap_id, 100)).map(|d| resolve_dan_entry(d, c.ln_percent));
+        if let Some((dv, is_ln, _)) = di {
+            if let Some(sk_c) = sk_c_opt {
+                if dv > sk_c + 0.30 { continue; }
+                if already_rated && dv > sk_c + 0.15 { continue; }
+            }
+            if (want_ln && !is_ln && c.ln_percent < 45.0)
+                || (!want_ln && is_ln && c.ln_percent >= 45.0)
+                || (dv - eff_tdan).abs() > 0.45 + WEAKNESS_NARROW_WIDEN
+            {
+                continue;
+            }
+        } else if (sr - sk_sr).abs() > 0.65 + WEAKNESS_NARROW_WIDEN {
+            continue;
+        }
+        let key = if c.beatmapset_id > 0 { c.beatmapset_id } else { -c.beatmap_id };
+        sets.insert(key);
+    }
+    sets.len()
+}
+
+fn choose_auto_focus_skill(
+    priorities: &[SkillDiagnosis],
+    last_fs_skills: &[String],
+    avoid_sk: Option<&str>,
+    narrow_counts: &HashMap<String, usize>,
+) -> String {
+    if priorities.is_empty() {
+        return "stream".to_string();
+    }
+    let has_measured = priorities.iter().any(|x| x.total_plays > 0);
+    let any_enough = priorities
+        .iter()
+        .any(|p| narrow_counts.get(&p.skill).copied().unwrap_or(0) >= WEAKNESS_AUTO_MIN_NARROW_MAPS);
+    priorities
+        .iter()
+        .enumerate()
+        .min_by_key(|(idx, p)| {
+            let is_empty = has_measured && p.total_plays == 0;
+            let lack_narrow = any_enough
+                && narrow_counts.get(&p.skill).copied().unwrap_or(0) < WEAKNESS_AUTO_MIN_NARROW_MAPS;
+            let is_av = avoid_sk == Some(p.skill.as_str());
+            let rec_pen = last_fs_skills
+                .iter()
+                .rev()
+                .position(|s| s == &p.skill)
+                .map(|pos| 4usize.saturating_sub(pos))
+                .unwrap_or(0);
+            (if lack_narrow { 10_000 } else { 0 })
+                + (if is_empty { 1000 } else { 0 })
+                + (if is_av { 100 } else { 0 })
+                + rec_pen * 10
+                + *idx
+        })
+        .map(|(_, p)| p.skill.clone())
+        .unwrap_or_else(|| priorities[0].skill.clone())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pick_weakness_with_related_ids(
     fsk: &str, wln: bool, w_tacc: f64, wt: f64, sk_sr: f64,
@@ -2233,42 +2348,58 @@ fn pick_weakness_with_related_ids(
 ) -> Option<(FullSessionItem, bool)> {
     let empty_ts: HashMap<i64, i64> = HashMap::new();
     let ts_fallback = Some(recent_fs_ts.unwrap_or(&empty_ts));
-    let try_skill = |sk: &str, ln_flag: bool, t_d: f64, t_sr: f64, rsd: usize| -> Option<FullSessionItem> {
-        let pick_len = |used: &HashSet<i64>, ts_opt: Option<&HashMap<i64, i64>>, widen_steps: &[f64], m_len: i64| {
-            pick_fs_budget_core(
-                "weakness", "focus", w_tacc, 100, Some(sk), ln_flag, t_d, t_sr, None,
-                used, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd,
-                m_len, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs,
-                stamina_trap_ids, widen_steps, ts_opt,
-            )
-        };
-        // Priority: difficulty BEFORE 14-day cooldown.
+    let pick_len = |sk: &str, ln_flag: bool, t_d: f64, t_sr: f64, rsd: usize, used: &HashSet<i64>, ts_opt: Option<&HashMap<i64, i64>>, widen_steps: &[f64], m_len: i64| {
+        pick_fs_budget_core(
+            "weakness", "focus", w_tacc, 100, Some(sk), ln_flag, t_d, t_sr, None,
+            used, used_ids, dism, blocked, meta, styles, sr100, dans, lazer, rows, rsd,
+            m_len, max_len, max_e, ideal, statuses, stamina_nudge, skill_dans, skill_srs,
+            stamina_trap_ids, widen_steps, ts_opt,
+        )
+    };
+    let try_narrow = |sk: &str, ln_flag: bool, t_d: f64, t_sr: f64, rsd: usize| -> Option<FullSessionItem> {
+        // Priority: difficulty BEFORE 14-day cooldown, within the narrow window only.
         // a) tight window (w=0.00, ±0.45 Dan, max_ln=28%) with full cooldown
-        pick_len(used_hist, None, &[0.00], min_len)
-            .or_else(|| if min_len > 65 { pick_len(used_hist, None, &[0.00], 65) } else { None })
+        pick_len(sk, ln_flag, t_d, t_sr, rsd, used_hist, None, &[WEAKNESS_NARROW_TIGHT_WIDEN], min_len)
+            .or_else(|| if min_len > 65 { pick_len(sk, ln_flag, t_d, t_sr, rsd, used_hist, None, &[WEAKNESS_NARROW_TIGHT_WIDEN], 65) } else { None })
             // b) slightly widened window (w=0.30, ±0.75 Dan, max_ln=28%) with full cooldown
-            .or_else(|| pick_len(used_hist, None, &[0.30], min_len))
-            .or_else(|| if min_len > 65 { pick_len(used_hist, None, &[0.30], 65) } else { None })
-            // c) relax 14d cooldown (keep current session excluded, oldest used first) in tight/mild window
-            .or_else(|| pick_len(used_cur, ts_fallback, &[0.00], min_len))
-            .or_else(|| if min_len > 65 { pick_len(used_cur, ts_fallback, &[0.00], 65) } else { None })
-            .or_else(|| pick_len(used_cur, ts_fallback, &[0.30], min_len))
-            .or_else(|| if min_len > 65 { pick_len(used_cur, ts_fallback, &[0.30], 65) } else { None })
-            // d) only if truly empty in [target ± 0.75] (e.g. Speedjack), widen further
-            .or_else(|| pick_len(used_cur, ts_fallback, &[1.05, 1.75], 65))
+            .or_else(|| pick_len(sk, ln_flag, t_d, t_sr, rsd, used_hist, None, &[WEAKNESS_NARROW_WIDEN], min_len))
+            .or_else(|| if min_len > 65 { pick_len(sk, ln_flag, t_d, t_sr, rsd, used_hist, None, &[WEAKNESS_NARROW_WIDEN], 65) } else { None })
+            // c) relax 14d cooldown (keep current session excluded, oldest used first) in narrow window
+            .or_else(|| pick_len(sk, ln_flag, t_d, t_sr, rsd, used_cur, ts_fallback, &[WEAKNESS_NARROW_TIGHT_WIDEN], min_len))
+            .or_else(|| if min_len > 65 { pick_len(sk, ln_flag, t_d, t_sr, rsd, used_cur, ts_fallback, &[WEAKNESS_NARROW_TIGHT_WIDEN], 65) } else { None })
+            .or_else(|| pick_len(sk, ln_flag, t_d, t_sr, rsd, used_cur, ts_fallback, &[WEAKNESS_NARROW_WIDEN], min_len))
+            .or_else(|| if min_len > 65 { pick_len(sk, ln_flag, t_d, t_sr, rsd, used_cur, ts_fallback, &[WEAKNESS_NARROW_WIDEN], 65) } else { None })
+    };
+    let try_wide = |sk: &str, ln_flag: bool, t_d: f64, t_sr: f64, rsd: usize| -> Option<FullSessionItem> {
+        // Wide fallback only after both exact and related skills fail in the narrow window.
+        pick_len(sk, ln_flag, t_d, t_sr, rsd, used_cur, ts_fallback, &[1.05, 1.75], 65)
     };
 
-    // 1. Exact focus skill
-    if let Some(it) = try_skill(fsk, wln, wt, sk_sr, sd) {
+    // 1. Exact focus skill in narrow window
+    if let Some(it) = try_narrow(fsk, wln, wt, sk_sr, sd) {
         return Some((it, false));
     }
-    // 2. Related-style fallback within the same TRENING Dan window (avoids dumping rare styles into Finisher)
+    // 2. Related-style fallback in narrow window (keeps target difficulty before widening down)
     for (ri, &rel) in related_skills_for(fsk).iter().enumerate() {
         let rel_ln = rel == "ln";
         let rel_d = skill_dans.get(rel).copied().unwrap_or(wt).min(wt + 0.10);
         let rel_sr = skill_srs.get(rel).copied().unwrap_or(sk_sr);
         let rsd = sd.wrapping_add(53 * (ri + 1));
-        if let Some(it) = try_skill(rel, rel_ln, rel_d, rel_sr, rsd) {
+        if let Some(it) = try_narrow(rel, rel_ln, rel_d, rel_sr, rsd) {
+            return Some((it, true));
+        }
+    }
+    // 3. Exact focus skill in wide window (last resort)
+    if let Some(it) = try_wide(fsk, wln, wt, sk_sr, sd) {
+        return Some((it, false));
+    }
+    // 4. Related-style fallback in wide window (absolute last resort)
+    for (ri, &rel) in related_skills_for(fsk).iter().enumerate() {
+        let rel_ln = rel == "ln";
+        let rel_d = skill_dans.get(rel).copied().unwrap_or(wt).min(wt + 0.10);
+        let rel_sr = skill_srs.get(rel).copied().unwrap_or(sk_sr);
+        let rsd = sd.wrapping_add(53 * (ri + 1));
+        if let Some(it) = try_wide(rel, rel_ln, rel_d, rel_sr, rsd) {
             return Some((it, true));
         }
     }
@@ -2670,7 +2801,7 @@ fn pick_fs(
 }
 fn load_fs_ctx_db(db: &Database) -> Result<(Vec<CachedMapAnalysis>, HashSet<i64>, Vec<(i64, i32, f64)>, HashMap<i64, f64>, HashMap<(i64, i32), DanEstimateRecord>, HashMap<i64, String>, HashSet<i64>, HashSet<i64>), String> {
     let meta = db.list_all_cached_meta().map_err(|e| format!("Blad katalogu: {e}"))?;
-    let dism = db.get_dismissed_beatmap_ids().unwrap_or_default();
+    let dism = db.get_manually_dismissed_beatmap_ids().unwrap_or_default();
     let rows = db.get_passed_scores_rate_acc().unwrap_or_default();
     let mut sr100 = HashMap::new();
     for m in db.list_all_beatmap_rate_metrics().unwrap_or_default() { if m.rate_pct == 100 && m.rosu_sr > 0.0 { sr100.insert(m.beatmap_id, m.rosu_sr); } }
@@ -2749,6 +2880,22 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
         &scores, &mmap, &dans, &meta, &styles, &lazer, &blocked, ov.clone(), now,
         Some(&adaptive), real_dan_ov, Some(&replay_signals), Some(&stamina_trap_ids),
     );
+    let base_max_len: i64 = if mode == "short" { 240 } else if mode == "long" { 360 } else { 290 };
+    let base_min_len: i64 = if mode == "short" { 65 } else { 95 };
+    let push_min_len: i64 = if mode == "short" { 90 } else if mode == "long" { 135 } else { 115 };
+    let mut used_cur: HashSet<i64> = HashSet::new();
+    // On "+ Nowa sesja", avoid repeating today's previous session immediately without poisoning the 14d cooldown.
+    if force {
+        if let Some(ref prev_fs) = prev_saved {
+            if prev_fs.created_date == today {
+                for it in &prev_fs.items {
+                    if it.beatmapset_id > 0 {
+                        used_cur.insert(it.beatmapset_id);
+                    }
+                }
+            }
+        }
+    }
     let prev_focus = prev_saved.as_ref().map(|s| s.focus_skill.clone());
     let mut rotated_reason: Option<String> = None;
     let fsk = if let Some(ref forced) = ov {
@@ -2758,13 +2905,19 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
     } else {
         let last_sk = adaptive.last_fs_skills.last().map(|s| s.as_str());
         let avoid_sk = if force { prev_focus.as_deref().or(last_sk) } else { last_sk };
-        let has_measured = dp.priorities.iter().any(|x| x.total_plays > 0);
-        let chosen = dp.priorities.iter().enumerate().min_by_key(|(idx, p)| {
-            let is_empty = has_measured && p.total_plays == 0;
-            let is_av = avoid_sk == Some(p.skill.as_str());
-            let rec_pen = adaptive.last_fs_skills.iter().rev().position(|s| s == &p.skill).map(|pos| 4usize.saturating_sub(pos)).unwrap_or(0);
-            (if is_empty { 1000 } else { 0 }) + (if is_av { 100 } else { 0 }) + rec_pen * 10 + *idx
-        }).map(|(_, p)| p.skill.clone()).unwrap_or_else(|| dp.priorities[0].skill.clone());
+        let mut narrow_counts: HashMap<String, usize> = HashMap::new();
+        for p in &dp.priorities {
+            let p_ln = p.skill == "ln";
+            let p_bdan = if p_ln { dp.ln_dan } else { dp.rc_dan };
+            let p_wt = if p_ln { p.comfort_dan } else { p.comfort_dan.max((p_bdan - 0.35).max(1.5)) };
+            let cnt = count_weakness_narrow_maps(
+                &p.skill, p_ln, p_wt, p.comfort_sr,
+                &used_cur, &dism, &blocked, &meta, &styles, &sr100, &dans, &statuses,
+                &skill_dans, &skill_srs, base_max_len,
+            );
+            narrow_counts.insert(p.skill.clone(), cnt);
+        }
+        let chosen = choose_auto_focus_skill(&dp.priorities, &adaptive.last_fs_skills, avoid_sk, &narrow_counts);
         if avoid_sk.is_some() && avoid_sk != Some(chosen.as_str()) {
             rotated_reason = Some(format!("Rotacja: dzi\u{015b} {} (bez powt\u{00f3}rki stylu i mapset\u{00f3}w z ost. 14 dni).", skill_pretty_label(&chosen)));
         }
@@ -2782,22 +2935,6 @@ fn get_or_build_full_session_inner(data_dir: &Path, db: &Database, len: Option<S
     let target_total = fs_target_secs(mode);
     let ((min_w, max_w), (min_p, max_p), (min_f, max_f)) = fs_block_limits(mode);
     let (target_w, target_p) = (target_total * 0.45, target_total * 0.35);
-    let base_max_len: i64 = if mode == "short" { 240 } else if mode == "long" { 360 } else { 290 };
-    let base_min_len: i64 = if mode == "short" { 65 } else { 95 };
-    let push_min_len: i64 = if mode == "short" { 90 } else if mode == "long" { 135 } else { 115 };
-    let mut used_cur: HashSet<i64> = HashSet::new();
-    // On "+ Nowa sesja", avoid repeating today's previous session immediately without poisoning the 14d cooldown.
-    if force {
-        if let Some(ref prev_fs) = prev_saved {
-            if prev_fs.created_date == today {
-                for it in &prev_fs.items {
-                    if it.beatmapset_id > 0 {
-                        used_cur.insert(it.beatmapset_id);
-                    }
-                }
-            }
-        }
-    }
     let mut used_hist: HashSet<i64> = adaptive.recent_fs_beatmapsets.keys().copied().collect();
     used_hist.extend(used_cur.iter().copied());
     let mut used_ids: HashSet<i64> = HashSet::new();
@@ -4200,5 +4337,148 @@ mod tests {
             115, 290, None, None, &HashMap::new(), false, &skill_dans, &skill_srs,
         ).expect("JS Push must pick a valid map above 12.70 Dan even when rc_dan is 11.34");
         assert_eq!(picked.beatmap_id, 502);
+    }
+
+    #[test]
+    fn manual_speedjack_prefers_related_cj_in_narrow_window_over_far_easier_speedjack() {
+        let meta = vec![
+            mk_meta(601, "Easy Speedjack", "V", "ranked", 4.8, 165.0, 120, "speedjack"),
+            mk_meta(602, "On-Level CJ", "V", "ranked", 5.5, 175.0, 120, "cj"),
+        ];
+        let mut styles = HashMap::new();
+        styles.insert(601, "speedjack".to_string());
+        styles.insert(602, "cj".to_string());
+        let mut dans = HashMap::new();
+        dans.insert((601, 100), mk_dan_rec(601, 8.5, "speedjack"));
+        dans.insert((602, 100), mk_dan_rec(602, 10.5, "cj"));
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("speedjack".to_string(), 10.5);
+        skill_dans.insert("cj".to_string(), 10.5);
+        let mut skill_srs = HashMap::new();
+        skill_srs.insert("speedjack".to_string(), 5.5);
+        skill_srs.insert("cj".to_string(), 5.5);
+
+        let (picked, is_rel) = pick_weakness_with_related_ids(
+            "speedjack", false, 96.0, 10.5, 5.5,
+            &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &HashSet::new(), &HashSet::new(),
+            &meta, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
+            95, 290, None, None, &HashMap::new(), false,
+            &skill_dans, &skill_srs, &HashSet::new(), None,
+        ).expect("should fall back to related CJ 10.5 instead of speedjack 8.5");
+        assert!(is_rel, "expected related-style fallback");
+        assert_eq!(picked.beatmap_id, 602);
+        assert_eq!(picked.skill, "cj");
+    }
+
+    #[test]
+    fn auto_rotation_skips_rare_style_with_fewer_than_two_narrow_maps() {
+        let meta = vec![
+            mk_meta(701, "Only SJ", "V", "ranked", 5.5, 175.0, 120, "speedjack"),
+            mk_meta(702, "CJ One", "V", "ranked", 5.5, 175.0, 120, "cj"),
+            mk_meta(703, "CJ Two", "V", "ranked", 5.5, 175.0, 120, "cj"),
+        ];
+        let mut styles = HashMap::new();
+        styles.insert(701, "speedjack".to_string());
+        styles.insert(702, "cj".to_string());
+        styles.insert(703, "cj".to_string());
+        let mut dans = HashMap::new();
+        dans.insert((701, 100), mk_dan_rec(701, 10.5, "speedjack"));
+        dans.insert((702, 100), mk_dan_rec(702, 10.4, "cj"));
+        dans.insert((703, 100), mk_dan_rec(703, 10.6, "cj"));
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("speedjack".to_string(), 10.5);
+        skill_dans.insert("cj".to_string(), 10.5);
+        let mut skill_srs = HashMap::new();
+        skill_srs.insert("speedjack".to_string(), 5.5);
+        skill_srs.insert("cj".to_string(), 5.5);
+
+        let sj_cnt = count_weakness_narrow_maps(
+            "speedjack", false, 10.5, 5.5,
+            &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &meta, &styles, &HashMap::new(), &dans, &HashMap::new(),
+            &skill_dans, &skill_srs, 290,
+        );
+        let cj_cnt = count_weakness_narrow_maps(
+            "cj", false, 10.5, 5.5,
+            &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &meta, &styles, &HashMap::new(), &dans, &HashMap::new(),
+            &skill_dans, &skill_srs, 290,
+        );
+        assert_eq!(sj_cnt, 1);
+        assert_eq!(cj_cnt, 2);
+
+        let priorities = vec![
+            SkillDiagnosis {
+                skill: "speedjack".to_string(), label: "Speedjack".to_string(),
+                comfort_sr: 5.5, comfort_dan: 10.5, dan_label: "10+".to_string(),
+                avg_acc: 95.0, total_plays: 5, recent_30_plays: 2,
+                priority_score: 50.0, reason: "Top priority rare style".to_string(),
+            },
+            SkillDiagnosis {
+                skill: "cj".to_string(), label: "Chordjack".to_string(),
+                comfort_sr: 5.5, comfort_dan: 10.5, dan_label: "10+".to_string(),
+                avg_acc: 95.5, total_plays: 10, recent_30_plays: 4,
+                priority_score: 30.0, reason: "Second priority with enough maps".to_string(),
+            },
+        ];
+        let mut narrow_counts = HashMap::new();
+        narrow_counts.insert("speedjack".to_string(), sj_cnt);
+        narrow_counts.insert("cj".to_string(), cj_cnt);
+
+        let chosen = choose_auto_focus_skill(&priorities, &[], None, &narrow_counts);
+        assert_eq!(chosen, "cj");
+    }
+
+    #[test]
+    fn coach_ignores_played_recent_but_blocks_manual_skip() {
+        let db = Database::open_in_memory().unwrap();
+        db.add_played_or_dismissed(801, 2801, "played_recent").unwrap();
+        db.add_played_or_dismissed(802, 2802, "manual_skip").unwrap();
+
+        let all_dismissed = db.get_dismissed_beatmap_ids().unwrap();
+        assert!(all_dismissed.contains(&801));
+        assert!(all_dismissed.contains(&802));
+
+        let manual_dismissed = db.get_manually_dismissed_beatmap_ids().unwrap();
+        assert!(!manual_dismissed.contains(&801), "played_recent must not block coach");
+        assert!(manual_dismissed.contains(&802), "manual_skip must still block coach");
+
+        let meta = vec![
+            mk_meta(801, "Played Recent Stream", "V", "ranked", 5.5, 175.0, 120, "stream"),
+            mk_meta(802, "Manual Skip Stream", "V", "ranked", 5.5, 175.0, 120, "stream"),
+        ];
+        let mut styles = HashMap::new();
+        styles.insert(801, "stream".to_string());
+        styles.insert(802, "stream".to_string());
+        let mut dans = HashMap::new();
+        dans.insert((801, 100), mk_dan_rec(801, 10.5, "stream"));
+        dans.insert((802, 100), mk_dan_rec(802, 10.5, "stream"));
+        let mut skill_dans = HashMap::new();
+        skill_dans.insert("stream".to_string(), 10.5);
+        let mut skill_srs = HashMap::new();
+        skill_srs.insert("stream".to_string(), 5.5);
+
+        let (picked, _) = pick_weakness_with_related_ids(
+            "stream", false, 96.0, 10.5, 5.5,
+            &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &manual_dismissed, &HashSet::new(),
+            &meta, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
+            95, 290, None, None, &HashMap::new(), false,
+            &skill_dans, &skill_srs, &HashSet::new(), None,
+        ).expect("played_recent map should still be eligible");
+        assert_eq!(picked.beatmap_id, 801);
+
+        // Also ensure manual_skip alone returns None when it's the only map in the pool.
+        let only_skipped = vec![mk_meta(802, "Manual Skip Stream", "V", "ranked", 5.5, 175.0, 120, "stream")];
+        let skipped_pick = pick_weakness_with_related_ids(
+            "stream", false, 96.0, 10.5, 5.5,
+            &HashSet::new(), &HashSet::new(), &HashSet::new(),
+            &manual_dismissed, &HashSet::new(),
+            &only_skipped, &styles, &HashMap::new(), &dans, &HashSet::new(), &[], 0,
+            95, 290, None, None, &HashMap::new(), false,
+            &skill_dans, &skill_srs, &HashSet::new(), None,
+        );
+        assert!(skipped_pick.is_none(), "manual_skip map must never be picked");
     }
 }

@@ -3726,6 +3726,19 @@ impl Database {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    /// Beatmap IDs manually skipped/dismissed by the player.
+    /// Intentionally ignores automatic `played_top`, `played_recent`, and `played_api`
+    /// entries so the coach can still schedule previously played maps.
+    pub fn get_manually_dismissed_beatmap_ids(&self) -> SqlResult<HashSet<i64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT beatmap_id FROM played_or_dismissed
+             WHERE reason NOT IN ('played_top', 'played_recent', 'played_api')",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     pub fn list_dismissed_entries(&self) -> SqlResult<Vec<(i64, i64, String, i64)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
