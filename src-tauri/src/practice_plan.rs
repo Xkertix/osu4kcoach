@@ -2710,19 +2710,48 @@ fn apply_rate_sr_to_fs_items(db: &Database, items: &mut [FullSessionItem]) {
     }
 }
 
-fn is_already_rated_or_marathon(version: &str, title: &str) -> bool {
-    let v = version.to_ascii_lowercase();
-    let t = title.to_ascii_lowercase();
-    for pat in [
-        "marathon",
-        "x1.05", "x1.1", "x1.15", "x1.2", "x1.25", "x1.3", "x1.4", "x1.5",
-        "1.05x", "1.1x", "1.15x", "1.2x", "1.25x", "1.3x", "1.4x", "1.5x",
-    ] {
-        if v.contains(pat) || t.contains(pat) {
-            return true;
+fn has_rate_token(text: &str) -> bool {
+    const RATES: [&str; 15] = [
+        "1.05", "1.10", "1.15", "1.20", "1.25",
+        "1.30", "1.35", "1.40", "1.45", "1.50",
+        "1.1", "1.2", "1.3", "1.4", "1.5",
+    ];
+    let is_rate_x = |c: char| matches!(c, 'x' | 'X' | '×');
+    let is_blocking = |c: char| c.is_alphanumeric() || c == '.';
+
+    for rate in RATES {
+        let mut search_from = 0usize;
+        while let Some(rel) = text[search_from..].find(rate) {
+            let start = search_from + rel;
+            let end = start + rate.len();
+
+            let prev_char = text[..start].chars().next_back();
+            let before_tok = match prev_char {
+                Some(c) if is_rate_x(c) => text[..start - c.len_utf8()].chars().next_back(),
+                other => other,
+            };
+
+            let next_char = text[end..].chars().next();
+            let after_tok = match next_char {
+                Some(c) if is_rate_x(c) => text[end + c.len_utf8()..].chars().next(),
+                other => other,
+            };
+
+            let left_ok = before_tok.map_or(true, |c| !is_blocking(c));
+            let right_ok = after_tok.map_or(true, |c| !is_blocking(c));
+            if left_ok && right_ok {
+                return true;
+            }
+            search_from = start + 1;
         }
     }
     false
+}
+
+fn is_already_rated_or_marathon(version: &str, title: &str) -> bool {
+    let v = version.to_ascii_lowercase();
+    let t = title.to_ascii_lowercase();
+    v.contains("marathon") || t.contains("marathon") || has_rate_token(&v) || has_rate_token(&t)
 }
 
 fn has_non_standard_od_or_rate_tag(version: &str, title: &str) -> bool {
@@ -5420,12 +5449,27 @@ mod tests {
 
     #[test]
     fn already_rated_blocks_half_step_rate_tags() {
+        // Blocked: explicit x/× rates, bare rates (1.05..1.50 step 0.05 incl. trailing zero), and marathon
         assert!(is_already_rated_or_marathon("Moe Factor [1.05x Rate]", "Dreamin' attraction!!"));
+        assert!(is_already_rated_or_marathon("[dou-jack 1.05]", "Triumphal Return"));
+        assert!(is_already_rated_or_marathon("[petrichor 1.1]", "ametsuchi"));
+        assert!(is_already_rated_or_marathon("x1.35", "Song"));
+        assert!(is_already_rated_or_marathon("1.45x", "Song"));
+        assert!(is_already_rated_or_marathon("[HOMICIDE [1.35]/[1.45]]", "MURDER IN MY MIND"));
+        assert!(is_already_rated_or_marathon("Marathon", "Song"));
+        assert!(is_already_rated_or_marathon("Hard 1.10×", "Song"));
+        assert!(is_already_rated_or_marathon("Hard ×1.50", "Song"));
         assert!(is_already_rated_or_marathon("Insane x1.05", "Song"));
         assert!(is_already_rated_or_marathon("Hard 1.15x", "Song"));
         assert!(is_already_rated_or_marathon("Hard x1.15", "Song"));
         assert!(is_already_rated_or_marathon("Hard 1.25x", "Song"));
         assert!(is_already_rated_or_marathon("Hard x1.25", "Song"));
+
+        // Allowed: regular diffs and false positives rejected by token boundaries
         assert!(!is_already_rated_or_marathon("Insane", "Regular Song"));
+        assert!(!is_already_rated_or_marathon("[11.186 km/s]", "Exit This Earth's Atomosphere"));
+        assert!(!is_already_rated_or_marathon("[Cadence 1.55x]", "Rhythm of Love"));
+        assert!(!is_already_rated_or_marathon("[.*1.32? EZ++.]", ".*302? ionwan2go*."));
+        assert!(!is_already_rated_or_marathon("Map v1.1", "Song"));
     }
 }
