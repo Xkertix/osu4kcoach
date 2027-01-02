@@ -864,7 +864,7 @@ pub fn evaluate_warmup_scores(
     sorted_scores.sort_by_key(|s| (s.played_at, s.score_id));
 
     for s in sorted_scores {
-        if !s.passed || s.rank == "F" {
+        if !s.passed || s.rank == "F" || crate::player_profiler::has_disqualifying_mod(&s.mods_json) {
             continue;
         }
         if s.played_at < state.started_at {
@@ -1510,6 +1510,64 @@ mod tests {
         assert!(!s3.is_empty());
         assert_eq!(s3[0].beatmap_id, 9103, "Nomod (rate_pct=100) must be preferred first");
         assert_eq!(s3[0].rate_pct, 100);
+    }
+
+    #[test]
+    fn warmup_rejects_ho_and_nf_passes() {
+        let t0 = 1_797_500_000_i64;
+        let plan = WarmupPlan {
+            target_style: "stream".to_string(),
+            stages: vec![WarmupStageItem {
+                stage: 1,
+                gate_acc: STAGE1_GATE_ACC,
+                beatmap_id: 7001,
+                beatmapset_id: 17001,
+                dominant_style: "stream".to_string(),
+                rate_pct: 100,
+                rosu_sr: 3.8,
+                target_comfort: 5.0,
+                effective_drain_sec: 120.0,
+                effective_bpm: 180.0,
+                last_played_at: None,
+                best_acc_305: None,
+                peer_count: 10,
+                meta: None,
+            }],
+            library_too_small: false,
+            started_at: t0,
+            expires_at: t0 + 86_400,
+        };
+        let mut state = DailyWarmupState {
+            date: "2027-01-02".to_string(),
+            started_at: t0,
+            expires_at: t0 + 86_400,
+            stage1_done: false,
+            stage2_done: false,
+            stage3_done: false,
+            stage1_bmid: Some(7001),
+            stage2_bmid: None,
+            stage3_bmid: None,
+            completed_map_ids: Vec::new(),
+            card_achieved_acc: HashMap::new(),
+            target_style: "stream".to_string(),
+            plan_json: String::new(),
+        };
+        let mut s_ho = mk_recent_score(1, 7001, true, 99.0, t0 + 10);
+        s_ho.mods = vec!["HO".to_string()];
+        s_ho.mods_json = r#"["HO"]"#.to_string();
+        let mut s_nf = mk_recent_score(2, 7001, true, 99.5, t0 + 20);
+        s_nf.mods = vec!["NF".to_string()];
+        s_nf.mods_json = r#"[{"acronym":"NF"}]"#.to_string();
+
+        evaluate_warmup_scores(&plan, &mut state, &[s_ho, s_nf]);
+        assert!(!state.completed_map_ids.contains(&7001));
+        assert!(!state.card_achieved_acc.contains_key(&7001));
+        assert!(!state.stage1_done);
+
+        let s_clean = mk_recent_score(3, 7001, true, 98.2, t0 + 30);
+        evaluate_warmup_scores(&plan, &mut state, &[s_clean]);
+        assert!(state.completed_map_ids.contains(&7001));
+        assert!(state.stage1_done);
     }
 }
 

@@ -4,7 +4,10 @@ use crate::db::{
 use crate::hash_utils::{md5_hex, sha256_hex};
 use crate::osu_api::{ApiBeatmap, ApiBeatmapset, ApiScore, OsuClient};
 use crate::osu_parser::parse_osu_4k;
-use crate::player_profiler::compute_beatmap_rate_metrics;
+use crate::player_profiler::{
+    compute_acc_305, compute_beatmap_rate_metrics, ensure_rate_metrics_from_osu_path,
+    has_disqualifying_mod,
+};
 use crate::pp_push::is_ranked_or_approved_status;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -101,26 +104,6 @@ pub fn mood_offset(mood: &str) -> f64 {
     }
 }
 
-fn mod_sr_multiplier(mods: &[String]) -> f64 {
-    if mods.iter().any(|m| m == "DT" || m == "NC") {
-        1.35
-    } else if mods.iter().any(|m| m == "HT" || m == "DC") {
-        0.75
-    } else {
-        1.0
-    }
-}
-
-fn mod_bpm_multiplier(mods: &[String]) -> f64 {
-    if mods.iter().any(|m| m == "DT" || m == "NC") {
-        1.5
-    } else if mods.iter().any(|m| m == "HT" || m == "DC") {
-        0.75
-    } else {
-        1.0
-    }
-}
-
 fn accuracy_factor(acc: f64) -> f64 {
     if acc < 0.93 {
         0.92 + ((acc - 0.90).max(0.0) * 1.5)
@@ -128,6 +111,192 @@ fn accuracy_factor(acc: f64) -> f64 {
         0.965 + ((acc - 0.93) * 0.875)
     } else {
         1.0 + ((acc - 0.97).min(0.03) * 0.6)
+    }
+}
+
+fn api_score_acc_305_frac(s: &ApiScore) -> f64 {
+    let total_hits = s.n320 + s.n300 + s.n200 + s.n100 + s.n50 + s.n_miss;
+    if total_hits > 0 {
+        (compute_acc_305(s.n320, s.n300, s.n200, s.n100, s.n50, s.n_miss) / 100.0).clamp(0.0, 1.0)
+    } else if s.accuracy <= 1.0 {
+        s.accuracy.clamp(0.0, 1.0)
+    } else {
+        (s.accuracy / 100.0).clamp(0.0, 1.0)
+    }
+}
+
+fn resolve_profile_score_sr(
+    db: &Database,
+    s: &ApiScore,
+    sr_cache: &mut HashMap<(i64, i32), Option<f64>>,
+) -> Option<f64> {
+    let rate_pct = s.rate_pct.max(25);
+    let cached = *sr_cache.entry((s.beatmap_id, rate_pct)).or_insert_with(|| {
+        if let Ok(Some(m)) = db.get_beatmap_rate_metrics(s.beatmap_id, rate_pct) {
+            if m.rosu_sr > 0.0 {
+                return Some(m.rosu_sr);
+            }
+        }
+        if let Ok(Some(bm)) = db.get_beatmap(s.beatmap_id) {
+            if !bm.osu_file_path.is_empty() {
+                if let Ok(m) = ensure_rate_metrics_from_osu_path(
+                    db,
+                    s.beatmap_id,
+                    &bm.osu_file_path,
+                    rate_pct,
+                ) {
+                    if m.rosu_sr > 0.0 {
+                        return Some(m.rosu_sr);
+                    }
+                }
+            }
+        }
+        None
+    });
+    if cached.is_some() {
+        cached
+    } else if rate_pct == 100 && s.star_rating > 0.3 {
+        Some(s.star_rating)
+    } else {
+        None
+    }
+}
+
+pub(crate) struct ProfileComfortStats {
+    pub comfort_sr: f64,
+    pub comfort_pp: f64,
+    pub comfort_bpm: f64,
+    pub top_peak_sr: f64,
+    pub recent_valid_count: usize,
+    pub recent_median_sr: f64,
+    pub top_mid_sr: f64,
+}
+
+pub(crate) fn compute_profile_comfort_stats(
+    db: &Database,
+    best_scores: &[ApiScore],
+    recent_scores: &[ApiScore],
+) -> ProfileComfortStats {
+    let best_4k_valid: Vec<&ApiScore> = best_scores
+        .iter()
+        .filter(|s| (s.cs - 4.0).abs() < 0.15 && !has_disqualifying_mod(&s.mods_json))
+        .collect();
+    let best_valid: Vec<&ApiScore> = if best_4k_valid.is_empty() {
+        best_scores
+            .iter()
+            .filter(|s| !has_disqualifying_mod(&s.mods_json))
+            .collect()
+    } else {
+        best_4k_valid
+    };
+
+    let mut sr_cache: HashMap<(i64, i32), Option<f64>> = HashMap::new();
+
+    // Recent valid scores (skip fails, disqualified mods, <90% acc_305, and scores missing rate SR)
+    let mut recent_eff_srs: Vec<f64> = Vec::new();
+    let mut recent_bpms: Vec<f64> = Vec::new();
+    for s in recent_scores.iter() {
+        if !s.passed || s.rank == "F" || has_disqualifying_mod(&s.mods_json) {
+            continue;
+        }
+        if (s.cs - 4.0).abs() > 0.15 {
+            continue;
+        }
+        let acc_305 = api_score_acc_305_frac(s);
+        if acc_305 < 0.90 {
+            continue;
+        }
+        let Some(sr) = resolve_profile_score_sr(db, s, &mut sr_cache) else {
+            continue;
+        };
+        if sr <= 0.3 {
+            continue;
+        }
+        let rate = (s.rate_pct.max(25) as f64) / 100.0;
+        let eff_sr = sr * accuracy_factor(acc_305);
+        recent_eff_srs.push(eff_sr);
+        recent_bpms.push(s.bpm * rate);
+        if recent_eff_srs.len() >= 30 {
+            break;
+        }
+    }
+
+    let recent_valid_count = recent_eff_srs.len();
+    recent_eff_srs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let recent_median_sr = median(&recent_eff_srs);
+
+    // Top 100 percentiles 25-70 (no upper outliers, no disqualified mods, exact rate metrics)
+    let mut top_eff_srs: Vec<f64> = Vec::new();
+    let mut top_bpms: Vec<f64> = Vec::new();
+    let mut top_pps: Vec<f64> = Vec::new();
+    for s in &best_valid {
+        let Some(sr) = resolve_profile_score_sr(db, s, &mut sr_cache) else {
+            continue;
+        };
+        if sr <= 0.3 {
+            continue;
+        }
+        let acc_305 = api_score_acc_305_frac(s);
+        let rate = (s.rate_pct.max(25) as f64) / 100.0;
+        top_eff_srs.push(sr * accuracy_factor(acc_305));
+        top_bpms.push(s.bpm * rate);
+        if let Some(pp) = s.pp {
+            top_pps.push(pp);
+        }
+    }
+    top_eff_srs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let top_peak_sr = top_eff_srs.last().copied().unwrap_or(3.0);
+
+    let top_mid_sr = if top_eff_srs.len() >= 4 {
+        let lo = (top_eff_srs.len() * 25) / 100;
+        let hi = ((top_eff_srs.len() * 70) / 100)
+            .max(lo + 1)
+            .min(top_eff_srs.len());
+        let slice = &top_eff_srs[lo..hi];
+        slice.iter().sum::<f64>() / slice.len() as f64
+    } else if !top_eff_srs.is_empty() {
+        median(&top_eff_srs)
+    } else {
+        2.5
+    };
+
+    top_pps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let comfort_pp = if top_pps.len() >= 4 {
+        let lo = (top_pps.len() * 25) / 100;
+        let hi = ((top_pps.len() * 70) / 100)
+            .max(lo + 1)
+            .min(top_pps.len());
+        median(&top_pps[lo..hi])
+    } else {
+        median(&top_pps)
+    };
+
+    let mut all_bpms = top_bpms;
+    all_bpms.extend(recent_bpms);
+    all_bpms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let comfort_bpm = if all_bpms.is_empty() {
+        160.0
+    } else {
+        median(&all_bpms)
+    };
+
+    let comfort_sr = if recent_valid_count >= 5 {
+        0.60 * recent_median_sr + 0.40 * top_mid_sr
+    } else if recent_valid_count > 0 {
+        let w = (recent_valid_count as f64 / 10.0).min(0.55);
+        w * recent_median_sr + (1.0 - w) * top_mid_sr
+    } else {
+        top_mid_sr
+    };
+
+    ProfileComfortStats {
+        comfort_sr,
+        comfort_pp,
+        comfort_bpm,
+        top_peak_sr,
+        recent_valid_count,
+        recent_median_sr,
+        top_mid_sr,
     }
 }
 
@@ -255,81 +424,15 @@ pub async fn build_or_refresh_profile(
     }
     let _ = db.add_many_played(&played_entries);
 
-    // Recent valid scores (skip fails and <90% acc, take up to latest 30)
-    let mut recent_eff_srs: Vec<f64> = Vec::new();
-    let mut recent_bpms: Vec<f64> = Vec::new();
-    for s in recent_scores.iter() {
-        if !s.passed || s.rank == "F" || s.accuracy < 0.90 || s.star_rating <= 0.3 {
-            continue;
-        }
-        if (s.cs - 4.0).abs() > 0.15 {
-            continue;
-        }
-        let eff_sr = s.star_rating * mod_sr_multiplier(&s.mods) * accuracy_factor(s.accuracy);
-        recent_eff_srs.push(eff_sr);
-        recent_bpms.push(s.bpm * mod_bpm_multiplier(&s.mods));
-        if recent_eff_srs.len() >= 30 {
-            break;
-        }
-    }
-
-    let recent_valid_count = recent_eff_srs.len();
-    recent_eff_srs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let recent_median_sr = median(&recent_eff_srs);
-
-    // Top 100 percentiles 25-70 (no upper outliers)
-    let mut top_eff_srs: Vec<f64> = best_use
-        .iter()
-        .map(|s| s.star_rating * mod_sr_multiplier(&s.mods) * accuracy_factor(s.accuracy))
-        .collect();
-    top_eff_srs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let top_peak_sr = top_eff_srs.last().copied().unwrap_or(3.0);
-
-    let top_mid_sr = if top_eff_srs.len() >= 4 {
-        let lo = (top_eff_srs.len() * 25) / 100;
-        let hi = ((top_eff_srs.len() * 70) / 100)
-            .max(lo + 1)
-            .min(top_eff_srs.len());
-        let slice = &top_eff_srs[lo..hi];
-        slice.iter().sum::<f64>() / slice.len() as f64
-    } else if !top_eff_srs.is_empty() {
-        median(&top_eff_srs)
-    } else {
-        2.5
-    };
-
-    let mut top_pps: Vec<f64> = best_use.iter().filter_map(|s| s.pp).collect();
-    top_pps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let comfort_pp = if top_pps.len() >= 4 {
-        let lo = (top_pps.len() * 25) / 100;
-        let hi = ((top_pps.len() * 70) / 100)
-            .max(lo + 1)
-            .min(top_pps.len());
-        median(&top_pps[lo..hi])
-    } else {
-        median(&top_pps)
-    };
-
-    let mut all_bpms: Vec<f64> = best_use
-        .iter()
-        .map(|s| s.bpm * mod_bpm_multiplier(&s.mods))
-        .collect();
-    all_bpms.extend(recent_bpms);
-    all_bpms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let comfort_bpm = if all_bpms.is_empty() {
-        160.0
-    } else {
-        median(&all_bpms)
-    };
-
-    let comfort_sr = if recent_valid_count >= 5 {
-        0.60 * recent_median_sr + 0.40 * top_mid_sr
-    } else if recent_valid_count > 0 {
-        let w = (recent_valid_count as f64 / 10.0).min(0.55);
-        w * recent_median_sr + (1.0 - w) * top_mid_sr
-    } else {
-        top_mid_sr
-    };
+    let ProfileComfortStats {
+        comfort_sr,
+        comfort_pp,
+        comfort_bpm,
+        top_peak_sr,
+        recent_valid_count,
+        recent_median_sr,
+        top_mid_sr,
+    } = compute_profile_comfort_stats(db, &best_scores, &recent_scores);
 
     // Build music taste weights from favourite + most_played + top 100
     let mut taste_counts: HashMap<(String, String), f64> = HashMap::new();
@@ -1487,4 +1590,170 @@ fn rank_candidate(
         _ => 0.0,
     };
     sr_closeness + taste + style_bonus + mode_bonus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::BeatmapRateMetricsRecord;
+
+    fn make_api_score(
+        score_id: i64,
+        beatmap_id: i64,
+        rate_pct: i32,
+        mods: &[&str],
+        mods_json: &str,
+        bpm: f64,
+        star_rating: f64,
+        accuracy_field: f64,
+        counts: (i64, i64, i64, i64, i64, i64),
+    ) -> ApiScore {
+        ApiScore {
+            score_id,
+            beatmap_id,
+            beatmapset_id: beatmap_id + 10_000,
+            accuracy: accuracy_field,
+            pp: Some(250.0),
+            rank: "S".to_string(),
+            passed: true,
+            is_lazer: true,
+            created_at: String::new(),
+            played_at: 1_797_500_000,
+            mods: mods.iter().map(|s| s.to_string()).collect(),
+            mods_json: mods_json.to_string(),
+            rate_pct,
+            n320: counts.0,
+            n300: counts.1,
+            n200: counts.2,
+            n100: counts.3,
+            n50: counts.4,
+            n_miss: counts.5,
+            star_rating,
+            bpm,
+            cs: 4.0,
+            beatmap: None,
+            beatmapset: None,
+        }
+    }
+
+    fn seed_rate_sr(db: &Database, beatmap_id: i64, rate_pct: i32, rosu_sr: f64) {
+        db.upsert_beatmap_rate_metrics(&BeatmapRateMetricsRecord {
+            beatmap_id,
+            rate_pct,
+            is_ranked_rate: matches!(rate_pct, 75 | 100 | 150),
+            rosu_sr,
+            rosu_pp_92: 150.0,
+            rosu_pp_94: 180.0,
+            rosu_pp_95: 200.0,
+            rosu_pp_96: 220.0,
+            rosu_pp_97: 240.0,
+            rosu_pp_98: 260.0,
+            rosu_pp_99: 290.0,
+            is_vibro_at_rate: false,
+            max_combo: 1000,
+            n_objects: 1000,
+            n_hold_notes: 0,
+            is_convert: false,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn profile_comfort_uses_custom_dt_rate_1_2x_and_acc_305_and_skips_ho_nf() {
+        let db = Database::open_in_memory().unwrap();
+        // Exact metrics for 1.2x (5.10) vs 1.5x (6.80) — DT 1.2x must pick 5.10, NOT 6.80 or 4.0*1.35=5.40
+        seed_rate_sr(&db, 501, 120, 5.10);
+        seed_rate_sr(&db, 501, 150, 6.80);
+        seed_rate_sr(&db, 502, 100, 9.00);
+        seed_rate_sr(&db, 503, 100, 9.50);
+
+        // Give s.accuracy = 0.85 (would be rejected if s.accuracy were used),
+        // while hit counts yield acc_305 = 99.0% (approx 969 x 320 + 31 x 200 -> exact check below).
+        let counts_98_9 = (968, 0, 32, 0, 0, 0);
+        let expected_acc_305 = compute_acc_305(968, 0, 32, 0, 0, 0) / 100.0;
+        assert!(expected_acc_305 > 0.96);
+
+        let dt_1_2 = make_api_score(
+            1,
+            501,
+            120,
+            &["DT"],
+            r#"[{"acronym":"DT","settings":{"speed_change":1.2}}]"#,
+            150.0,
+            4.0,
+            0.85,
+            counts_98_9,
+        );
+        let ho_score = make_api_score(2, 502, 100, &["HO"], r#"["HO"]"#, 300.0, 9.0, 1.0, (1000, 0, 0, 0, 0, 0));
+        let nf_score = make_api_score(3, 503, 100, &["NF"], r#"[{"acronym":"NF"}]"#, 320.0, 9.5, 1.0, (1000, 0, 0, 0, 0, 0));
+
+        let stats = compute_profile_comfort_stats(&db, &[dt_1_2.clone(), ho_score.clone(), nf_score.clone()], &[dt_1_2, ho_score, nf_score]);
+
+        let expected_eff_sr = 5.10 * accuracy_factor(expected_acc_305);
+        assert_eq!(stats.recent_valid_count, 1, "HO and NF must be skipped, DT 1.2x with acc_305 >= 90% must pass");
+        assert!((stats.comfort_bpm - 180.0).abs() < 1e-6, "150 BPM * 1.2x must be 180.0 (not 225.0), got {}", stats.comfort_bpm);
+        assert!((stats.top_mid_sr - expected_eff_sr).abs() < 1e-6, "expected top_mid_sr {expected_eff_sr}, got {}", stats.top_mid_sr);
+        assert!((stats.recent_median_sr - expected_eff_sr).abs() < 1e-6);
+        assert!((stats.comfort_sr - expected_eff_sr).abs() < 1e-6);
+    }
+
+    #[test]
+    fn profile_comfort_computes_missing_rate_metrics_from_osu_or_skips_without_osu() {
+        let db = Database::open_in_memory().unwrap();
+        let tmp_path = std::env::temp_dir().join(format!("taktix_recommender_test_{}.osu", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)));
+        let mut osu = String::from(
+            "osu file format v14\n[General]\nMode: 3\n[Difficulty]\nHPDrainRate:8\nCircleSize:4\nOverallDifficulty:8\nApproachRate:5\nSliderMultiplier:1.4\nSliderTickRate:1\n[TimingPoints]\n1000,333.3333,4,2,0,50,1,0\n[HitObjects]\n",
+        );
+        let xs = [64, 192, 320, 448];
+        for i in 0..80 {
+            let t = 1000 + i * 166;
+            let x = xs[i % 4];
+            osu.push_str(&format!("{x},192,{t},1,0,0:0:0:0:\n"));
+        }
+        std::fs::write(&tmp_path, &osu).unwrap();
+
+        let (bm, _) = crate::player_profiler::index_local_osu_content(
+            &db,
+            &osu,
+            tmp_path.to_str().unwrap(),
+            "ranked",
+            true,
+            1_797_500_000,
+        )
+        .unwrap();
+
+        let dt_with_osu = make_api_score(
+            10,
+            bm.beatmap_id,
+            120,
+            &["DT"],
+            r#"[{"acronym":"DT","settings":{"speed_change":1.2}}]"#,
+            180.0,
+            3.0,
+            0.98,
+            (1000, 0, 0, 0, 0, 0),
+        );
+        // No DB metrics and no local .osu for beatmap 999999 at 120% -> must be skipped
+        let dt_missing = make_api_score(
+            11,
+            999_999,
+            120,
+            &["DT"],
+            r#"[{"acronym":"DT","settings":{"speed_change":1.2}}]"#,
+            200.0,
+            7.0,
+            0.99,
+            (1000, 0, 0, 0, 0, 0),
+        );
+
+        let stats = compute_profile_comfort_stats(&db, &[dt_with_osu.clone(), dt_missing.clone()], &[dt_with_osu, dt_missing]);
+        let computed_120 = db.get_beatmap_rate_metrics(bm.beatmap_id, 120).unwrap().unwrap();
+        let expected_eff = computed_120.rosu_sr * accuracy_factor(1.0);
+
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert_eq!(stats.recent_valid_count, 1, "missing non-100% rate without .osu must be skipped");
+        assert!((stats.comfort_bpm - 216.0).abs() < 1e-6, "180 * 1.2 = 216.0, got {}", stats.comfort_bpm);
+        assert!((stats.comfort_sr - expected_eff).abs() < 1e-6, "expected {expected_eff}, got {}", stats.comfort_sr);
+    }
 }

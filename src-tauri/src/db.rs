@@ -2902,12 +2902,27 @@ impl Database {
     pub fn get_best_acc_by_beatmap(&self) -> SqlResult<std::collections::HashMap<i64, f64>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT beatmap_id, MAX(acc_305) FROM player_scores WHERE passed = 1 GROUP BY beatmap_id",
+            "SELECT beatmap_id, acc_305, mods_json FROM player_scores WHERE passed = 1",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
         let mut map = std::collections::HashMap::new();
-        for (bmid, acc) in rows.flatten() {
-            map.insert(bmid, acc);
+        for (bmid, acc, mods_json) in rows.flatten() {
+            if crate::player_profiler::has_disqualifying_mod(&mods_json) {
+                continue;
+            }
+            map.entry(bmid)
+                .and_modify(|cur| {
+                    if acc > *cur {
+                        *cur = acc;
+                    }
+                })
+                .or_insert(acc);
         }
         Ok(map)
     }
@@ -2922,12 +2937,27 @@ impl Database {
     ) -> SqlResult<std::collections::HashMap<i64, f64>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT beatmap_id, MAX(acc_305) FROM player_scores WHERE passed = 1 AND rate_pct >= 100 AND played_at >= ?1 GROUP BY beatmap_id",
+            "SELECT beatmap_id, acc_305, mods_json FROM player_scores WHERE passed = 1 AND rate_pct >= 100 AND played_at >= ?1",
         )?;
-        let rows = stmt.query_map(params![since_ts], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?;
+        let rows = stmt.query_map(params![since_ts], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
         let mut map = std::collections::HashMap::new();
-        for (bmid, acc) in rows.flatten() {
-            map.insert(bmid, acc);
+        for (bmid, acc, mods_json) in rows.flatten() {
+            if crate::player_profiler::has_disqualifying_mod(&mods_json) {
+                continue;
+            }
+            map.entry(bmid)
+                .and_modify(|cur| {
+                    if acc > *cur {
+                        *cur = acc;
+                    }
+                })
+                .or_insert(acc);
         }
         Ok(map)
     }
@@ -2942,12 +2972,30 @@ impl Database {
     ) -> SqlResult<Vec<(i64, i32, f64)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT beatmap_id, rate_pct, MAX(acc_305) FROM player_scores WHERE passed = 1 AND played_at >= ?1 GROUP BY beatmap_id, rate_pct",
+            "SELECT beatmap_id, rate_pct, acc_305, mods_json FROM player_scores WHERE passed = 1 AND played_at >= ?1",
         )?;
         let rows = stmt.query_map(params![since_ts], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?, r.get::<_, f64>(2)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i32>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let mut map: std::collections::HashMap<(i64, i32), f64> = std::collections::HashMap::new();
+        for (bmid, rate_pct, acc, mods_json) in rows.flatten() {
+            if crate::player_profiler::has_disqualifying_mod(&mods_json) {
+                continue;
+            }
+            map.entry((bmid, rate_pct))
+                .and_modify(|cur| {
+                    if acc > *cur {
+                        *cur = acc;
+                    }
+                })
+                .or_insert(acc);
+        }
+        Ok(map.into_iter().map(|((b, r), a)| (b, r, a)).collect())
     }
 
     fn map_lucky_run_row(row: &rusqlite::Row<'_>) -> SqlResult<LuckyRunRecord> {
@@ -4096,5 +4144,67 @@ mod tests {
             db.upsert_light_cache_meta(&make_meta(10, bad)).unwrap();
             assert_eq!(db.get_cached_analysis(10).unwrap().unwrap().status, "loved");
         }
+    }
+
+    #[test]
+    fn disqualifying_mods_excluded_from_best_acc_and_rate_acc_queries() {
+        let db = Database::open_in_memory().unwrap();
+        let now = 1_797_500_000_i64;
+        let mk = |score_id: i64, beatmap_id: i64, rate_pct: i32, mods_json: &str, acc: f64| PlayerScoreRecord {
+            score_id,
+            beatmap_id,
+            is_lazer: true,
+            passed: true,
+            mods_json: mods_json.to_string(),
+            rate_pct,
+            n320: 900,
+            n300: 100,
+            n200: 0,
+            n100: 0,
+            n50: 0,
+            n_miss: 0,
+            acc_305: acc,
+            acc_320: acc,
+            pp_official: None,
+            played_at: now,
+            is_top100: false,
+        };
+
+        // Beatmap 1001: only HO and NF passes
+        // Beatmap 1002: 99.8% with NF/HO object form, 96.4% clean -> clean must win
+        // Beatmap 1003: clean DT 1.2x pass
+        // Beatmap 1004: EZ pass only
+        db.upsert_recent_scores(&[
+            mk(1, 1001, 100, r#"["HO"]"#, 99.5),
+            mk(2, 1001, 120, r#"["NF"]"#, 99.2),
+            mk(3, 1002, 100, r#"[{"acronym":"HO"}]"#, 99.9),
+            mk(4, 1002, 100, r#"[{"acronym":"NF"}]"#, 99.8),
+            mk(5, 1002, 100, r#"[]"#, 96.4),
+            mk(6, 1003, 120, r#"[{"acronym":"DT","settings":{"speed_change":1.2}}]"#, 97.1),
+            mk(7, 1004, 100, r#"["EZ"]"#, 99.0),
+        ])
+        .unwrap();
+
+        let best100 = db.get_best_acc_at_or_above_100().unwrap();
+        assert!(!best100.contains_key(&1001));
+        assert!(!best100.contains_key(&1004));
+        assert!((best100[&1002] - 96.4).abs() < 1e-6);
+        assert!((best100[&1003] - 97.1).abs() < 1e-6);
+
+        let best100_since = db.get_best_acc_at_or_above_100_since(now - 10).unwrap();
+        assert!(!best100_since.contains_key(&1001));
+        assert!((best100_since[&1002] - 96.4).abs() < 1e-6);
+
+        let best_any = db.get_best_acc_by_beatmap().unwrap();
+        assert!(!best_any.contains_key(&1001));
+        assert!(!best_any.contains_key(&1004));
+        assert!((best_any[&1002] - 96.4).abs() < 1e-6);
+
+        let rate_acc = db.get_passed_scores_rate_acc_since(now - 10).unwrap();
+        assert!(rate_acc.iter().all(|&(id, _, _)| id != 1001 && id != 1004));
+        let row_1002 = rate_acc.iter().find(|&&(id, r, _)| id == 1002 && r == 100).unwrap();
+        assert!((row_1002.2 - 96.4).abs() < 1e-6);
+        let row_1003 = rate_acc.iter().find(|&&(id, r, _)| id == 1003 && r == 120).unwrap();
+        assert!((row_1003.2 - 97.1).abs() < 1e-6);
     }
 }

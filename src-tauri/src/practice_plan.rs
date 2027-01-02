@@ -5136,4 +5136,101 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ho_and_nf_do_not_check_off_fs_or_practice_plan_maps() {
+        let db = Database::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let created_at = now - 3600;
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+
+        let insert_pass = |score_id: i64, beatmap_id: i64, mods_json: &str, rate_pct: i32, acc: f64| {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO player_scores (
+                    score_id, beatmap_id, is_lazer, passed, mods_json, rate_pct,
+                    n320, n300, n200, n100, n50, n_miss, acc_305, acc_320,
+                    pp_official, played_at, is_top100
+                ) VALUES (?1, ?2, 1, 1, ?3, ?4, 980, 20, 0, 0, 0, 0, ?5, ?5, NULL, ?6, 0)",
+                rusqlite::params![score_id, beatmap_id, mods_json, rate_pct, acc, now - 600],
+            )
+            .unwrap();
+        };
+
+        insert_pass(91001, 9501, r#"["HO"]"#, 100, 99.5);
+        insert_pass(91002, 9502, r#"["NF"]"#, 120, 99.8);
+
+        let mut fs_plan = make_saved_session(&today, created_at, "stream", &[(9501, 19501, "focus"), (9502, 19502, "push")]);
+        fs_plan.items[0].target_acc = 96.0;
+        fs_plan.items[0].target_rate_pct = 100;
+        fs_plan.items[1].target_acc = 96.0;
+        fs_plan.items[1].target_rate_pct = 100;
+
+        refresh_fs(&db, &mut fs_plan);
+        assert!(!fs_plan.items[0].played, "HO pass must not check off Full Session map");
+        assert!(!fs_plan.items[1].played, "NF pass must not check off Full Session map");
+        assert_eq!(fs_plan.completed_count, 0);
+
+        let mut prac = PracticePlan {
+            plan_version: CURRENT_PLAN_VERSION,
+            created_at,
+            global_comfort_sr: 5.0,
+            rc_dan: 10.0,
+            rc_dan_label: "10".to_string(),
+            ln_dan: 10.0,
+            ln_dan_label: "10".to_string(),
+            global_avg_acc: 96.5,
+            focus_override: None,
+            priorities: Vec::new(),
+            sessions: vec![PracticeSession {
+                session_num: 1,
+                focus_skill: "stream".to_string(),
+                focus_label: "Stream".to_string(),
+                maps: vec![PracticeMapItem {
+                    beatmap_id: 9501,
+                    beatmapset_id: 19501,
+                    role: "focus".to_string(),
+                    target_acc: 96.0,
+                    skill: "stream".to_string(),
+                    dan_label: Some("10".to_string()),
+                    status: "ranked".to_string(),
+                    rosu_sr: 5.0,
+                    bpm: 180.0,
+                    ln_percent: 5.0,
+                    total_length: 120,
+                    in_lazer_library: true,
+                    played: false,
+                    manual_done: false,
+                    meta: crate::db::BeatmapCacheMeta {
+                        title: "T".to_string(),
+                        artist: "A".to_string(),
+                        version: "V".to_string(),
+                        creator: "C".to_string(),
+                        genre_name: String::new(),
+                        language_name: String::new(),
+                        tags: String::new(),
+                        favourite_count: 0,
+                        play_count: 0,
+                        chordjack_score: 0.0,
+                        speedjack_score: 0.0,
+                        density_profile: Vec::new(),
+                    },
+                }],
+            }],
+            manual_done_ids: Vec::new(),
+            completed_count: 0,
+            total_count: 1,
+        };
+        refresh_plan_progress(&db, &mut prac);
+        assert!(!prac.sessions[0].maps[0].played, "HO pass must not check off PracticePlan map");
+        assert_eq!(prac.completed_count, 0);
+
+        // Clean pass checks off both.
+        insert_pass(91003, 9501, r#"[]"#, 100, 96.5);
+        refresh_fs(&db, &mut fs_plan);
+        assert!(fs_plan.items[0].played, "clean pass must check off Full Session map");
+        assert!(!fs_plan.items[1].played, "map with only NF pass must stay unchecked");
+        refresh_plan_progress(&db, &mut prac);
+        assert!(prac.sessions[0].maps[0].played, "clean pass must check off PracticePlan map");
+    }
 }
